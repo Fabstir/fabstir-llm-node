@@ -1,0 +1,9 @@
+User: In one short sentence: why is the sky blue?
+
+Assistant: <think>
+The user wants a one-sentence explanation of why the sky is blue. The key physics: Rayleigh scattering — shorter (blue) wavelengths of sunlight scatter more off nitrogen and oxygen molecules in the atmosphere than longer wavelengths, so we see scattered blue light all around us. I need to keep it to one short sentence.
+</think>
+
+Sunlight's shorter blue wavelengths scatter more off the molecules in our atmosphere than longer ones, so we see that scattered blue light all around us.
+
+User: Work out 17 x 23 step by step, then give the result.

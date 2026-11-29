@@ -1,0 +1,35 @@
+User: In one short sentence: why is the sky blue?
+
+Assistant: <think>
+The user wants a one-sentence explanation of why the sky is blue. The key physics: Rayleigh scattering — shorter (blue) wavelengths of sunlight scatter more off nitrogen and oxygen molecules in the atmosphere than longer wavelengths, so we see scattered blue light all around us. I need to keep it to one short sentence.
+</think>
+
+Sunlight's shorter blue wavelengths scatter more off the molecules in our atmosphere than longer ones, so we see that scattered blue light all around us.
+
+User: Work out 17 x 23 step by step, then give the result.
+
+Assistant: <think>
+
+</think>
+
+To calculate \( 17 \times 23 \) step by step, we can break it down using the distributive property:
+
+**Step 1:** Break apart one of the numbers. Let's split 23 into \( 20 + 3 \).
+\[ 17 \times (20 + 3) = (17 \times 20) + (17 \times 3) \]
+
+**Step 2:** Calculate \( 17 \times 20 \).
+First, multiply \( 17 \times 2 = 34 \), then add a zero because it is actually \( 17 \times 20 \).
+\[ 17 \times 20 = 340 \]
+
+**Step 3:** Calculate \( 17 \times 3 \).
+Multiply the ones digit: \( 7 \times 3 = 21 \) (write down 1, carry over 2).
+Multiply the tens digit: \( 1 \times 3 = 3 \), plus the carried-over 2 equals 5.
+\[ 17 \times 3 = 51 \]
+
+**Step 4:** Add the two results together.
+\[ 340 + 51 = 391 \]
+
+**Result:**
+\[ 17 \times 23 = 391 \]
+
+User: Thanks. Now say just: done.

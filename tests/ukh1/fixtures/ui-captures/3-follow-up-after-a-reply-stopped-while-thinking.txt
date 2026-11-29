@@ -1,0 +1,6 @@
+User: Prove that there are infinitely many primes of the form 4k+3, checking every step carefully, then find the 40th such prime.
+
+Assistant: <think>
+We need answer user: "Prove that there are infinitely many primes of the form 4k+3, checking every step carefully, then find
+
+User: Never mind. Say just: done.
