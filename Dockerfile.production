@@ -16,7 +16,9 @@ RUN apt-get update && apt-get install -y \
 # picture. GPL static build (vf_signature needs --enable-gpl): shipped as a separate executable the node runs,
 # never linked. Both the release tarball and the binary are hash-checked; the node checks the binary again at
 # startup (PROVENANCE_FFMPEG) and refuses to enable LTX on any mismatch.
-ARG FFMPEG_URL=https://johnvansickle.com/ffmpeg/old-releases/ffmpeg-7.0.2-amd64-static.tar.xz
+# 29 November 2026: upstream moved this file from old-releases/ to releases/ (the old address answers 404). Same
+# bytes: the tarball hash below is unchanged. The hashes, not the address, are what pin it.
+ARG FFMPEG_URL=https://johnvansickle.com/ffmpeg/releases/ffmpeg-7.0.2-amd64-static.tar.xz
 ARG FFMPEG_TAR_SHA256=abda8d77ce8309141f83ab8edf0596834087c52467f6badf376a6a2a4c87cf67
 ARG FFMPEG_SHA256=e7e7fb30477f717e6f55f9180a70386c62677ef8a4d4d1a5d948f4098aa3eb99
 RUN curl -fsSL "$FFMPEG_URL" -o /tmp/ffmpeg.tar.xz \
