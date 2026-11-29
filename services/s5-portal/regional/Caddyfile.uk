@@ -34,6 +34,8 @@ s5-uk.platformlessai.ai {
         uri strip_prefix /s5-data
         reverse_proxy 127.0.0.1:3902 {
             header_up Host s5-data.web.s5-uk.localhost
+            # The store adds its own Access-Control-Allow-Origin; Caddy sets it above. Two copies make browsers refuse the response.
+            header_down -Access-Control-Allow-Origin
         }
     }
     handle /s5-data/* {
@@ -52,6 +54,26 @@ s5-uk.platformlessai.ai {
     }
 
     # Everything else goes through the auth proxy
+    # Signed region host list (plan SR1 D5, sdk-core 1.39.38+). The owner signs the file offline; the SDK fetches it
+    # at a regional sign-in and about every 15 minutes, checks the signature, and refuses any change to the bytes.
+    # Served as a static file, exactly as uploaded: plain GET or HEAD, no redirect, no credentials, any origin.
+    # PLACE THIS ABOVE the final catch-all `handle { reverse_proxy 127.0.0.1:5051 }` in s5-uk.platformlessai.ai { }.
+    @region_hosts {
+        path /region-hosts/uk.json
+        method GET HEAD
+    }
+    handle @region_hosts {
+        header Access-Control-Allow-Origin *
+        header Cache-Control "no-cache"
+        header Content-Type "application/json"
+        root * /var/lib/fabstir
+        file_server
+    }
+    # nothing else under that prefix, and no other method, reaches the auth proxy
+    handle /region-hosts/* {
+        respond "Not Found" 404
+    }
+
     handle {
         reverse_proxy 127.0.0.1:5051
     }
