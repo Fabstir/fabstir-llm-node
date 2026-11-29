@@ -66,6 +66,8 @@ dist/
 fabstir-llm-node
 fabstir-llm-node-*
 *.tgz
+# Dropbox metadata that arrives beside a tarball copied in from Windows (26 bytes, not part of the tarball)
+*:com.dropbox.attrs
 .env.contracts
 
 ALL-FIXES-*.md
