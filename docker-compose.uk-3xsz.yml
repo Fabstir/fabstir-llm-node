@@ -117,6 +117,12 @@ services:
       FAB_TOKEN: ${FAB_TOKEN:?FAB_TOKEN is required}
       MULTICALL3_ADDRESS: ${MULTICALL3_ADDRESS:?MULTICALL3_ADDRESS is required}
 
+      # Card (vault-paid) sessions (plan D21 c). Both REQUIRED: with FIAT_VAULT_ADDRESSES unset the node
+      # skips the vault-session client check and serves POST /v1/inference, which Funnel would expose to
+      # anyone. FIAT_BACKEND_AUTH_ADDRESS is comma-separated (one signer per platform funding sessions).
+      FIAT_VAULT_ADDRESSES: ${FIAT_VAULT_ADDRESSES:?FIAT_VAULT_ADDRESSES is required (card sessions, plan D21)}
+      FIAT_BACKEND_AUTH_ADDRESS: ${FIAT_BACKEND_AUTH_ADDRESS:?FIAT_BACKEND_AUTH_ADDRESS is required (card sessions, plan D21)}
+
       # Logging
       RUST_LOG: ${RUST_LOG:-info}
 

@@ -89,7 +89,14 @@ impl VisionModelManager {
             None
         };
 
-        let vlm_client = if let Some(ref endpoint) = config.vlm_endpoint {
+        // D21: a blank VLM_ENDPOINT is no vision path (it could never answer, and
+        // /v1/version would advertise imageInput for it).
+        let vlm_endpoint = config
+            .vlm_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty());
+        let vlm_client = if let Some(endpoint) = vlm_endpoint {
             let model_name = config.vlm_model_name.as_deref().unwrap_or("qwen3-vl");
             match VlmClient::new(endpoint, model_name) {
                 Ok(client) => {

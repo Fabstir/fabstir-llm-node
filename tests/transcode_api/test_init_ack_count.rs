@@ -138,7 +138,11 @@ fn counts(ack: &Value) -> (u64, u64) {
 #[test]
 fn the_feature_string_is_advertised() {
     assert!(fabstir_llm_node::version::FEATURES.contains(&"init-ack-connection-count"));
-    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.67.1");
+    // 8.67.1 or later (8.67.2 carries it on)
+    use fabstir_llm_node::version::{VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH};
+    assert!(
+        VERSION_MAJOR == 8 && (VERSION_MINOR > 67 || (VERSION_MINOR == 67 && VERSION_PATCH >= 1))
+    );
 }
 
 #[test]

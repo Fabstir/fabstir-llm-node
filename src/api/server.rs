@@ -399,6 +399,8 @@ pub struct ApiServer {
     /// UKH1: bearer token for `GET /v1/sessions/active` (ACTIVE_SESSIONS_TOKEN);
     /// `None` = the route answers 404.
     active_sessions_token: Option<String>,
+    /// D21: images per chat message (`MAX_IMAGES_PER_MESSAGE`, default 8).
+    max_images_per_message: usize,
     node_private_key: Option<[u8; 32]>,
     embedding_model_manager: Arc<RwLock<Option<Arc<crate::embeddings::EmbeddingModelManager>>>>,
     vision_model_manager: Arc<RwLock<Option<Arc<crate::vision::VisionModelManager>>>>,
@@ -543,6 +545,7 @@ impl ApiServer {
             settled_sessions: Arc::new(crate::api::session_settled::SettledSessions::new()),
             session_key_store: Arc::new(SessionKeyStore::new()),
             active_sessions_token: None,
+            max_images_per_message: crate::api::image_input::DEFAULT_MAX_IMAGES_PER_MESSAGE,
             node_private_key: None,
             embedding_model_manager: Arc::new(RwLock::new(None)),
             vision_model_manager: Arc::new(RwLock::new(None)),
@@ -730,6 +733,9 @@ impl ApiServer {
             expiry_sweeper: Arc::new(std::sync::Mutex::new(None)),
             settled_sessions: Arc::new(crate::api::session_settled::SettledSessions::new()),
             session_key_store: Arc::new(SessionKeyStore::new()),
+            max_images_per_message: crate::api::image_input::max_images_per_message_from_env(
+                std::env::var("MAX_IMAGES_PER_MESSAGE").ok(),
+            ),
             active_sessions_token: active_sessions_token_from_env(
                 std::env::var("ACTIVE_SESSIONS_TOKEN").ok(),
             ),
@@ -932,6 +938,7 @@ impl ApiServer {
             settled_sessions: self.settled_sessions.clone(),
             session_key_store: self.session_key_store.clone(),
             active_sessions_token: self.active_sessions_token.clone(),
+            max_images_per_message: self.max_images_per_message,
             node_private_key: self.node_private_key,
             embedding_model_manager: self.embedding_model_manager.clone(),
             vision_model_manager: self.vision_model_manager.clone(),
@@ -1490,6 +1497,37 @@ impl ApiServer {
     #[doc(hidden)]
     pub fn set_active_sessions_token_for_test(&mut self, token: Option<String>) {
         self.active_sessions_token = active_sessions_token_from_env(token);
+    }
+
+    /// TEST ONLY: the per-message image cap (production reads MAX_IMAGES_PER_MESSAGE).
+    pub fn set_max_images_per_message_for_test(&mut self, max: usize) {
+        self.max_images_per_message = max;
+    }
+
+    /// TEST ONLY: the tokens the in-memory tracker holds for a job (what a
+    /// node with no checkpoint manager bills through).
+    pub async fn tracked_tokens_for_test(&self, job_id: u64) -> u64 {
+        self.token_tracker.get_token_count(job_id).await
+    }
+
+    /// D21: whether this host can read chat images, i.e. a VLM sidecar client
+    /// is configured. The ONNX OCR/Florence models serve /v1/ocr and
+    /// /v1/describe-image only; chat images never reached them.
+    pub async fn image_input_available(&self) -> bool {
+        self.vision_model_manager
+            .read()
+            .await
+            .as_ref()
+            .map_or(false, |m| m.has_vlm())
+    }
+
+    /// The same, for the synchronous `/v1/version` body. The lock is written
+    /// only at start; while a writer holds it this reads false (fail closed).
+    pub fn image_input_capability(&self) -> bool {
+        self.vision_model_manager
+            .try_read()
+            .map(|g| g.as_ref().map_or(false, |m| m.has_vlm()))
+            .unwrap_or(false)
     }
 
     /// NP2: the session key that keys a WebSocket request's proof content
@@ -2592,6 +2630,8 @@ async fn version_handler(State(server): State<Arc<ApiServer>>) -> impl IntoRespo
 pub fn version_body(server: &ApiServer) -> serde_json::Value {
     let mut v = crate::version::get_version_info();
     v["contentChecks"] = server.content_checks().status_json();
+    // D21 (8.67.2): a host property, not a model property.
+    v["capabilities"] = serde_json::json!({ "imageInput": server.image_input_capability() });
     v
 }
 
@@ -2687,8 +2727,27 @@ async fn checkpoints_handler(
 // Inference handler that properly uses axum extractors
 async fn simple_inference_handler(
     State(server): State<Arc<ApiServer>>,
-    Json(request): Json<InferenceRequest>,
+    Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    // D21 (8.67.2): this route never reads images. Before, `images` was not a
+    // field of the request type and was dropped by deserialisation; now a body
+    // carrying any is refused before inference (after the refusals that came
+    // first before), nothing billed.
+    let carried_images = crate::api::image_input::carried_images(body.get("images")).len();
+    // The same 422 as the former Json<InferenceRequest> extractor.
+    let request: InferenceRequest = match serde_json::from_value(body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "Failed to deserialize the JSON body into the target type: {}",
+                    e
+                ),
+            )
+                .into_response()
+        }
+    };
     // FT1 D7 (c): a host serving vault money bills inference over the gated
     // WebSocket only. This route takes a wire job id with no gate and reaches
     // the core that tracks tokens against it, so on a vault host it is refused
@@ -2719,6 +2778,21 @@ async fn simple_inference_handler(
             )
                 .into_response();
         }
+    }
+    if carried_images > 0 {
+        let refusal = crate::api::image_input::ImageRefusal::Unavailable {
+            images: carried_images,
+        };
+        warn!(
+            "{}: POST /v1/inference with {} image(s); refused (REST never reads images)",
+            refusal.code(),
+            carried_images
+        );
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::response::Json(refusal.rest_body()),
+        )
+            .into_response();
     }
     let client_ip = "127.0.0.1".to_string();
 
@@ -2974,83 +3048,197 @@ fn strip_ui_markers(prompt: &str) -> String {
     re_newlines.replace_all(&cleaned, "\n\n").trim().to_string()
 }
 
-/// For each image in the array, calls VlmClient::describe() to get a text description.
-/// Returns the prompt augmented with `[Image Analysis]...[/Image Analysis]` context,
-/// or the original prompt if VLM is unavailable or all images fail.
+/// For each image, calls the VLM sidecar for OCR and a brief description and
+/// returns the prompt augmented with `[Image Analysis]...[/Image Analysis]`
+/// and the sidecar tokens used.
+///
+/// D21 (8.67.2): never drops an image silently. `images` are the carried
+/// entries (`image_input::carried_images`). With no vision path the message is
+/// refused (`IMAGE_INPUT_UNAVAILABLE`); with one, any image the sidecar cannot
+/// read (OCR and describe both fail, or no base64 `data` string) refuses it
+/// (`IMAGE_INPUT_FAILED`). Nothing here bills; see `read_images_and_bill`.
 async fn process_vision_images(
     server: &ApiServer,
     images: &[serde_json::Value],
     user_prompt: &str,
-) -> (String, u64) {
-    let manager_guard = server.vision_model_manager.read().await;
-    if let Some(manager) = manager_guard.as_ref() {
-        if let Some(vlm_client) = manager.get_vlm_client() {
-            let mut descriptions = Vec::new();
-            let mut vlm_tokens: u64 = 0;
-            for (i, image) in images.iter().enumerate() {
-                let data = match image["data"].as_str() {
-                    Some(d) if !d.is_empty() => d,
-                    _ => continue,
-                };
-                let format = image["format"].as_str().unwrap_or("png");
+) -> std::result::Result<(String, u64), crate::api::image_input::ImageRefusal> {
+    use crate::api::image_input::{
+        readable_image, refusal_after_read, refusal_before_read, refusal_before_sidecar,
+    };
+    if images.is_empty() {
+        return Ok((user_prompt.to_string(), 0));
+    }
+    let vlm_client = server
+        .vision_model_manager
+        .read()
+        .await
+        .as_ref()
+        .and_then(|m| m.get_vlm_client());
+    let vlm_client = match vlm_client {
+        Some(c) => c,
+        None => {
+            let refusal = refusal_before_read(false, images.len())
+                .expect("images carried and no vision path");
+            warn!(
+                "{}: {} image(s) attached, no vision path on this host; refused before inference",
+                refusal.code(),
+                images.len()
+            );
+            return Err(refusal);
+        }
+    };
+    // Before any sidecar call: the cap, and every entry readable (no sidecar
+    // work spent on a message that will be refused unbilled).
+    if let Some(refusal) = refusal_before_sidecar(images, server.max_images_per_message) {
+        warn!(
+            "{}: {} image(s) attached (cap {}); refused before any sidecar call",
+            refusal.code(),
+            images.len(),
+            server.max_images_per_message
+        );
+        return Err(refusal);
+    }
+    let mut descriptions = Vec::new();
+    let mut vlm_tokens: u64 = 0;
+    let mut unread = 0usize;
+    for (i, image) in images.iter().enumerate() {
+        let (data, format) = match readable_image(image) {
+            Some(r) => r,
+            None => {
+                warn!("Image {} has no base64 data string; cannot be read", i + 1);
+                unread += 1;
+                continue;
+            }
+        };
+        info!(
+            "Processing image {}/{} via VLM sidecar (OCR + describe)",
+            i + 1,
+            images.len()
+        );
+
+        // Step 1: OCR - extract all text (4096 tokens, temp 0.1)
+        let mut parts = Vec::new();
+        let mut answered = false;
+        match vlm_client.ocr(data, format).await {
+            Ok(result) => {
+                answered = true;
+                let text = result.text.trim().to_string();
                 info!(
-                    "Processing image {}/{} via VLM sidecar (OCR + describe)",
+                    "VLM OCR image {} in {}ms ({} chars, {} tokens)",
                     i + 1,
-                    images.len()
+                    result.processing_time_ms,
+                    text.len(),
+                    result.tokens_used
                 );
-
-                // Step 1: OCR - extract all text (4096 tokens, temp 0.1)
-                let mut parts = Vec::new();
-                match vlm_client.ocr(data, format).await {
-                    Ok(result) => {
-                        let text = result.text.trim().to_string();
-                        info!(
-                            "VLM OCR image {} in {}ms ({} chars, {} tokens)",
-                            i + 1,
-                            result.processing_time_ms,
-                            text.len(),
-                            result.tokens_used
-                        );
-                        vlm_tokens += result.tokens_used as u64;
-                        if !text.is_empty() {
-                            parts.push(format!("Text content:\n{}", text));
-                        }
-                    }
-                    Err(e) => warn!("VLM OCR failed for image {}: {}", i + 1, e),
-                }
-
-                // Step 2: Brief visual description (100 tokens, temp 0.3)
-                match vlm_client.describe(data, format, "brief", None).await {
-                    Ok(result) => {
-                        let desc = result.description.trim().to_string();
-                        info!(
-                            "VLM described image {} in {}ms ({} chars, {} tokens)",
-                            i + 1,
-                            result.processing_time_ms,
-                            desc.len(),
-                            result.tokens_used
-                        );
-                        vlm_tokens += result.tokens_used as u64;
-                        if !desc.is_empty() {
-                            parts.push(format!("Visual: {}", desc));
-                        }
-                    }
-                    Err(e) => warn!("VLM describe failed for image {}: {}", i + 1, e),
-                }
-
-                if !parts.is_empty() {
-                    descriptions.push(parts.join("\n\n"));
+                vlm_tokens += result.tokens_used as u64;
+                if !text.is_empty() {
+                    parts.push(format!("Text content:\n{}", text));
                 }
             }
-            // Strip UI markers (<<ATTACHMENTS>>, <<DISPLAY>>, [Attached image:]) that
-            // contain filenames causing LLM hallucinations (v8.15.4+)
-            let clean_prompt = strip_ui_markers(user_prompt);
-            let augmented = crate::vision::augment_prompt_with_vision(&descriptions, &clean_prompt);
-            info!("VLM vision processing used {} tokens total", vlm_tokens);
-            return (augmented, vlm_tokens);
+            Err(e) => warn!("VLM OCR failed for image {}: {}", i + 1, e),
+        }
+
+        // Step 2: Brief visual description (100 tokens, temp 0.3)
+        match vlm_client.describe(data, format, "brief", None).await {
+            Ok(result) => {
+                answered = true;
+                let desc = result.description.trim().to_string();
+                info!(
+                    "VLM described image {} in {}ms ({} chars, {} tokens)",
+                    i + 1,
+                    result.processing_time_ms,
+                    desc.len(),
+                    result.tokens_used
+                );
+                vlm_tokens += result.tokens_used as u64;
+                if !desc.is_empty() {
+                    parts.push(format!("Visual: {}", desc));
+                }
+            }
+            Err(e) => warn!("VLM describe failed for image {}: {}", i + 1, e),
+        }
+
+        if !answered {
+            // Stop here: the message is refused, so no further sidecar calls.
+            unread += 1;
+            break;
+        }
+        if !parts.is_empty() {
+            descriptions.push(parts.join("\n\n"));
         }
     }
-    (user_prompt.to_string(), 0)
+    if let Some(refusal) = refusal_after_read(unread, images.len()) {
+        warn!(
+            "{}: {} of {} image(s) could not be read; refused before inference, {} sidecar tokens not billed",
+            refusal.code(),
+            unread,
+            images.len(),
+            vlm_tokens
+        );
+        return Err(refusal);
+    }
+    // Strip UI markers (<<ATTACHMENTS>>, <<DISPLAY>>, [Attached image:]) that
+    // contain filenames causing LLM hallucinations (v8.15.4+)
+    let clean_prompt = strip_ui_markers(user_prompt);
+    let augmented = crate::vision::augment_prompt_with_vision(&descriptions, &clean_prompt);
+    info!("VLM vision processing used {} tokens total", vlm_tokens);
+    Ok((augmented, vlm_tokens))
+}
+
+/// Reads the carried images (`process_vision_images`) and, only when they were
+/// all read, tracks the sidecar tokens for the job (v8.15.4+ billing). A
+/// refusal bills nothing and records no checkpoint tokens (D21).
+async fn read_images_and_bill(
+    server: &ApiServer,
+    images: &[serde_json::Value],
+    prompt: &str,
+    job_id: Option<u64>,
+    session_id: Option<String>,
+) -> std::result::Result<(String, u64), crate::api::image_input::ImageRefusal> {
+    let (augmented, vlm_tokens) = process_vision_images(server, images, prompt).await?;
+    if vlm_tokens > 0 {
+        if let Some(jid) = job_id {
+            info!("📊 VLM vision used {} tokens for job {}", vlm_tokens, jid);
+            if let Some(cm) = server.checkpoint_manager.read().await.as_ref() {
+                let _ = cm.track_tokens(jid, vlm_tokens, session_id).await;
+            } else {
+                server
+                    .token_tracker
+                    .track_tokens(Some(jid), vlm_tokens as usize, session_id)
+                    .await;
+            }
+        }
+    }
+    Ok((augmented, vlm_tokens))
+}
+
+/// D21: sends the image refusal pair (the `error`, then the `stream_end` that
+/// settles the client's promise). Returns false when the socket is gone.
+async fn send_image_refusal<S>(
+    ws_sender: &mut S,
+    refusal: &crate::api::image_input::ImageRefusal,
+    session_id: Option<&str>,
+    msg_id: Option<&serde_json::Value>,
+) -> bool
+where
+    S: futures::Sink<axum::extract::ws::Message> + Unpin,
+{
+    use futures::SinkExt;
+    if ws_sender
+        .send(axum::extract::ws::Message::Text(
+            refusal.error_frame(session_id, msg_id).to_string(),
+        ))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    ws_sender
+        .send(axum::extract::ws::Message::Text(
+            refusal.stream_end_frame(msg_id).to_string(),
+        ))
+        .await
+        .is_ok()
 }
 
 async fn websocket_handler(
@@ -5258,36 +5446,50 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                     continue;
                                                                 }
 
-                                                                // Vision pre-processing: route images to VLM sidecar (v8.15.3+)
+                                                                // Vision pre-processing: route images to VLM sidecar (v8.15.3+).
+                                                                // D21: images are read or the message is refused here, before
+                                                                // inference, with nothing billed.
                                                                 let mut vlm_tokens_used: u64 = 0;
+                                                                let carried_imgs = crate::api::image_input::carried_images(
+                                                                    decrypted_json.get("images"),
+                                                                );
                                                                 let plaintext_prompt =
-                                                                    match decrypted_json
-                                                                        .get("images")
-                                                                        .and_then(|v| v.as_array())
-                                                                    {
-                                                                        Some(imgs)
-                                                                            if !imgs.is_empty() =>
+                                                                    if carried_imgs.is_empty() {
+                                                                        plaintext_prompt
+                                                                    } else {
+                                                                        info!("Found {} image(s) in encrypted message, routing to VLM sidecar", carried_imgs.len());
+                                                                        match read_images_and_bill(
+                                                                            &server,
+                                                                            &carried_imgs,
+                                                                            &plaintext_prompt,
+                                                                            job_id,
+                                                                            current_session_id
+                                                                                .clone(),
+                                                                        )
+                                                                        .await
                                                                         {
-                                                                            info!("Found {} image(s) in encrypted message, routing to VLM sidecar", imgs.len());
-                                                                            let (augmented, vlm_tokens) = process_vision_images(&server, imgs, &plaintext_prompt).await;
-                                                                            vlm_tokens_used =
-                                                                                vlm_tokens;
-                                                                            // Track VLM tokens for billing (v8.15.4+)
-                                                                            if vlm_tokens > 0 {
-                                                                                if let Some(jid) =
-                                                                                    job_id
-                                                                                {
-                                                                                    info!("📊 VLM vision used {} tokens for job {}", vlm_tokens, jid);
-                                                                                    if let Some(cm) = server.checkpoint_manager.read().await.as_ref() {
-                                                                                    let _ = cm.track_tokens(jid, vlm_tokens, current_session_id.clone()).await;
-                                                                                } else {
-                                                                                    server.token_tracker.track_tokens(Some(jid), vlm_tokens as usize, current_session_id.clone()).await;
-                                                                                }
-                                                                                }
+                                                                            Ok((
+                                                                                augmented,
+                                                                                vlm_tokens,
+                                                                            )) => {
+                                                                                vlm_tokens_used =
+                                                                                    vlm_tokens;
+                                                                                augmented
                                                                             }
-                                                                            augmented
+                                                                            Err(refusal) => {
+                                                                                if !send_image_refusal(
+                                                                                &mut ws_sender,
+                                                                                &refusal,
+                                                                                current_session_id.as_deref(),
+                                                                                json_msg.get("id"),
+                                                                            )
+                                                                            .await
+                                                                            {
+                                                                                break;
+                                                                            }
+                                                                                continue;
+                                                                            }
                                                                         }
-                                                                        _ => plaintext_prompt,
                                                                     };
 
                                                                 // Auto-route image intent to diffusion sidecar (v8.16.1+)
@@ -6212,52 +6414,60 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                             continue;
                         }
 
+                        // D21: images on the frame or in its nested request are read or
+                        // the message is refused here, before inference, nothing billed.
                         let mut vlm_tokens_used: u64 = 0;
-                        let request_value = if let Some(imgs) =
-                            json_msg.get("images").and_then(|v| v.as_array())
-                        {
-                            if !imgs.is_empty() {
-                                info!("Found {} image(s) in plaintext message, routing to VLM sidecar", imgs.len());
-                                let prompt = request_value
-                                    .get("prompt")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("");
-                                let (augmented, vlm_tokens) =
-                                    process_vision_images(&server, imgs, prompt).await;
-                                vlm_tokens_used = vlm_tokens;
-                                // Track VLM tokens for billing (v8.15.4+)
-                                if vlm_tokens > 0 {
-                                    if let Some(jid) = job_id {
-                                        info!(
-                                            "📊 VLM vision used {} tokens for job {}",
-                                            vlm_tokens, jid
-                                        );
-                                        if let Some(cm) =
-                                            server.checkpoint_manager.read().await.as_ref()
-                                        {
-                                            let _ = cm
-                                                .track_tokens(jid, vlm_tokens, session_id.clone())
-                                                .await;
-                                        } else {
-                                            server
-                                                .token_tracker
-                                                .track_tokens(
-                                                    Some(jid),
-                                                    vlm_tokens as usize,
-                                                    session_id.clone(),
-                                                )
-                                                .await;
-                                        }
-                                    }
-                                }
-                                let mut rv = request_value;
-                                rv["prompt"] = serde_json::Value::String(augmented);
-                                rv
-                            } else {
-                                request_value
-                            }
-                        } else {
+                        // The frame's list wins; the nested request's is used only
+                        // when the frame carries none (a client mirroring both is
+                        // read and billed once).
+                        let mut carried_imgs =
+                            crate::api::image_input::carried_images(json_msg.get("images"));
+                        if carried_imgs.is_empty() {
+                            carried_imgs = crate::api::image_input::carried_images(
+                                request_value.get("images"),
+                            );
+                        }
+                        let request_value = if carried_imgs.is_empty() {
                             request_value
+                        } else {
+                            info!(
+                                "Found {} image(s) in plaintext message, routing to VLM sidecar",
+                                carried_imgs.len()
+                            );
+                            let prompt = request_value
+                                .get("prompt")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            match read_images_and_bill(
+                                &server,
+                                &carried_imgs,
+                                &prompt,
+                                job_id,
+                                session_id.clone(),
+                            )
+                            .await
+                            {
+                                Ok((augmented, vlm_tokens)) => {
+                                    vlm_tokens_used = vlm_tokens;
+                                    let mut rv = request_value;
+                                    rv["prompt"] = serde_json::Value::String(augmented);
+                                    rv
+                                }
+                                Err(refusal) => {
+                                    if !send_image_refusal(
+                                        &mut ws_sender,
+                                        &refusal,
+                                        session_id.as_deref(),
+                                        json_msg.get("id"),
+                                    )
+                                    .await
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
                         };
 
                         // Debug: Log the entire request

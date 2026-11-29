@@ -280,6 +280,18 @@ lines = [l for l in example.splitlines()]
 say(any(l.startswith("REQUIRE_MODEL_VALIDATION=") or l.startswith("# REQUIRE_MODEL_VALIDATION=") for l in lines)
     and "set true from U7" in example, "example documents REQUIRE_MODEL_VALIDATION")
 say(any(l.startswith("ACTIVE_SESSIONS_TOKEN=") for l in lines) and "openssl rand -hex 32" in example, "example documents ACTIVE_SESSIONS_TOKEN")
+# Plan D21 (c): without the card-session settings the node skips the vault-session check and serves
+# POST /v1/inference to anyone through Funnel, so the compose must refuse to start without them.
+import re
+addr_list = re.compile(r"^0x[0-9a-fA-F]{40}(,0x[0-9a-fA-F]{40})*$")
+want = {
+    "FIAT_VAULT_ADDRESSES": "0x85143753CDC826A4Bd8d9f7Dc09e10eC34310221,0x3FcA7C4653b8abb739F478A282973E01A4721ddd",
+    "FIAT_BACKEND_AUTH_ADDRESS": "0x9705c17dCE6766da34EC8D590389CCE4B0f1b1E3,0x1DF87D191b3dd4dFDF846751f80c03A2bC83dd2E",
+}
+for var, value in want.items():
+    say(str(env.get(var, "")).startswith("${" + var + ":?"), var + " required by the compose (no default)")
+    given = [l.split("=", 1)[1] for l in lines if l.startswith(var + "=")]
+    say(given == [value] and bool(addr_list.match(value)), var + " in the example with host2's addresses")
 PY
 )"
 while IFS= read -r line; do

@@ -3,10 +3,10 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.67.1-init-ack-count-2026-11-28";
+pub const VERSION: &str = "v8.67.2-uk-host-images-2026-11-28";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.67.1";
+pub const VERSION_NUMBER: &str = "8.67.2";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
@@ -15,13 +15,21 @@ pub const VERSION_MAJOR: u32 = 8;
 pub const VERSION_MINOR: u32 = 67;
 
 /// Patch version number
-pub const VERSION_PATCH: u32 = 1;
+pub const VERSION_PATCH: u32 = 2;
 
 /// Build date
 pub const BUILD_DATE: &str = "2026-11-28";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.67.2 UKH1 U2c (plan D21): /v1/version carries capabilities.imageInput, true only when a vision path (a VLM
+    // sidecar client, VLM_ENDPOINT non-blank) is configured. A host property, not a model property.
+    "image-input-capability",
+    // v8.67.2: a chat message carrying images is read by the vision path or refused BEFORE inference, nothing billed:
+    // IMAGE_INPUT_UNAVAILABLE with no vision path (and always on POST /v1/inference), IMAGE_INPUT_FAILED when any
+    // image cannot be read, IMAGE_INPUT_TOO_MANY over MAX_IMAGES_PER_MESSAGE (default 8). Before, a node with no
+    // sidecar dropped the images silently.
+    "image-input-refused-without-vision",
     // v8.67.1: every session_init_ack (plaintext and encrypted) carries two integers, other_connections (the OTHER live
     // connections holding the job) and work_in_flight (the job's units of work), read from the state the close path
     // reads. 0 and 0 = a close of this connection with no work started on it completes the job.
@@ -770,6 +778,8 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.67.2 - images refused instead of dropped (Nov 28, 2026)
+    "v8.67.2: BREAKING: a client sending images to a node without vision now gets an error (IMAGE_INPUT_UNAVAILABLE, then stream_end with tokens_used 0) instead of a silent drop; an image the sidecar cannot read gives IMAGE_INPUT_FAILED; more than MAX_IMAGES_PER_MESSAGE (default 8) images gives IMAGE_INPUT_TOO_MANY; POST /v1/inference with images gives 400 IMAGE_INPUT_UNAVAILABLE. Nothing is billed for a refusal. /v1/version gains capabilities.imageInput. Markers: image-input-capability, image-input-refused-without-vision.",
     // v8.67.1 - session_init_ack gains two integer fields (Nov 28, 2026); additive, nothing removed
     "v8.67.1: session_init_ack gains other_connections and work_in_flight (integers, on every ack). Additive; a client that ignores unknown fields is unaffected. Marker: init-ack-connection-count.",
     // v8.67.0 - UKH1 UK host on 3XS-Z (Nov 27, 2026)
@@ -1366,6 +1376,9 @@ mod tests {
         // v8.65.4
         assert!(FEATURES.contains(&"ltx-own-result-inputs-cleared"));
         assert!(VERSION_MINOR > 65 || VERSION_PATCH == 4);
+        // v8.67.2 UKH1 U2c
+        assert!(FEATURES.contains(&"image-input-capability"));
+        assert!(FEATURES.contains(&"image-input-refused-without-vision"));
         // v8.67.1
         assert!(FEATURES.contains(&"init-ack-connection-count"));
         // v8.67.0 UKH1
@@ -1605,14 +1618,14 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.67.1"));
+        assert!(version.contains("8.67.2"));
         assert!(version.contains("2026-11-28"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.67.1-init-ack-count-2026-11-28");
-        assert_eq!(VERSION_NUMBER, "8.67.1");
+        assert_eq!(VERSION, "v8.67.2-uk-host-images-2026-11-28");
+        assert_eq!(VERSION_NUMBER, "8.67.2");
         assert_eq!(BUILD_DATE, "2026-11-28");
     }
 

@@ -270,6 +270,33 @@ GET /v1/version
 | `features` | Array<String> | List of supported features |
 | `chains` | Array<Integer> | Supported blockchain network IDs |
 | `breaking_changes` | Array<String> | Notable changes from previous version |
+| `contentChecks` | Object | LTX content checks: mode, pinned bundle hash and breaker state (dynamic) |
+| `capabilities` | Object | Runtime host capabilities (v8.67.2+). A field absent here (older node) means unknown, not false |
+| `capabilities.imageInput` | Boolean | `true` only when this host has a vision path configured (a VLM sidecar client, `VLM_ENDPOINT` non-blank). It is a host property, not a model property: a text-only model can read images through the host's sidecar. When `false`, a chat message carrying images is refused with `IMAGE_INPUT_UNAVAILABLE` (see [Image input](#image-input-v8672)) |
+
+#### Image input (v8.67.2+)
+
+Chat messages may carry `images` (an array of `{ "data": "<base64>", "format": "png" }`) on the WebSocket
+(`prompt`, `inference` and encrypted chat frames). The node reads each image through its VLM sidecar (OCR plus a
+brief description) and adds the result to the prompt. Before 8.67.2 a node with no sidecar dropped the images
+silently and answered as if none were sent. From 8.67.2 a message that carries images is refused BEFORE inference:
+
+| Code | When | Billing |
+|------|------|---------|
+| `IMAGE_INPUT_UNAVAILABLE` | The host has no vision path (`capabilities.imageInput` is `false`), or the request came over `POST /v1/inference`, which never reads images | Nothing billed, no checkpoint tokens |
+| `IMAGE_INPUT_FAILED` | The host has a vision path but could not read at least one of the images (both OCR and description failed, or the entry has no base64 `data` string). Entries with no `data` string are found before any sidecar call; reading stops at the first image the sidecar fails on | Nothing billed, including the sidecar tokens spent on images read before it |
+| `IMAGE_INPUT_TOO_MANY` | More images on one message than the host's cap, `MAX_IMAGES_PER_MESSAGE` (default 8; unset, blank, 0 or not a number = 8). Checked before any sidecar call | Nothing billed |
+
+On the WebSocket the refusal is an `error` frame `{ "type": "error", "code": ..., "message": ..., "session_id": ..., "id": <request id> }`
+followed by `{ "type": "stream_end", "reason": "error", "tokens_used": 0, "id": <request id> }`, sent in the clear like the
+other pre-inference refusals (the message never contains user content). The session stays open: resend without the images,
+or pick a host whose `capabilities.imageInput` is `true`.
+
+An entry counts as an image unless it is `null`, an empty string, or an object whose fields other than `format` are all
+null or empty. An `images` value that is not an array but is not empty (for example one object) counts as one image.
+Where images go:
+- **Encrypted sessions:** inside the encrypted payload (`{"prompt": ..., "images": [...]}` before sealing). An `images` field on the outer `encrypted_message` frame is ignored.
+- **Plaintext frames:** the frame's top-level `images`; the nested `request.images` is used only when the frame carries none (a client sending both is read and billed once, from the frame list).
 
 #### Status Codes
 
@@ -545,6 +572,9 @@ Submit a text generation request to a specific model.
 > `job_id` with no session gate and bills against it, so billed inference on such a host goes over
 > the authenticated WebSocket (`/v1/ws`) only. Wallet-only hosts are unchanged. Use `/v1/version`
 > for a post-deploy smoke test on a vault host, not this route.
+>
+> **Images (v8.67.2+).** This route never reads images. A body carrying a non-empty `images` field is refused with
+> `400 {"error":"IMAGE_INPUT_UNAVAILABLE"}` before inference, nothing billed (before 8.67.2 the field was ignored).
 
 #### Request
 
@@ -2940,6 +2970,9 @@ After cancellation, the session is immediately ready for new prompts — the can
 | `MODEL_UNAVAILABLE` | Requested model not loaded | Try alternative model |
 | `CONTEXT_TOO_LARGE` | Conversation exceeds limits | Truncate context |
 | `CIRCUIT_OPEN` | Service temporarily unavailable | Wait and retry |
+| `IMAGE_INPUT_UNAVAILABLE` | The message carries images and this host has no vision path (v8.67.2+); nothing billed | Resend without images, or use a host with `capabilities.imageInput: true` |
+| `IMAGE_INPUT_FAILED` | The host's vision sidecar could not read an attached image (v8.67.2+); nothing billed | Retry later, or resend without that image |
+| `IMAGE_INPUT_TOO_MANY` | More images on one message than the host's `MAX_IMAGES_PER_MESSAGE` (default 8) (v8.67.2+); nothing billed | Split the images over several messages |
 
 ---
 
