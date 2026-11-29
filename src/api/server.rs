@@ -28,7 +28,8 @@ use crate::crypto::SessionKeyStore;
 use crate::inference::LlmEngine;
 use crate::p2p::Node;
 use crate::utils::context::{
-    build_prompt_with_context, count_context_tokens, extract_latest_user_message,
+    build_prompt_with_context, build_prompt_with_history_window, count_context_tokens,
+    extract_latest_user_message, stable_history_start,
 };
 use sha2::{Digest, Sha256};
 
@@ -392,6 +393,9 @@ pub struct ApiServer {
         Arc<std::sync::RwLock<Option<Arc<crate::transcoder::result_store::ResultStore>>>>,
     /// SCI-C D17: cancels the running expiry sweeper (one per checkpoint manager).
     expiry_sweeper: Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>>,
+    /// UKH1 U10: cancels the session context sweeper and settle-release
+    /// tasks (started with the engine, only when reuse is enabled).
+    session_context_tasks: Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>>,
     /// 8.63.0: sessions the node has decided to settle. Shared with the
     /// checkpoint manager (`CheckpointManager::with_settled_sessions`).
     settled_sessions: Arc<crate::api::session_settled::SettledSessions>,
@@ -542,6 +546,7 @@ impl ApiServer {
             job_work: job_work_for(&checkpoint_manager_slot, &ltx_tracker_slot),
             transcode_results: Arc::new(std::sync::RwLock::new(None)),
             expiry_sweeper: Arc::new(std::sync::Mutex::new(None)),
+            session_context_tasks: Arc::new(std::sync::Mutex::new(None)),
             settled_sessions: Arc::new(crate::api::session_settled::SettledSessions::new()),
             session_key_store: Arc::new(SessionKeyStore::new()),
             active_sessions_token: None,
@@ -731,6 +736,7 @@ impl ApiServer {
             job_work: job_work_for(&checkpoint_manager_slot, &ltx_tracker_slot),
             transcode_results: Arc::new(std::sync::RwLock::new(transcode_results)),
             expiry_sweeper: Arc::new(std::sync::Mutex::new(None)),
+            session_context_tasks: Arc::new(std::sync::Mutex::new(None)),
             settled_sessions: Arc::new(crate::api::session_settled::SettledSessions::new()),
             session_key_store: Arc::new(SessionKeyStore::new()),
             max_images_per_message: crate::api::image_input::max_images_per_message_from_env(
@@ -935,6 +941,7 @@ impl ApiServer {
             job_work: self.job_work.clone(),
             transcode_results: self.transcode_results.clone(),
             expiry_sweeper: self.expiry_sweeper.clone(),
+            session_context_tasks: self.session_context_tasks.clone(),
             settled_sessions: self.settled_sessions.clone(),
             session_key_store: self.session_key_store.clone(),
             active_sessions_token: self.active_sessions_token.clone(),
@@ -987,7 +994,238 @@ impl ApiServer {
     }
 
     pub async fn set_engine(&self, engine: Arc<LlmEngine>) {
-        *self.engine.write().await = Some(engine);
+        *self.engine.write().await = Some(engine.clone());
+        self.start_session_context_tasks(engine);
+    }
+
+    /// UKH1 U10 (plan D22f): with `LLAMA_SESSION_CONTEXT_REUSE=true`, start
+    /// (or restart, for a new engine) the two tasks that drop a kept session
+    /// context: on settlement of its job, and the sweep for idle contexts,
+    /// closed connections and settled jobs. With reuse off nothing is started.
+    fn start_session_context_tasks(&self, engine: Arc<LlmEngine>) {
+        let mut slot = self
+            .session_context_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(previous) = slot.take() {
+            previous.cancel();
+        }
+        if !engine.session_reuse_enabled() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            warn!("[U10] no runtime to run the session context tasks");
+            return;
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        *slot = Some(cancel.clone());
+        let idle = engine.session_reuse_idle();
+        info!(
+            "[U10] session context reuse on: idle drop after {} s, sweep every {} s",
+            idle.as_secs(),
+            crate::api::session_context_release::SWEEP_INTERVAL.as_secs()
+        );
+        runtime.spawn(crate::api::session_context_release::run_settled_release(
+            engine.clone(),
+            self.settled_sessions.clone(),
+            cancel.clone(),
+        ));
+        runtime.spawn(crate::api::session_context_release::run_sweeper(
+            engine,
+            self.settled_sessions.clone(),
+            idle,
+            crate::api::session_context_release::SWEEP_INTERVAL,
+            cancel,
+        ));
+    }
+
+    /// UKH1 U10: drop every kept session context at an orderly stop. Bounded,
+    /// so a running generation cannot hang the stop. Returns how many went.
+    pub async fn release_session_contexts_for_shutdown(&self) -> usize {
+        let engine = self.engine.read().await.clone();
+        match engine {
+            Some(engine) if engine.session_reuse_enabled() => {
+                crate::api::session_context_release::release_all_for_shutdown(engine).await
+            }
+            _ => 0,
+        }
+    }
+
+    /// The in-memory chat session store (per session id conversation history).
+    pub fn session_store(
+        &self,
+    ) -> &Arc<RwLock<crate::api::websocket::session_store::SessionStore>> {
+        &self.session_store
+    }
+
+    /// The engine slot, for a connection's
+    /// [`ConnectionReuseGuard`](crate::api::session_context_release::ConnectionReuseGuard).
+    pub fn engine_slot(&self) -> crate::api::session_context_release::EngineSlot {
+        self.engine.clone()
+    }
+
+    /// What one encrypted WebSocket chat turn hands to inference: the new
+    /// user message, the history to render, and (UKH1 U10) the reuse owner.
+    ///
+    /// Without an owner this is the behaviour before 8.67.3: the session's
+    /// last 20 messages, of which the prompt builder renders the last 10.
+    /// An owner is returned only when the engine has session context reuse
+    /// on, this connection holds `session_key` for the session, a job id is
+    /// known and the session has no LoRA adapter. Then the history is ALL the
+    /// stored messages from [`stable_history_start`] on (plan D22d), chosen
+    /// with exact token counts, and the caller must render every message of
+    /// it. If the counts cannot be had (no engine, model not loaded) the turn
+    /// falls back to the behaviour without an owner.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn session_turn_inputs(
+        &self,
+        conn_id: &str,
+        session_id: Option<&str>,
+        job_id: Option<u64>,
+        session_key: Option<&[u8; 32]>,
+        adapter_free: bool,
+        requested_model: &str,
+        plaintext_prompt: &str,
+        reuse_alive: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> (
+        String,
+        Vec<crate::job_processor::Message>,
+        Option<crate::inference::session_reuse::ReuseOwner>,
+    ) {
+        let Some(sid) = session_id else {
+            return (plaintext_prompt.to_string(), Vec::new(), None);
+        };
+        // Reuse candidate? The job is the one the request will bill
+        // (`request_job`), so a settlement of it releases this context.
+        let reuse_job = crate::api::session_settled::request_job(job_id, Some(sid));
+        let reuse_engine = match (session_key, reuse_job, adapter_free) {
+            (Some(_), Some(_), true) => self
+                .engine
+                .read()
+                .await
+                .clone()
+                .filter(|e| e.session_reuse_enabled()),
+            _ => None,
+        };
+        let (all, recent) = {
+            let store = self.session_store.read().await;
+            match store.get_session(sid).await {
+                Some(session) => (
+                    if reuse_engine.is_some() {
+                        Some(session.get_all_messages())
+                    } else {
+                        None
+                    },
+                    session.get_context_messages(),
+                ),
+                None => return (plaintext_prompt.to_string(), Vec::new(), None),
+            }
+        };
+        // Extraction searches for the last stored reply, which both views end with.
+        let todays = |history: Vec<crate::job_processor::Message>| {
+            if history.is_empty() {
+                (plaintext_prompt.to_string(), Vec::new(), None)
+            } else {
+                let latest = extract_latest_user_message(plaintext_prompt, &history);
+                info!(
+                    "📝 Multi-turn: extracted latest user message ({} chars) from prompt ({} chars), {} history messages",
+                    latest.len(), plaintext_prompt.len(), history.len()
+                );
+                (latest, history, None)
+            }
+        };
+        let (Some(engine), Some(all), Some(key), Some(job)) =
+            (reuse_engine, all, session_key, reuse_job)
+        else {
+            return todays(recent);
+        };
+        let model_id = self.resolve_model_id(&engine, requested_model).await;
+        let Some(n_ctx) = engine.model_context_size(&model_id) else {
+            return todays(recent);
+        };
+        // Plan D22i: read the client's transcript against the stored
+        // conversation. When the client has gone back (regenerate, edit,
+        // branch) the stored history is cut to the point the transcript
+        // still holds, so the stale turns are not sent to the model again.
+        let mut all = all;
+        let latest = match crate::utils::context::reconcile_transcript(plaintext_prompt, &all) {
+            Some(turn) => {
+                if let Some(keep) = turn.keep_history.filter(|keep| *keep < all.len()) {
+                    let dropped = self
+                        .session_store
+                        .read()
+                        .await
+                        .truncate_session_history(sid, keep)
+                        .await;
+                    info!(
+                        "📝 Multi-turn (context reuse): the client went back; history cut from {} to {} messages ({} dropped)",
+                        all.len(),
+                        keep,
+                        dropped
+                    );
+                    all.truncate(keep);
+                }
+                turn.latest
+            }
+            None if all.is_empty() => plaintext_prompt.to_string(),
+            None => extract_latest_user_message(plaintext_prompt, &all),
+        };
+        // Exact counts from the loaded model's tokenizer. Blocking: it waits
+        // behind a running generation, as the request itself would.
+        let counted = {
+            let engine = engine.clone();
+            let mut texts: Vec<String> = all.iter().map(|m| m.content.clone()).collect();
+            texts.push(latest.clone());
+            tokio::task::spawn_blocking(move || {
+                let refs: Vec<&str> = texts.iter().map(|t| t.as_str()).collect();
+                engine.count_tokens_many(&model_id, &refs)
+            })
+            .await
+        };
+        let counts = match counted {
+            Ok(Ok(counts)) if counts.len() == all.len() + 1 => counts,
+            _ => {
+                warn!("[U10] token counts unavailable; this turn runs without context reuse");
+                return todays(recent);
+            }
+        };
+        let sized: Vec<(bool, usize)> = all
+            .iter()
+            .zip(counts.iter())
+            .map(|(m, tokens)| (m.role == "user", *tokens))
+            .collect();
+        let start = stable_history_start(&sized, counts[all.len()], n_ctx);
+        info!(
+            "📝 Multi-turn (context reuse): latest user message {} chars, {} of {} history messages from index {}",
+            latest.len(),
+            all.len() - start,
+            all.len(),
+            start
+        );
+        let owner = crate::inference::session_reuse::ReuseOwner::new(
+            conn_id,
+            sid,
+            job,
+            key,
+            reuse_alive.clone(),
+        );
+        (latest, all[start..].to_vec(), Some(owner))
+    }
+
+    /// The loaded model a request for `requested` runs on (the rule
+    /// `handle_streaming_request` applies).
+    async fn resolve_model_id(&self, engine: &LlmEngine, requested: &str) -> String {
+        if requested == "tiny-vicuna" || requested.is_empty() {
+            self.default_model_id.read().await.clone()
+        } else if engine
+            .list_loaded_models()
+            .await
+            .contains(&requested.to_string())
+        {
+            requested.to_string()
+        } else {
+            self.default_model_id.read().await.clone()
+        }
     }
 
     pub async fn set_default_model_id(&self, model_id: String) {
@@ -1581,6 +1819,14 @@ impl ApiServer {
         {
             sweeper.cancel();
         }
+        if let Some(tasks) = self
+            .session_context_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            tasks.cancel();
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -1882,6 +2128,7 @@ impl ApiServer {
         request: InferenceRequest,
         client_ip: String,
         cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+        reuse: Option<crate::inference::session_reuse::ReuseOwner>,
         session_adapter: crate::training::serve::SessionAdapter,
         proof_session_key: Option<[u8; 32]>,
     ) -> Result<
@@ -2036,11 +2283,22 @@ impl ApiServer {
         } else {
             request.prompt.clone()
         };
-        let full_prompt = build_prompt_with_context(
-            &request.conversation_context,
-            &prompt_with_search,
-            request.thinking.as_deref(),
-        );
+        // U10 (plan D22d): with a reuse owner the caller has already chosen
+        // the history window (`session_turn_inputs`) and every message of it
+        // is rendered. Without one, the last-10 rule as before 8.67.3.
+        let full_prompt = if reuse.is_some() {
+            build_prompt_with_history_window(
+                &request.conversation_context,
+                &prompt_with_search,
+                request.thinking.as_deref(),
+            )
+        } else {
+            build_prompt_with_context(
+                &request.conversation_context,
+                &prompt_with_search,
+                request.thinking.as_deref(),
+            )
+        };
 
         if !request.conversation_context.is_empty() {
             info!(
@@ -2106,7 +2364,7 @@ impl ApiServer {
 
         // Run streaming inference with real model
         let (token_stream, result_rx) = engine
-            .run_inference_stream_with_adapter(engine_request, adapter_path)
+            .run_inference_stream_for_session(engine_request, adapter_path, reuse)
             .await
             .map_err(|e| {
                 error!("Failed to start streaming inference: {}", e);
@@ -3350,6 +3608,15 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
         server.session_key_store.clone(),
         uuid::Uuid::new_v4().to_string(),
     );
+
+    // UKH1 U10 (plan D22f): this connection's liveness for session context
+    // reuse. On every exit the guard sets the flag false and releases what the
+    // engine keeps for this connection.
+    let reuse_guard = crate::api::session_context_release::ConnectionReuseGuard::new(
+        server.engine_slot(),
+        connection_keys.conn_id().to_string(),
+    );
+    let reuse_alive = reuse_guard.alive();
 
     // Track session information for settlement
     let mut session_id: Option<String> = None;
@@ -5636,48 +5903,37 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                 );
 
                                                                 // Fetch session conversation history for proper multi-turn formatting (v8.22.5+)
+                                                                // U10: with session context reuse on (and a session key, a job
+                                                                // and no adapter) the whole stored history from a stable start
+                                                                // is handed over, with the session's reuse owner.
                                                                 let (
                                                                     effective_prompt,
-                                                                    conversation_context_json,
-                                                                ) = if let Some(ref sid) =
-                                                                    current_session_id
-                                                                {
-                                                                    let store = server
-                                                                        .session_store
-                                                                        .read()
-                                                                        .await;
-                                                                    if let Some(session) =
-                                                                        store.get_session(sid).await
-                                                                    {
-                                                                        let history = session
-                                                                            .get_context_messages();
-                                                                        if !history.is_empty() {
-                                                                            let latest = extract_latest_user_message(&plaintext_prompt, &history);
-                                                                            info!(
-                                                                                "📝 Multi-turn: extracted latest user message ({} chars) from prompt ({} chars), {} history messages",
-                                                                                latest.len(), plaintext_prompt.len(), history.len()
-                                                                            );
-                                                                            (latest, serde_json::to_value(&history).unwrap_or(json!([])))
-                                                                        } else {
-                                                                            (
-                                                                                plaintext_prompt
-                                                                                    .clone(),
-                                                                                json!([]),
-                                                                            )
-                                                                        }
-                                                                    } else {
-                                                                        (
-                                                                            plaintext_prompt
-                                                                                .clone(),
-                                                                            json!([]),
-                                                                        )
-                                                                    }
-                                                                } else {
-                                                                    (
-                                                                        plaintext_prompt.clone(),
-                                                                        json!([]),
+                                                                    turn_history,
+                                                                    reuse_owner,
+                                                                ) = server
+                                                                    .session_turn_inputs(
+                                                                        connection_keys.conn_id(),
+                                                                        current_session_id.as_deref(),
+                                                                        job_id,
+                                                                        Some(&session_key),
+                                                                        matches!(
+                                                                            session_adapter,
+                                                                            crate::training::serve::SessionAdapter::None
+                                                                        ),
+                                                                        &model,
+                                                                        &plaintext_prompt,
+                                                                        &reuse_alive,
                                                                     )
-                                                                };
+                                                                    .await;
+                                                                if reuse_owner.is_some() {
+                                                                    // only such a connection has anything to release at close
+                                                                    reuse_guard.mark_used();
+                                                                }
+                                                                let conversation_context_json =
+                                                                    serde_json::to_value(
+                                                                        &turn_history,
+                                                                    )
+                                                                    .unwrap_or(json!([]));
 
                                                                 let mut request_value = json!({
                                                                     "model": model,
@@ -5747,6 +6003,7 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                             request,
                                                                             "ws-client".to_string(),
                                                                             cancel_flag.clone(),
+                                                                            reuse_owner,
                                                                             session_adapter.clone(),
                                                                             proof_key,
                                                                         )
@@ -6516,6 +6773,7 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                     request,
                                     "ws-client".to_string(),
                                     cancel_flag.clone(),
+                                    None,
                                     session_adapter.clone(),
                                     proof_key,
                                 )

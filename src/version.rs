@@ -3,10 +3,10 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.67.2-uk-host-images-2026-11-28";
+pub const VERSION: &str = "v8.67.3-session-context-reuse-2026-11-29";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.67.2";
+pub const VERSION_NUMBER: &str = "8.67.3";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
@@ -15,13 +15,23 @@ pub const VERSION_MAJOR: u32 = 8;
 pub const VERSION_MINOR: u32 = 67;
 
 /// Patch version number
-pub const VERSION_PATCH: u32 = 2;
+pub const VERSION_PATCH: u32 = 3;
 
 /// Build date
-pub const BUILD_DATE: &str = "2026-11-28";
+pub const BUILD_DATE: &str = "2026-11-29";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.67.3 UKH1 U10 (plan D22): LLAMA_SESSION_CONTEXT_REUSE=true (unset, empty or false = off = the behaviour
+    // before 8.67.3) keeps ONE llama context alive between the turns of one encrypted WebSocket chat session, so a
+    // follow-up turn decodes only its new tokens. Owner = connection + session + job + a tag of the session key; any
+    // other request drops it first (never two contexts in VRAM). Dropped on WebSocket close, settlement, idle
+    // (LLAMA_SESSION_CONTEXT_IDLE_SECS, default 600), model unload and orderly stop. Nothing changes on the wire and
+    // billing counters are those of the no-reuse path. With the setting on, the prompt is built from all stored
+    // history that fits (a stable window) instead of the last 10 messages, and a client transcript that has gone
+    // back (regenerate, edit, branch) cuts the stored history to the point it still holds. On every host: the latest
+    // user message is found by walking the stored conversation through the client transcript in order.
+    "session-context-reuse",
     // v8.67.2 UKH1 U2c (plan D21): /v1/version carries capabilities.imageInput, true only when a vision path (a VLM
     // sidecar client, VLM_ENDPOINT non-blank) is configured. A host property, not a model property.
     "image-input-capability",
@@ -778,6 +788,8 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.67.3 - session context reuse (Nov 29, 2026); nothing changes on the wire
+    "v8.67.3: no wire change. New optional settings LLAMA_SESSION_CONTEXT_REUSE (unset = off = unchanged) and LLAMA_SESSION_CONTEXT_IDLE_SECS (default 600). With reuse on, an encrypted WebSocket chat's prompt is built from all stored history that fits the context (not the last 10 messages) and follow-up turns start sooner; when the client's transcript shows it went back (regenerate, edit, branch), the stored history is cut to the point the transcript still holds. On every host: when a client inlines the previous reply without its thinking block, the latest user message is now extracted instead of the whole transcript being taken as the new message. Marker: session-context-reuse.",
     // v8.67.2 - images refused instead of dropped (Nov 28, 2026)
     "v8.67.2: BREAKING: a client sending images to a node without vision now gets an error (IMAGE_INPUT_UNAVAILABLE, then stream_end with tokens_used 0) instead of a silent drop; an image the sidecar cannot read gives IMAGE_INPUT_FAILED; more than MAX_IMAGES_PER_MESSAGE (default 8) images gives IMAGE_INPUT_TOO_MANY; POST /v1/inference with images gives 400 IMAGE_INPUT_UNAVAILABLE. Nothing is billed for a refusal. /v1/version gains capabilities.imageInput. Markers: image-input-capability, image-input-refused-without-vision.",
     // v8.67.1 - session_init_ack gains two integer fields (Nov 28, 2026); additive, nothing removed
@@ -1376,6 +1388,8 @@ mod tests {
         // v8.65.4
         assert!(FEATURES.contains(&"ltx-own-result-inputs-cleared"));
         assert!(VERSION_MINOR > 65 || VERSION_PATCH == 4);
+        // v8.67.3 UKH1 U10
+        assert!(FEATURES.contains(&"session-context-reuse"));
         // v8.67.2 UKH1 U2c
         assert!(FEATURES.contains(&"image-input-capability"));
         assert!(FEATURES.contains(&"image-input-refused-without-vision"));
@@ -1618,15 +1632,15 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.67.2"));
-        assert!(version.contains("2026-11-28"));
+        assert!(version.contains("8.67.3"));
+        assert!(version.contains("2026-11-29"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.67.2-uk-host-images-2026-11-28");
-        assert_eq!(VERSION_NUMBER, "8.67.2");
-        assert_eq!(BUILD_DATE, "2026-11-28");
+        assert_eq!(VERSION, "v8.67.3-session-context-reuse-2026-11-29");
+        assert_eq!(VERSION_NUMBER, "8.67.3");
+        assert_eq!(BUILD_DATE, "2026-11-29");
     }
 
     #[test]

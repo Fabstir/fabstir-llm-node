@@ -1290,6 +1290,13 @@ async fn node_main() -> Result<()> {
     // bound applies, `drained` may come back false with a session still open,
     // and a generation may still be decoding after this returns (it ends with
     // the process below). Then the node leaves the network.
+    // U10: drop any kept session context first (cache buffers cleared,
+    // snapshot bytes and token list zeroised). Bounded: a generation still
+    // running holds the engine and is not waited for.
+    let released = api_server.release_session_contexts_for_shutdown().await;
+    if released > 0 {
+        println!("♻️  Session context released: {released}");
+    }
     let drained = api_server.shutdown().await;
     if !drained {
         println!("⚠️  API server still draining after the shutdown bound; continuing");

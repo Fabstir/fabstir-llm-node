@@ -278,6 +278,24 @@ impl WebSocketSession {
         self.conversation_history.clone()
     }
 
+    /// Keep only the first `keep` messages (UKH1 U10, plan D22i: the client
+    /// went back to an earlier point of the conversation). Returns how many
+    /// messages were dropped.
+    pub fn truncate_history(&mut self, keep: usize) -> usize {
+        if keep >= self.conversation_history.len() {
+            return 0;
+        }
+        let dropped = self.conversation_history.len() - keep;
+        self.conversation_history.truncate(keep);
+        self.total_memory_used = self
+            .conversation_history
+            .iter()
+            .map(Self::calculate_message_size)
+            .sum();
+        self.last_activity = Instant::now();
+        dropped
+    }
+
     pub fn clear(&mut self) {
         self.conversation_history.clear();
         self.total_memory_used = 0;

@@ -7,6 +7,7 @@ pub mod engine;
 pub mod format;
 pub mod llama_settings;
 pub mod models;
+pub mod session_reuse;
 
 // Re-export main types for convenience
 pub use chat_template::ChatTemplate;

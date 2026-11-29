@@ -16,18 +16,40 @@ pub fn build_prompt_with_context(
     prompt: &str,
     thinking: Option<&str>,
 ) -> String {
-    // Get template from environment variable
-    let template_name =
-        std::env::var("MODEL_CHAT_TEMPLATE").unwrap_or_else(|_| "harmony".to_string());
-
-    let template = ChatTemplate::from_str(&template_name).unwrap_or(ChatTemplate::Harmony); // Default to Harmony for GPT-OSS-20B
-
     // Take last 10 messages maximum
     let recent_context = if context.len() > 10 {
         &context[context.len() - 10..]
     } else {
         context
     };
+
+    build_prompt_from_window(recent_context, prompt, thinking)
+}
+
+/// Build the prompt from an ALREADY CHOSEN history window (UKH1 U10, plan
+/// D22d). Session context reuse needs the prompt of turn N to begin with the
+/// prompt of turn N-1, which the last-10 rule above breaks from turn 7 on;
+/// the caller chooses the window with [`stable_history_start`] instead and
+/// every message it passes is rendered. Formatting is the same code as
+/// [`build_prompt_with_context`].
+pub fn build_prompt_with_history_window(
+    window: &[Message],
+    prompt: &str,
+    thinking: Option<&str>,
+) -> String {
+    build_prompt_from_window(window, prompt, thinking)
+}
+
+fn build_prompt_from_window(
+    recent_context: &[Message],
+    prompt: &str,
+    thinking: Option<&str>,
+) -> String {
+    // Get template from environment variable
+    let template_name =
+        std::env::var("MODEL_CHAT_TEMPLATE").unwrap_or_else(|_| "harmony".to_string());
+
+    let template = ChatTemplate::from_str(&template_name).unwrap_or(ChatTemplate::Harmony); // Default to Harmony for GPT-OSS-20B
 
     // Build message list for template, stripping any pre-existing chat markers
     // This prevents double-formatting when SDK/client pre-formats messages
@@ -408,18 +430,26 @@ pub fn extract_latest_user_message(prompt: &str, session_history: &[Message]) ->
         return prompt.to_string();
     }
 
-    // Find the last assistant message in the session history
-    let last_assistant = session_history.iter().rev().find(|m| m.role == "assistant");
+    // 8.67.3 (plan D22e): when the client's transcript holds the stored
+    // conversation in order, the split point is exact.
+    if let Some(latest) = aligned_latest_message(prompt, session_history) {
+        return latest;
+    }
 
+    // Otherwise the rule before 8.67.3: the first occurrence of the last
+    // stored reply (and, new, of that reply as shown without its thinking).
+    let last_assistant = session_history.iter().rev().find(|m| m.role == "assistant");
     if let Some(assistant_msg) = last_assistant {
-        // Find the assistant's response text in the prompt
         let needle = assistant_msg.content.trim();
-        if !needle.is_empty() {
-            if let Some(pos) = prompt.find(needle) {
-                let after = &prompt[pos + needle.len()..];
-                let trimmed = after.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
+        let shown = strip_think_block(needle);
+        for reply in [needle, shown] {
+            if reply.is_empty() {
+                continue;
+            }
+            if let Some(pos) = prompt.find(reply) {
+                let after = prompt[pos + reply.len()..].trim();
+                if !after.is_empty() {
+                    return after.to_string();
                 }
             }
         }
@@ -427,6 +457,332 @@ pub fn extract_latest_user_message(prompt: &str, session_history: &[Message]) ->
 
     // Fallback: return the full prompt
     prompt.to_string()
+}
+
+/// The new user message, found by walking the stored conversation through the
+/// client's transcript in order (8.67.3, plan D22e). `None` unless EVERY
+/// stored message up to the last reply is found, each after the one before.
+///
+/// Why: the Platformless UI sends `User: u1\n\nAssistant: a1\n\nUser: u2`,
+/// and searching the whole transcript for the last reply goes wrong when
+/// that reply occurs more than once. A short reply ("Yes.", "7") occurs
+/// earlier, and the first occurrence then returns a piece of the transcript
+/// as the new message; a user who pastes a transcript puts it later, and the
+/// last occurrence would cut their message short. Walking in order, each
+/// match lies at or before the message's real place, so the text returned
+/// always contains the whole new message.
+///
+/// A stored reply is looked for as stored and then as a client shows it,
+/// without its thinking block (a client may inline either). For the last
+/// reply an occurrence followed by a `User:` label is preferred, which keeps
+/// a one-letter reply from matching inside the word "Assistant".
+fn aligned_latest_message(prompt: &str, history: &[Message]) -> Option<String> {
+    let last_reply_at = history.iter().rposition(|m| m.role == "assistant")?;
+    let mut cursor = 0usize;
+    for message in &history[..last_reply_at] {
+        let stored = message.content.trim();
+        let shown = if message.role == "assistant" {
+            strip_think_block(stored)
+        } else {
+            stored
+        };
+        if stored.is_empty() || shown.is_empty() {
+            // nothing a client could have inlined (for example a reply cut
+            // off while still thinking, shown without it): skip
+            continue;
+        }
+        let end = [stored, shown].iter().find_map(|needle| {
+            prompt[cursor..]
+                .find(needle)
+                .map(|p| cursor + p + needle.len())
+        })?;
+        cursor = end;
+    }
+
+    let stored = history[last_reply_at].content.trim();
+    let shown = strip_think_block(stored);
+    let candidates: Vec<&str> = if shown == stored {
+        vec![stored]
+    } else {
+        vec![stored, shown]
+    };
+    let rest = &prompt[cursor..];
+    // first an occurrence followed by the UI's `User:` label, then any
+    for labelled_only in [true, false] {
+        for reply in &candidates {
+            if reply.is_empty() {
+                continue;
+            }
+            for (pos, _) in rest.match_indices(reply) {
+                let after = rest[pos + reply.len()..].trim();
+                if after.is_empty() {
+                    continue;
+                }
+                if !labelled_only || after.starts_with("User:") {
+                    return Some(after.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `reply` without its reasoning: the text after the first `</think>`,
+/// trimmed. A reply with no thinking is returned unchanged; a reply that is
+/// only (or an unfinished) thinking block gives the empty string.
+pub(crate) fn strip_think_block(reply: &str) -> &str {
+    match reply.find("</think>") {
+        Some(end) => reply[end + "</think>".len()..].trim(),
+        None if reply.trim_start().starts_with("<think>") => "",
+        None => reply,
+    }
+}
+
+/// What one turn of a labelled client transcript means for the stored
+/// conversation (UKH1 U10, plan D22i).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptTurn {
+    /// The new user message (what follows the last reply the client kept).
+    pub latest: String,
+    /// `Some(n)`: the client's conversation stops after the first `n` stored
+    /// messages (it regenerated or edited a later message, or branched), so
+    /// the stored history must be cut to `n` before this turn. `None`: the
+    /// stored history stands.
+    pub keep_history: Option<usize>,
+}
+
+/// Read a labelled transcript (`User: ...` / `Assistant: ...`, the
+/// Platformless UI's form) against the stored conversation.
+///
+/// The UI sends every kept reply back exactly as the node streamed it, so a
+/// stored reply is an anchor: it is looked for directly after an
+/// `Assistant:` label and directly before a `User:` label, each anchor after
+/// the one before. Then:
+/// - the LAST stored reply is there: an ordinary turn, the new message is
+///   what follows it (`keep_history: None`). Older replies may be missing
+///   (the UI replaces them with a summary in a long chat); the stored history
+///   is kept, it is fuller than the summary.
+/// - the last stored reply is NOT there but an earlier one is: the client
+///   has gone back (regenerate, edit, branch). The history is cut after the
+///   latest stored reply the transcript still holds, and the new message is
+///   everything after it. Nothing the client sent is lost: whatever follows
+///   the anchor is in the new message.
+/// - the transcript has no `Assistant:` turn and is exactly the stored first
+///   message: the first turn is being regenerated, the history is cut to 0.
+/// - anything else: `None` (the caller uses `extract_latest_user_message`
+///   and leaves the history alone).
+///
+/// A last reply the client received only in part (a connection dropped
+/// mid-stream: its copy is a beginning of the stored one) still counts as
+/// there, so that turn's message (and any file text it carried) is not
+/// rolled back.
+pub fn reconcile_transcript(prompt: &str, history: &[Message]) -> Option<TranscriptTurn> {
+    let replies: Vec<(usize, &str)> = history
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == "assistant")
+        .map(|(i, m)| (i, m.content.trim()))
+        .filter(|(_, text)| !text.is_empty())
+        .collect();
+    if replies.is_empty() {
+        return None;
+    }
+
+    if !has_assistant_label(prompt) {
+        // No reply in the transcript at all. The one case with evidence:
+        // the first stored message sent again, alone.
+        let first = history.first()?;
+        let bare = prompt.trim();
+        let stored = first.content.trim();
+        let unlabelled = bare.strip_prefix("User:").map(str::trim_start);
+        if first.role == "user"
+            && !bare.is_empty()
+            && (bare == stored || unlabelled == Some(stored))
+        {
+            return Some(TranscriptTurn {
+                latest: bare.to_string(),
+                keep_history: Some(0),
+            });
+        }
+        return None;
+    }
+
+    let last = replies.len() - 1;
+    let ordinary = |end: usize| TranscriptTurn {
+        latest: prompt[end..].trim().to_string(),
+        keep_history: None,
+    };
+    let back_to = |end: usize, reply: usize| TranscriptTurn {
+        latest: prompt[end..].trim().to_string(),
+        keep_history: Some(replies[reply].0 + 1),
+    };
+    match align_replies(prompt, &replies, 0) {
+        // every stored reply, in order: an ordinary turn
+        Ok(end) => Some(ordinary(end)),
+        // The transcript begins with this conversation and holds its first
+        // `held` replies, then departs from it.
+        Err(held) if held >= 1 => {
+            let end = align_replies(prompt, &replies[..held], 0).ok()?;
+            if held == last {
+                // only the last reply differs: the client may hold just the
+                // beginning of it (a connection dropped mid-stream)
+                if let Some(partial_end) = partial_reply_end(prompt, replies[last].1, end) {
+                    return Some(ordinary(partial_end));
+                }
+            }
+            // the client went back (regenerate, edit, branch)
+            Some(back_to(end, held - 1))
+        }
+        // The first stored reply is not there: the UI has replaced the older
+        // messages with a summary, so look for the replies it still sends.
+        Err(_) => {
+            if let Some(end) = align_replies_ending_at(prompt, &replies, last) {
+                return Some(ordinary(end));
+            }
+            if last == 0 {
+                return partial_reply_end(prompt, replies[0].1, 0).map(ordinary);
+            }
+            if let Some(end) = align_replies_ending_at(prompt, &replies, last - 1) {
+                if let Some(partial_end) = partial_reply_end(prompt, replies[last].1, end) {
+                    return Some(ordinary(partial_end));
+                }
+                return Some(back_to(end, last - 1));
+            }
+            for held in (0..last.saturating_sub(1)).rev() {
+                if let Some(end) = align_replies_ending_at(prompt, &replies, held) {
+                    return Some(back_to(end, held));
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Whether `prompt` has a line that starts with the `Assistant:` label.
+fn has_assistant_label(prompt: &str) -> bool {
+    prompt.starts_with("Assistant:") || prompt.contains("\nAssistant:")
+}
+
+/// End of the first occurrence of `reply` at or after `from` that stands
+/// directly after an `Assistant:` label at a line start and directly before a
+/// `User:` label (white space aside).
+fn labelled_reply_end(prompt: &str, reply: &str, from: usize) -> Option<usize> {
+    for (pos, _) in prompt[from..].match_indices(reply) {
+        let start = from + pos;
+        let end = start + reply.len();
+        let before = prompt[..start].trim_end();
+        let Some(head) = before.strip_suffix("Assistant:") else {
+            continue;
+        };
+        if !(head.is_empty() || head.ends_with('\n')) {
+            continue;
+        }
+        if prompt[end..].trim_start().starts_with("User:") {
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// Walk `replies` (stored order) through the transcript from `from`, each
+/// after the one before. `Ok(end of the last)`, or `Err(index)` of the first
+/// reply that is not there. A reply is tried as stored, then as shown
+/// without its thinking block.
+fn align_replies(prompt: &str, replies: &[(usize, &str)], from: usize) -> Result<usize, usize> {
+    let mut cursor = from;
+    for (k, (_, stored)) in replies.iter().enumerate() {
+        let shown = strip_think_block(stored);
+        let found = labelled_reply_end(prompt, stored, cursor).or_else(|| {
+            if shown != *stored && !shown.is_empty() {
+                labelled_reply_end(prompt, shown, cursor)
+            } else {
+                None
+            }
+        });
+        match found {
+            Some(end) => cursor = end,
+            None => return Err(k),
+        }
+    }
+    Ok(cursor)
+}
+
+/// The longest run of stored replies ending at `replies[j]` that the
+/// transcript holds in order; the end of `replies[j]` in it, or `None` when
+/// that reply is not there.
+fn align_replies_ending_at(prompt: &str, replies: &[(usize, &str)], j: usize) -> Option<usize> {
+    let mut start = 0usize;
+    loop {
+        match align_replies(prompt, &replies[start..=j], 0) {
+            Ok(end) => return Some(end),
+            Err(_) if start == j => return None,
+            Err(k) => start = (start + k + 1).min(j),
+        }
+    }
+}
+
+/// The client's copy of the last reply when it is only a beginning of the
+/// stored one (possibly nothing): the first `Assistant:` turn after `from`
+/// (the end of the reply before it) whose text, up to the next `User:` turn,
+/// is a prefix of `stored`. Returns the end of that copy.
+fn partial_reply_end(prompt: &str, stored: &str, from: usize) -> Option<usize> {
+    let rest = &prompt[from..];
+    let label = if from == 0 && rest.starts_with("Assistant:") {
+        0
+    } else {
+        rest.find("\nAssistant:")? + 1
+    };
+    let text_start = from + label + "Assistant:".len();
+    let text_end = text_start + prompt[text_start..].find("\nUser:")?;
+    let copy = prompt[text_start..text_end].trim();
+    if stored.starts_with(copy) {
+        Some(text_end)
+    } else {
+        None
+    }
+}
+
+/// Tokens the fixed parts of a prompt are allowed for in
+/// [`stable_history_start`]: the system message with the reasoning sentence
+/// and the generation prefix.
+pub const HISTORY_FIXED_OVERHEAD_TOKENS: usize = 128;
+/// Tokens of template markers allowed per message (`<|im_start|>role\n` and
+/// `<|im_end|>\n`).
+pub const HISTORY_MESSAGE_OVERHEAD_TOKENS: usize = 8;
+
+/// Index of the first history message to render, for session context reuse
+/// (UKH1 U10, plan D22d).
+///
+/// `history` is (is_user, content tokens) per stored message, oldest first;
+/// `current_tokens` is the new user message. Everything is kept while it fits
+/// the budget `n_ctx - n_ctx/8` (the eighth is the reply's room). Past that the
+/// oldest messages go in steps of half the budget, and the window starts at a
+/// user message. Because the conversation only grows, the start only moves
+/// forward and stays where it is between steps, so consecutive prompts share
+/// their beginning (which a sliding window never does).
+pub fn stable_history_start(
+    history: &[(bool, usize)],
+    current_tokens: usize,
+    n_ctx: usize,
+) -> usize {
+    let budget = n_ctx - n_ctx / 8;
+    let step = (budget / 2).max(1);
+    let cost = |tokens: usize| tokens + HISTORY_MESSAGE_OVERHEAD_TOKENS;
+    let total: usize = HISTORY_FIXED_OVERHEAD_TOKENS
+        + cost(current_tokens)
+        + history.iter().map(|(_, t)| cost(*t)).sum::<usize>();
+    if total <= budget {
+        return 0;
+    }
+    let to_drop = (total - budget).div_ceil(step) * step;
+    let mut dropped = 0usize;
+    for (i, (is_user, tokens)) in history.iter().enumerate() {
+        if dropped >= to_drop && *is_user {
+            return i;
+        }
+        dropped += cost(*tokens);
+    }
+    history.len()
 }
 
 /// Estimate token count for context
@@ -1053,6 +1409,515 @@ mod tests {
             "RAG context should be preserved in user message: {}",
             result
         );
+    }
+
+    // === UKH1 U10 (plan D22d, D22e) ===
+
+    fn msg(role: &str, content: &str) -> Message {
+        Message {
+            role: role.to_string(),
+            content: content.to_string(),
+            timestamp: None,
+        }
+    }
+
+    #[test]
+    fn test_d22e_short_repeated_reply_takes_the_last_labelled_occurrence() {
+        // The reply "Yes." also ends turn 1. First-occurrence matching returned
+        // "User: q2\n\nAssistant: Yes.\n\nUser: q3" as the new message.
+        let history = vec![
+            msg("user", "q1"),
+            msg("assistant", "Yes."),
+            msg("user", "User: q2"),
+            msg("assistant", "Yes."),
+        ];
+        let prompt = "User: q1\n\nAssistant: Yes.\n\nUser: q2\n\nAssistant: Yes.\n\nUser: q3";
+        assert_eq!(extract_latest_user_message(prompt, &history), "User: q3");
+    }
+
+    #[test]
+    fn test_d22e_reply_text_inside_the_document_is_not_the_split_point() {
+        let history = vec![
+            msg("user", "The code is 7 and the gain is 7."),
+            msg("assistant", "7"),
+        ];
+        let prompt = "User: The code is 7 and the gain is 7.\n\nAssistant: 7\n\nUser: why?";
+        assert_eq!(extract_latest_user_message(prompt, &history), "User: why?");
+    }
+
+    #[test]
+    fn test_d22e_reply_inlined_without_its_thinking_is_found() {
+        let stored = "<think>\nThe user asks for the capital.\n</think>\n\nWarsaw.";
+        let history = vec![msg("user", "Capital of Poland?"), msg("assistant", stored)];
+        let prompt = "User: Capital of Poland?\n\nAssistant: Warsaw.\n\nUser: And of France?";
+        assert_eq!(
+            extract_latest_user_message(prompt, &history),
+            "User: And of France?"
+        );
+    }
+
+    #[test]
+    fn test_d22e_reply_inlined_with_its_thinking_is_unchanged() {
+        let stored = "<think>\nThe user asks for the capital.\n</think>\n\nWarsaw.";
+        let history = vec![msg("user", "Capital of Poland?"), msg("assistant", stored)];
+        let prompt =
+            format!("User: Capital of Poland?\n\nAssistant: {stored}\n\nUser: And of France?");
+        assert_eq!(
+            extract_latest_user_message(&prompt, &history),
+            "User: And of France?"
+        );
+    }
+
+    #[test]
+    fn test_d22e_unlabelled_transcript_keeps_first_occurrence_rule() {
+        // No "User:" labels: the pre-8.67.3 rule (first occurrence) still applies.
+        let history = vec![msg("user", "Q1"), msg("assistant", "A1")];
+        let prompt = "Q1\n\nA1\n\nQ2 mentions A1 again\n\nmore";
+        assert_eq!(
+            extract_latest_user_message(prompt, &history),
+            "Q2 mentions A1 again\n\nmore"
+        );
+    }
+
+    #[test]
+    fn test_d22e_reply_that_is_only_thinking_falls_back_to_the_whole_prompt() {
+        let history = vec![
+            msg("user", "q1"),
+            msg("assistant", "<think>\nstill thinking"),
+        ];
+        let prompt = "User: q1\n\nAssistant: \n\nUser: q2";
+        assert_eq!(extract_latest_user_message(prompt, &history), prompt);
+    }
+
+    #[test]
+    fn test_d22e_pasted_transcript_does_not_cut_the_new_message() {
+        // The user pastes text that holds the last reply followed by a
+        // "User:" line. The split must stay at the REAL inlined reply.
+        let history = vec![msg("user", "q1"), msg("assistant", "Done.")];
+        let new_message =
+            "User: look at this log:\nAssistant: Done.\n\nUser: thanks\nwhat went wrong?";
+        let prompt = format!("User: q1\n\nAssistant: Done.\n\n{new_message}");
+        assert_eq!(extract_latest_user_message(&prompt, &history), new_message);
+    }
+
+    #[test]
+    fn test_d22e_one_letter_reply_is_not_matched_inside_the_label() {
+        let history = vec![msg("user", "Pick A or B."), msg("assistant", "A")];
+        let prompt = "User: Pick A or B.\n\nAssistant: A\n\nUser: why A?";
+        assert_eq!(
+            extract_latest_user_message(prompt, &history),
+            "User: why A?"
+        );
+    }
+
+    #[test]
+    fn test_d22e_repeated_user_messages_and_replies_align_in_order() {
+        let history = vec![
+            msg("user", "continue"),
+            msg("assistant", "Part 1."),
+            msg("user", "User: continue"),
+            msg("assistant", "Part 2."),
+            msg("user", "User: continue"),
+            msg("assistant", "Part 1."),
+        ];
+        let prompt = "User: continue\n\nAssistant: Part 1.\n\nUser: continue\n\nAssistant: Part 2.\n\nUser: continue\n\nAssistant: Part 1.\n\nUser: continue";
+        assert_eq!(
+            extract_latest_user_message(prompt, &history),
+            "User: continue"
+        );
+    }
+
+    #[test]
+    fn test_d22e_earlier_reply_shown_without_thinking_still_aligns() {
+        let history = vec![
+            msg("user", "q1"),
+            msg("assistant", "<think>\nhm\n</think>\n\nYes."),
+            msg("user", "User: q2"),
+            msg("assistant", "<think>\nhm again\n</think>\n\nYes."),
+        ];
+        let prompt = "User: q1\n\nAssistant: Yes.\n\nUser: q2\n\nAssistant: Yes.\n\nUser: q3";
+        assert_eq!(extract_latest_user_message(prompt, &history), "User: q3");
+    }
+
+    #[test]
+    fn test_d22e_message_alone_keeps_the_rule_before_8_67_3() {
+        // A client that sends only the new message: the stored conversation
+        // is not in the prompt, so nothing is aligned and nothing is cut.
+        let history = vec![
+            msg("user", "What is a holdover oscillator?"),
+            msg(
+                "assistant",
+                "A clock that keeps time when the reference is lost.",
+            ),
+        ];
+        let prompt = "What is a holdover oscillator? I mean in a base station.";
+        assert_eq!(extract_latest_user_message(prompt, &history), prompt);
+    }
+
+    #[test]
+    fn test_d22e_whole_transcript_stored_after_a_restart_aligns_next_turn() {
+        // After a node restart the history is empty, so the whole transcript
+        // is stored as one user message; the next turn must still split.
+        let blob = "User: q1\n\nAssistant: a1\n\nUser: q2";
+        let history = vec![msg("user", blob), msg("assistant", "a2")];
+        let prompt = format!("{blob}\n\nAssistant: a2\n\nUser: q3");
+        assert_eq!(extract_latest_user_message(&prompt, &history), "User: q3");
+    }
+
+    // === reconcile_transcript (plan D22i) ===
+
+    /// The UI's transcript for `turns` (user, reply) pairs, then `new`.
+    fn transcript(turns: &[(&str, &str)], new: &str) -> String {
+        let mut t = String::new();
+        for (u, a) in turns {
+            t.push_str(&format!("User: {u}\n\nAssistant: {a}\n\n"));
+        }
+        t.push_str(&format!("User: {new}"));
+        t
+    }
+
+    /// The node's stored history for the same turns (first user message bare,
+    /// later ones with the UI's label, as extraction stores them).
+    fn stored(turns: &[(&str, &str)]) -> Vec<Message> {
+        let mut h = Vec::new();
+        for (i, (u, a)) in turns.iter().enumerate() {
+            let user = if i == 0 {
+                u.to_string()
+            } else {
+                format!("User: {u}")
+            };
+            h.push(msg("user", &user));
+            h.push(msg("assistant", a));
+        }
+        h
+    }
+
+    const T: [(&str, &str); 4] = [
+        (
+            "first question",
+            "<think>\nabout one\n</think>\n\nAnswer one.",
+        ),
+        (
+            "second question",
+            "<think>\nabout two\n</think>\n\nAnswer two.",
+        ),
+        ("third question", "Answer three."),
+        (
+            "fourth question",
+            "<think>\nabout four\n</think>\n\nAnswer four.",
+        ),
+    ];
+
+    #[test]
+    fn test_d22i_ordinary_turn_keeps_history_and_returns_the_new_message() {
+        let got = reconcile_transcript(&transcript(&T, "fifth"), &stored(&T)).unwrap();
+        assert_eq!(got.latest, "User: fifth");
+        assert_eq!(got.keep_history, None);
+    }
+
+    #[test]
+    fn test_d22i_instruction_blocks_before_the_history_are_ignored() {
+        let prompt = format!(
+            "[Instructions]\nBe brief.\n\n[Response style]\nPlain.\n\n{}",
+            transcript(&T, "fifth")
+        );
+        let got = reconcile_transcript(&prompt, &stored(&T)).unwrap();
+        assert_eq!(got.latest, "User: fifth");
+        assert_eq!(got.keep_history, None);
+    }
+
+    #[test]
+    fn test_d22i_regenerating_the_last_reply_cuts_the_last_exchange() {
+        // the UI sends the conversation up to the user message being answered again
+        let prompt = transcript(&T[..3], "fourth question");
+        let got = reconcile_transcript(&prompt, &stored(&T)).unwrap();
+        assert_eq!(got.latest, "User: fourth question");
+        assert_eq!(got.keep_history, Some(6));
+    }
+
+    #[test]
+    fn test_d22i_editing_an_earlier_message_cuts_back_to_before_it() {
+        let prompt = transcript(&T[..1], "second question, reworded");
+        let got = reconcile_transcript(&prompt, &stored(&T)).unwrap();
+        assert_eq!(got.latest, "User: second question, reworded");
+        assert_eq!(got.keep_history, Some(2));
+    }
+
+    #[test]
+    fn test_d22i_regenerating_the_first_reply_restarts_the_history() {
+        for prompt in ["first question", "User: first question"] {
+            let got = reconcile_transcript(prompt, &stored(&T)).unwrap();
+            assert_eq!(got.latest, prompt);
+            assert_eq!(got.keep_history, Some(0));
+        }
+    }
+
+    #[test]
+    fn test_d22i_a_message_alone_is_left_to_the_ordinary_extraction() {
+        // a client that sends only its new message: no evidence of going back
+        assert_eq!(reconcile_transcript("a new question", &stored(&T)), None);
+        assert_eq!(
+            reconcile_transcript("User: a new question", &stored(&T)),
+            None
+        );
+        // and an empty history is never reconciled
+        assert_eq!(reconcile_transcript(&transcript(&T, "x"), &[]), None);
+    }
+
+    #[test]
+    fn test_d22i_summarised_older_messages_keep_the_fuller_stored_history() {
+        // long chat: the UI sends a summary and the recent messages in full
+        let prompt = format!(
+            "[Conversation summary]\nThey discussed two questions.\n\n[Recent conversation]\n\n{}",
+            transcript(&T[2..], "fifth")
+        );
+        let got = reconcile_transcript(&prompt, &stored(&T)).unwrap();
+        assert_eq!(got.latest, "User: fifth");
+        assert_eq!(got.keep_history, None);
+    }
+
+    #[test]
+    fn test_d22i_summarised_and_regenerated_cuts_after_the_last_reply_still_sent() {
+        let prompt = format!(
+            "[Conversation summary]\nEarlier talk.\n\n[Recent conversation]\n\n{}",
+            transcript(&T[1..3], "fourth question")
+        );
+        let got = reconcile_transcript(&prompt, &stored(&T)).unwrap();
+        assert_eq!(got.latest, "User: fourth question");
+        assert_eq!(got.keep_history, Some(6));
+    }
+
+    #[test]
+    fn test_d22i_last_reply_received_only_in_part_is_not_a_rollback() {
+        // the connection dropped mid-stream: the UI holds a beginning of the reply
+        let mut cut = T;
+        cut[3].1 = "<think>\nabout fo";
+        let got = reconcile_transcript(&transcript(&cut, "fifth"), &stored(&T)).unwrap();
+        assert_eq!(got.latest, "User: fifth");
+        assert_eq!(got.keep_history, None);
+        // ... or nothing of it at all
+        cut[3].1 = "";
+        let got = reconcile_transcript(&transcript(&cut, "fifth"), &stored(&T)).unwrap();
+        assert_eq!(got.latest, "User: fifth");
+        assert_eq!(got.keep_history, None);
+        // a DIFFERENT reply in that place is not a partial copy: the client's
+        // text wins, the stored last exchange goes
+        cut[3].1 = "Something else entirely.";
+        let got = reconcile_transcript(&transcript(&cut, "fifth"), &stored(&T)).unwrap();
+        assert_eq!(got.keep_history, Some(6));
+        assert_eq!(
+            got.latest,
+            "User: fourth question\n\nAssistant: Something else entirely.\n\nUser: fifth"
+        );
+    }
+
+    #[test]
+    fn test_d22i_repeated_short_replies_count_from_the_start() {
+        let turns = [("q1", "Yes."), ("q2", "Yes."), ("q3", "Yes.")];
+        // ordinary
+        let got = reconcile_transcript(&transcript(&turns, "q4"), &stored(&turns)).unwrap();
+        assert_eq!((got.latest.as_str(), got.keep_history), ("User: q4", None));
+        // regenerate turn 2: one "Yes." in the transcript means ONE reply is kept
+        let got = reconcile_transcript(&transcript(&turns[..1], "q2"), &stored(&turns)).unwrap();
+        assert_eq!(
+            (got.latest.as_str(), got.keep_history),
+            ("User: q2", Some(2))
+        );
+    }
+
+    #[test]
+    fn test_d22i_reply_cut_off_while_thinking_is_an_anchor_as_stored() {
+        let turns = [
+            ("q1", "<think>\nstill thinking when it was stopped"),
+            ("q2", "Done."),
+        ];
+        let got = reconcile_transcript(&transcript(&turns, "q3"), &stored(&turns)).unwrap();
+        assert_eq!((got.latest.as_str(), got.keep_history), ("User: q3", None));
+    }
+
+    #[test]
+    fn test_d22i_pasted_transcript_in_the_new_message_is_kept_whole() {
+        let new = "see this:\nAssistant: Answer four.\n\nUser: thanks\nwhat happened?";
+        let got = reconcile_transcript(&transcript(&T, new), &stored(&T)).unwrap();
+        assert_eq!(got.latest, format!("User: {new}"));
+        assert_eq!(got.keep_history, None);
+    }
+
+    #[test]
+    fn test_d22i_user_message_stored_with_file_text_does_not_break_the_reading() {
+        // the UI sends an earlier file-carrying message back as typed text only
+        let mut history = stored(&T);
+        history[2].content =
+            "User: second question\n\n[file report.txt]\nmany lines of file text".into();
+        let got = reconcile_transcript(&transcript(&T, "fifth"), &history).unwrap();
+        assert_eq!(
+            (got.latest.as_str(), got.keep_history),
+            ("User: fifth", None)
+        );
+    }
+
+    #[test]
+    fn test_d22i_foreign_labelled_transcript_is_left_alone() {
+        let other = [("other q", "Other answer.")];
+        assert_eq!(
+            reconcile_transcript(&transcript(&other, "next"), &stored(&T)),
+            None
+        );
+    }
+
+    #[test]
+    fn test_d22i_reply_text_must_stand_between_the_labels() {
+        // the last reply's words inside a user message are not the reply
+        let turns = [("q1", "A1."), ("is it 7 or 8?", "7")];
+        let got = reconcile_transcript(&transcript(&turns, "why 7"), &stored(&turns)).unwrap();
+        assert_eq!(
+            (got.latest.as_str(), got.keep_history),
+            ("User: why 7", None)
+        );
+        // regenerate turn 2: "7" occurs in the user message but not as a reply
+        let got = reconcile_transcript(&transcript(&turns[..1], "is it 7 or 8?"), &stored(&turns))
+            .unwrap();
+        assert_eq!(
+            (got.latest.as_str(), got.keep_history),
+            ("User: is it 7 or 8?", Some(2))
+        );
+    }
+
+    #[test]
+    fn test_d22i_reply_words_before_a_user_label_but_not_after_an_assistant_label() {
+        // going back to turn 2 with a message that holds the old reply's text
+        // ("7") on a line of its own, followed by a "User:" line
+        let turns = [("q1", "A1."), ("q2", "7")];
+        for new in [
+            "log:\n7\n\nUser: x\nwhat is it?",
+            "my Assistant: 7\n\nUser: y\nwhy?",
+        ] {
+            let got = reconcile_transcript(&transcript(&turns[..1], new), &stored(&turns)).unwrap();
+            assert_eq!(got.latest, format!("User: {new}"));
+            assert_eq!(got.keep_history, Some(2));
+        }
+    }
+
+    #[test]
+    fn test_d22i_a_longer_reply_that_starts_like_the_stored_one_is_not_it() {
+        let turns = [("q1", "Yes")];
+        let prompt = "User: q1\n\nAssistant: Yes, but longer.\n\nUser: q2";
+        assert_eq!(reconcile_transcript(prompt, &stored(&turns)), None);
+    }
+
+    #[test]
+    fn test_strip_think_block_cases() {
+        assert_eq!(strip_think_block("plain answer"), "plain answer");
+        assert_eq!(
+            strip_think_block("<think>\nx\n</think>\n\nanswer"),
+            "answer"
+        );
+        assert_eq!(strip_think_block("<think>\nunfinished"), "");
+        assert_eq!(strip_think_block("<think>\nx\n</think>"), "");
+    }
+
+    #[test]
+    fn test_d22d_everything_is_kept_while_it_fits() {
+        // 12 messages is more than the old last-10 window; all are kept.
+        let history: Vec<(bool, usize)> = (0..12).map(|i| (i % 2 == 0, 500)).collect();
+        assert_eq!(stable_history_start(&history, 500, 131_072), 0);
+    }
+
+    #[test]
+    fn test_d22d_window_builder_renders_more_than_ten_messages() {
+        // No template is set here on purpose (other tests set it; any template will do).
+        let history: Vec<Message> = (0..12)
+            .map(|i| {
+                msg(
+                    if i % 2 == 0 { "user" } else { "assistant" },
+                    &format!("turn-{i:02}"),
+                )
+            })
+            .collect();
+        let windowed = build_prompt_with_history_window(&history, "now", None);
+        let capped = build_prompt_with_context(&history, "now", None);
+        assert!(windowed.contains("turn-00") && windowed.contains("turn-01"));
+        assert!(!capped.contains("turn-00") && !capped.contains("turn-01"));
+        assert!(capped.contains("turn-02"));
+        // same formatting: the capped prompt is the windowed prompt of the last 10
+        assert_eq!(
+            capped,
+            build_prompt_with_history_window(&history[2..], "now", None)
+        );
+    }
+
+    #[test]
+    fn test_d22d_over_budget_drops_in_half_budget_steps_and_starts_at_a_user_message() {
+        let n_ctx = 8_000; // budget 7,000, step 3,500
+                           // 20 messages of 492 tokens (500 with overhead): total 128 + 508 + 10,000
+        let history: Vec<(bool, usize)> = (0..20).map(|i| (i % 2 == 0, 492)).collect();
+        let start = stable_history_start(&history, 500, n_ctx);
+        // total 10,636, over by 3,636: two steps = 7,000 to drop = 14 messages
+        assert_eq!(start, 14);
+        assert!(history[start].0, "window starts at a user message");
+    }
+
+    #[test]
+    fn test_d22d_cut_never_lands_on_an_assistant_message() {
+        let n_ctx = 8_000;
+        // a long user message and a short reply: the token threshold (3,500)
+        // falls between a user message and its reply (after 4 exchanges and one
+        // user message 3,537 tokens are passed), where the cut must not land
+        let history: Vec<(bool, usize)> = (0..40)
+            .map(|i| (i % 2 == 0, if i % 2 == 0 { 613 } else { 100 }))
+            .collect();
+        let mut cuts = 0;
+        for upto in 2..=40 {
+            let start = stable_history_start(&history[..upto], 100, n_ctx);
+            if start > 0 && start < upto {
+                cuts += 1;
+                assert!(
+                    history[start].0,
+                    "start {start} of {upto} is not a user message"
+                );
+            }
+        }
+        assert!(cuts > 0, "the scenario never cut");
+        // the first cut: threshold passed at index 9 (a reply), window starts at 10
+        assert_eq!(stable_history_start(&history[..20], 100, n_ctx), 10);
+    }
+
+    #[test]
+    fn test_d22d_start_only_moves_forward_and_rarely() {
+        let n_ctx = 131_072;
+        let mut history: Vec<(bool, usize)> = Vec::new();
+        let mut last = 0usize;
+        let mut moves = 0usize;
+        // 400 turns of about 2,900 tokens each: about 1.16 million tokens
+        for turn in 0..400 {
+            let user = 150 + (turn * 37) % 400;
+            let start = stable_history_start(&history, user, n_ctx);
+            assert!(
+                start >= last,
+                "turn {turn}: start went back {last} -> {start}"
+            );
+            if start != last {
+                moves += 1;
+                last = start;
+            }
+            // the kept window fits the budget
+            let kept: usize =
+                history[start..].iter().map(|(_, t)| t + 8).sum::<usize>() + user + 8 + 128;
+            assert!(
+                kept <= n_ctx - n_ctx / 8,
+                "turn {turn}: window {kept} over budget"
+            );
+            history.push((true, user));
+            history.push((false, 2_400 + (turn * 91) % 700));
+        }
+        // a step is 57,344 tokens, about 19 turns here: a sliding window would move 380 times
+        assert!(moves >= 15 && moves <= 25, "moved {moves} times");
+    }
+
+    #[test]
+    fn test_d22d_one_oversized_message_keeps_no_history() {
+        let history = vec![(true, 100), (false, 100)];
+        assert_eq!(stable_history_start(&history, 200_000, 131_072), 2);
     }
 
     // === extract_latest_user_message Tests ===

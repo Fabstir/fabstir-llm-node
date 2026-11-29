@@ -15,7 +15,7 @@ use llama_cpp_2::context::params::{LlamaContextParams, RopeScalingType};
 use std::ffi::CString;
 
 /// The settings, parsed. `Default` is today's behaviour.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlamaTuning {
     /// `LLAMA_CPU_MOE_LAYERS`: routed-expert tensors of layers `0..n` go to
     /// the CPU buffer type. 0 = no override.
@@ -34,7 +34,35 @@ pub struct LlamaTuning {
     /// `LLAMA_TOP_K` (> 0). Requests' own top_k (hard-coded 40 by every
     /// builder) is never used.
     pub top_k: Option<i32>,
+    /// `LLAMA_SESSION_CONTEXT_REUSE=true` (UKH1 U10, plan D22g): keep one
+    /// chat session's llama context alive between turns. Unset, empty or
+    /// `false` = off.
+    pub session_context_reuse: bool,
+    /// `LLAMA_SESSION_CONTEXT_IDLE_SECS` (> 0): a kept context unused for
+    /// this long is dropped. Unset or empty means
+    /// [`DEFAULT_SESSION_CONTEXT_IDLE_SECS`].
+    pub session_context_idle_secs: u64,
 }
+
+impl Default for LlamaTuning {
+    fn default() -> Self {
+        Self {
+            cpu_moe_layers: 0,
+            disable_mmap: false,
+            n_threads: None,
+            n_threads_batch: None,
+            rope_yarn: false,
+            yarn_orig_ctx: None,
+            top_k: None,
+            session_context_reuse: false,
+            session_context_idle_secs: DEFAULT_SESSION_CONTEXT_IDLE_SECS,
+        }
+    }
+}
+
+/// Idle time after which a kept session context is dropped when
+/// `LLAMA_SESSION_CONTEXT_IDLE_SECS` is unset.
+pub const DEFAULT_SESSION_CONTEXT_IDLE_SECS: u64 = 600;
 
 fn non_empty(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
@@ -85,6 +113,16 @@ impl LlamaTuning {
                 ))
             }
         };
+        let session_context_reuse = match non_empty(get("LLAMA_SESSION_CONTEXT_REUSE")) {
+            None => false,
+            Some(s) if s.eq_ignore_ascii_case("true") => true,
+            Some(s) if s.eq_ignore_ascii_case("false") => false,
+            Some(s) => {
+                return Err(anyhow!(
+                    "LLAMA_SESSION_CONTEXT_REUSE must be true or false, got {s:?}"
+                ))
+            }
+        };
         Ok(Self {
             cpu_moe_layers,
             disable_mmap,
@@ -93,6 +131,12 @@ impl LlamaTuning {
             rope_yarn,
             yarn_orig_ctx: parse_positive("YARN_ORIG_CTX", get("YARN_ORIG_CTX"))?,
             top_k: parse_positive("LLAMA_TOP_K", get("LLAMA_TOP_K"))?,
+            session_context_reuse,
+            session_context_idle_secs: parse_positive(
+                "LLAMA_SESSION_CONTEXT_IDLE_SECS",
+                get("LLAMA_SESSION_CONTEXT_IDLE_SECS"),
+            )?
+            .unwrap_or(DEFAULT_SESSION_CONTEXT_IDLE_SECS),
         })
     }
 
@@ -138,7 +182,7 @@ impl LlamaTuning {
     /// One line for the start log.
     pub fn describe(&self) -> String {
         format!(
-            "cpu_moe_layers={} pattern={} use_mmap={} threads={} threads_batch={} rope_scaling={} yarn_orig_ctx={} top_k={}",
+            "cpu_moe_layers={} pattern={} use_mmap={} threads={} threads_batch={} rope_scaling={} yarn_orig_ctx={} top_k={} session_context_reuse={} session_context_idle_secs={}",
             self.cpu_moe_layers,
             cpu_moe_pattern(self.cpu_moe_layers).unwrap_or_else(|| "none".into()),
             if self.disable_mmap { "false" } else { "default" },
@@ -147,6 +191,8 @@ impl LlamaTuning {
             if self.rope_yarn { "yarn" } else { "default" },
             self.yarn_orig_ctx.map_or("default".into(), |n| n.to_string()),
             self.top_k.map_or("none".into(), |n| n.to_string()),
+            self.session_context_reuse,
+            self.session_context_idle_secs,
         )
     }
 }

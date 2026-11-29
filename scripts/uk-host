@@ -12,9 +12,8 @@
 #   docker compose -f docker-compose.uk-3xsz.yml --env-file .env.uk-3xsz
 # Settings are read from the environment first, then from .env.uk-3xsz (the file is parsed, never sourced):
 #   API_PORT                      default 8083
-#   UK_HOST_MIN_FREE_MIB          free VRAM needed before start, default 90000 (PROVISIONAL: set from the U4
-#                                 measurement; nvidia-smi under WSL and CUDA inside the container have disagreed
-#                                 on this host, so the figure is checked against a real load)
+#   UK_HOST_MIN_FREE_MIB          free VRAM needed before start, default 85000 (measured 29 November: the node
+#                                 peaks at 83,214 MiB with one 131,072 token context; Windows idles near 9,700)
 #   UK_HOST_START_TIMEOUT_SECS    how long start waits for the model, default 1800 (30 minutes)
 #   UK_HOST_STOP_TIMEOUT_SECS     how long stop waits for the node container to be gone, default 120
 #   UK_HOST_VRAM_SETTLE_SECS      how long stop then waits for the VRAM reading to settle, default 15
@@ -55,7 +54,7 @@ setting() {
 }
 
 API_PORT="$(setting API_PORT 8083)"
-MIN_FREE_MIB="$(setting UK_HOST_MIN_FREE_MIB 90000)"
+MIN_FREE_MIB="$(setting UK_HOST_MIN_FREE_MIB 85000)"
 START_TIMEOUT="$(setting UK_HOST_START_TIMEOUT_SECS 1800)"
 STOP_TIMEOUT="$(setting UK_HOST_STOP_TIMEOUT_SECS 120)"
 SETTLE_SECS="$(setting UK_HOST_VRAM_SETTLE_SECS 15)"
@@ -138,7 +137,7 @@ cmd_start() {
   if (( free < MIN_FREE_MIB )); then
     echo "uk-host: refused: only ${free} MiB of VRAM free (${used} MiB used of ${total} MiB); the model needs ${MIN_FREE_MIB} MiB." >&2
     echo "  Close whatever holds the GPU first: Unsloth Studio, DaVinci Resolve, Blender, or another model server." >&2
-    echo "  The threshold is provisional (set from the U4 measurement); to try with less, set UK_HOST_MIN_FREE_MIB." >&2
+    echo "  The threshold is the measured peak of the node plus a margin; to try with less, set UK_HOST_MIN_FREE_MIB." >&2
     exit 2
   fi
   echo "VRAM free: ${free} MiB (need ${MIN_FREE_MIB}). Starting bridge and node..."

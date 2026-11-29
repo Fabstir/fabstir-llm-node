@@ -263,6 +263,24 @@ impl SessionStore {
         sessions.clear();
     }
 
+    /// Keep only the first `keep` messages of a session's history (plan
+    /// D22i). Returns how many were dropped (0 for an unknown session).
+    pub async fn truncate_session_history(&self, session_id: &str, keep: usize) -> usize {
+        let mut sessions = self.sessions.write().await;
+        match sessions.get_mut(session_id) {
+            Some(session) => {
+                let dropped = session.truncate_history(keep);
+                if dropped > 0 {
+                    if let Some(persistence) = &self.persistence {
+                        let _ = persistence.save_session(session).await;
+                    }
+                }
+                dropped
+            }
+            None => 0,
+        }
+    }
+
     pub async fn clear_session(&mut self, session_id: &str) -> Result<()> {
         let mut sessions = self.sessions.write().await;
         if let Some(session) = sessions.get_mut(session_id) {

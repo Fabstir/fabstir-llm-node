@@ -274,6 +274,47 @@ GET /v1/version
 | `capabilities` | Object | Runtime host capabilities (v8.67.2+). A field absent here (older node) means unknown, not false |
 | `capabilities.imageInput` | Boolean | `true` only when this host has a vision path configured (a VLM sidecar client, `VLM_ENDPOINT` non-blank). It is a host property, not a model property: a text-only model can read images through the host's sidecar. When `false`, a chat message carrying images is refused with `IMAGE_INPUT_UNAVAILABLE` (see [Image input](#image-input-v8672)) |
 
+#### Session context reuse (v8.67.3+)
+
+A host setting, off by default: `LLAMA_SESSION_CONTEXT_REUSE=true` (unset, empty or `false` leaves the node as it was
+before 8.67.3). Every node from 8.67.3 lists the feature `session-context-reuse` in `GET /v1/version`, whether the
+setting is on or off: the tag says the node has the code and the extraction change below, not that reuse is on.
+
+- **What it does.** The node keeps one llama context alive between the turns of one encrypted WebSocket chat session,
+  so a follow-up turn decodes only its new tokens instead of the whole conversation. One context is kept at a time, for
+  one owner: the connection, the session id, the job id and a tag derived from the session key must all match. A request
+  from anyone else (another session, REST, a session with no key, a LoRA session) never uses it and causes it to be
+  dropped first.
+- **What a client sees.** Nothing changes on the wire. Follow-up turns start sooner. For a given prompt, `tokens_used`,
+  the context usage figures (`prompt_tokens` is the whole prompt, reused or not), `finish_reason`, cancellation and
+  billing are computed exactly as without reuse. The prompt itself is longer once a chat passes 10 stored messages,
+  because of the history window below, so `prompt_tokens` is larger there than with the setting off.
+- **History window when on.** The prompt is built from all the session's stored history that fits, not the last 10
+  messages: everything is kept while it fits `n_ctx - n_ctx/8`; past that the oldest whole exchanges are dropped in steps
+  of half that budget, so the start of the prompt moves rarely (one full prefill each time it does). With the setting
+  off the last-10 rule is unchanged.
+- **Going back, when on.** The node reads a labelled transcript (`User: ...` / `Assistant: ...`, the Platformless
+  UI's form) against its stored conversation, using the stored replies as anchors (each directly after an `Assistant:`
+  label and before a `User:` label, in order). When the last stored reply is in the transcript the turn is an ordinary
+  one, even if older messages were replaced by a summary. When it is not, but earlier stored replies are, the client
+  has regenerated or edited a message or branched: the stored history is cut after the last reply the transcript
+  still holds, and everything after it is the new message. The first message sent again on its own restarts the
+  history. A client that sends only its new message is not affected. With the setting off nothing is cut (as before
+  8.67.3, the stale turns stay and the transcript is taken as the new message).
+- **When the kept context is dropped.** WebSocket close, settlement of the job, `LLAMA_SESSION_CONTEXT_IDLE_SECS`
+  seconds without use (default 600), a request from another owner, model unload and an orderly stop. On drop the
+  context's cache buffers are cleared and the kept token list and state snapshots are zeroised (logits, compute
+  buffers and a request's own working copies are freed, not zeroised). Nothing is written to disk.
+- **Extraction change, on every host (setting on or off).** Clients that send the conversation as one transcript have
+  the latest user message extracted by finding the previous stored reply in it. From 8.67.3 the node first walks the
+  stored conversation through the transcript in order (each stored message after the one before; a stored reply is
+  looked for as stored and then without its `<think>...</think>` block, since a client may inline it either way) and
+  splits after the last reply found that way. When the transcript does not hold the stored conversation in order, the
+  rule before 8.67.3 applies (the first occurrence of the last reply), now also tried without the thinking block.
+  Before, a short reply that occurred earlier in the conversation ("Yes.") returned part of the transcript as the new
+  message, and a reply inlined without its thinking was not found, so the whole transcript was taken as the new
+  message.
+
 #### Image input (v8.67.2+)
 
 Chat messages may carry `images` (an array of `{ "data": "<base64>", "format": "png" }`) on the WebSocket

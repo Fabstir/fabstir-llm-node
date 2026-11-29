@@ -82,8 +82,10 @@ services:
       FABSTIR_REGION: uk
       WEB_SEARCH_ENABLED: "false"
 
-      # Model: shard 1 of Jules's 2 September snapshot (revision 38bb39ee); the other three shards sit beside it
-      MODEL_PATH: /app/models/qwen38-flash-next/snapshots/38bb39ee97821de2c9009abb7e93950eec396e66/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
+      # Model: shard 1 of the 2 September snapshot (Hugging Face revision 38bb39ee); the other three shards sit
+      # beside it. The folder is a copy on the WSL disk: through the Windows drive mount the 111 GB reads at 65 to
+      # 165 MB/s (a load of 11 to 26 minutes); from the WSL disk it loads in about a minute (measured 29 November).
+      MODEL_PATH: /app/models/qwen38-flash-next/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
       MODEL_CHAT_TEMPLATE: chatml
       GPU_LAYERS: "99"
       LLAMA_USE_MMAP: "false"
@@ -93,6 +95,9 @@ services:
       LLAMA_THREADS: ${LLAMA_THREADS:-}
       LLAMA_THREADS_BATCH: ${LLAMA_THREADS_BATCH:-}
       MAX_CONTEXT_LENGTH: "131072"
+      # U10: keep a chat session's context between turns (a follow-up decodes only its new tokens); dropped when idle
+      LLAMA_SESSION_CONTEXT_REUSE: "true"
+      LLAMA_SESSION_CONTEXT_IDLE_SECS: ${LLAMA_SESSION_CONTEXT_IDLE_SECS:-600}
       DEFAULT_THINKING_MODE: xhigh
       # false until U7 (the model approved and the host registered), then true in .env.uk-3xsz
       REQUIRE_MODEL_VALIDATION: ${REQUIRE_MODEL_VALIDATION:-false}

@@ -14,6 +14,7 @@ pub mod pool;
 pub mod response_formatter;
 pub mod search;
 pub mod server;
+pub mod session_context_release;
 pub mod session_settled;
 pub mod session_auth;
 pub mod streaming;

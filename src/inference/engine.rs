@@ -1,9 +1,15 @@
 // Copyright (c) 2025 Fabstir
 // SPDX-License-Identifier: BUSL-1.1
+use crate::inference::session_reuse::{
+    plan_reuse, prefill_segments, push_snapshot, turn_boundary, ReleaseWhich, ReuseOwner,
+    ReusePlan, ReuseStats, SnapshotBytes, MAX_SNAPSHOTS, MAX_SNAPSHOT_BYTES,
+};
 use anyhow::{anyhow, Result};
 use futures::FutureExt;
 use llama_cpp_2::{
     context::params::{KvCacheType, LlamaContextParams},
+    context::session::LlamaStateSeqFlags,
+    context::LlamaContext,
     llama_backend::LlamaBackend,
     llama_batch::LlamaBatch,
     model::{params::LlamaModelParams, LlamaModel},
@@ -196,8 +202,95 @@ pub fn get_penalty_defaults() -> (f32, f32, f32, i32) {
     (repeat, freq, presence, last_n)
 }
 
+/// A llama context whose lifetime is not tied to the Rust `LlamaModel`
+/// borrow, so that it can be kept between requests (UKH1 U10, plan D22a).
+/// When `wipe_on_drop` is set (every request that carries a reuse owner, and
+/// every kept context) the cache buffers are cleared with their data before
+/// the context is freed. Logits and compute buffers are freed, not zeroed.
+struct LiveContext {
+    context: LlamaContext<'static>,
+    wipe_on_drop: bool,
+}
+
+impl std::ops::Deref for LiveContext {
+    type Target = LlamaContext<'static>;
+    fn deref(&self) -> &Self::Target {
+        &self.context
+    }
+}
+
+impl std::ops::DerefMut for LiveContext {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.context
+    }
+}
+
+impl Drop for LiveContext {
+    fn drop(&mut self) {
+        if self.wipe_on_drop {
+            self.context.clear_kv_cache();
+        }
+    }
+}
+
+/// Token ids of a kept context, zeroised when dropped. (A request's own
+/// working copies of its prompt tokens are freed like the prompt text itself,
+/// not zeroised.)
+struct WipedTokens(Vec<LlamaToken>);
+
+impl Drop for WipedTokens {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for t in self.0.iter_mut() {
+            t.0.zeroize();
+        }
+    }
+}
+
+/// The one context kept between the turns of one chat session (plan D22a).
+/// It has no `Drop` of its own: the context clears its cache buffers, the
+/// token list and the snapshot bytes zeroise themselves, on every drop path.
+struct KeptContext {
+    context: LiveContext,
+    /// Exactly the tokens the context has decoded, in order.
+    tokens: WipedTokens,
+    /// Turn-boundary snapshots (position, recurrent-state bytes), ascending.
+    snapshots: Vec<(usize, SnapshotBytes)>,
+    owner: ReuseOwner,
+    n_ctx: usize,
+    last_used: Instant,
+}
+
+impl KeptContext {
+    fn snapshot_bytes(&self) -> usize {
+        self.snapshots.iter().map(|(_, b)| b.len()).sum()
+    }
+}
+
+/// Create a context that does not borrow the Rust `LlamaModel`.
+///
+/// SAFETY: (1) the Rust LlamaContext holds no reference into the Rust LlamaModel (PhantomData only),
+/// so moving RealLlamaModel is harmless; (2) the context is freed before the model: a kept context is a
+/// field declared before `model`, and a context in use is a local inside the models mutex block, which
+/// keeps the map entry (and so the model) alive until the local is dropped.
+fn new_static_context(
+    model: &LlamaModel,
+    backend: &LlamaBackend,
+    params: LlamaContextParams,
+) -> Result<LlamaContext<'static>> {
+    let context = model
+        .new_context(backend, params)
+        .map_err(|e| anyhow!("Failed to create context: {:?}", e))?;
+    // SAFETY: see the function comment. Only the lifetime parameter changes.
+    Ok(unsafe { std::mem::transmute::<LlamaContext<'_>, LlamaContext<'static>>(context) })
+}
+
 // Wrapper around the real LLama model
 struct RealLlamaModel {
+    /// U10: the kept session context. FIRST field on purpose: Rust drops
+    /// fields in declaration order, and the context must be freed before the
+    /// backend and the model.
+    kept: Option<KeptContext>,
     backend: LlamaBackend,
     model: LlamaModel,
     context_size: usize,
@@ -388,6 +481,13 @@ pub struct LlmEngine {
     metrics: Arc<RwLock<EngineMetrics>>,
     /// UKH1 U2 settings; `Default` is today's behaviour.
     tuning: crate::inference::llama_settings::LlamaTuning,
+    /// U10 counters and slot state. Its own small mutex, never the models
+    /// mutex, so reading it never waits behind a generation.
+    reuse_stats: Arc<std::sync::Mutex<ReuseStats>>,
+    /// Context size of each loaded model, readable without the models mutex.
+    context_sizes: Arc<std::sync::RwLock<HashMap<String, usize>>>,
+    /// U10: set at an orderly stop. From then on no request keeps its context.
+    reuse_stopping: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl LlmEngine {
@@ -413,6 +513,9 @@ impl LlmEngine {
                 total_inference_time: Duration::default(),
             })),
             tuning: Default::default(),
+            reuse_stats: Arc::new(std::sync::Mutex::new(ReuseStats::default())),
+            context_sizes: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            reuse_stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -493,6 +596,7 @@ impl LlmEngine {
         drop(cpu_override);
 
         let real_model = RealLlamaModel {
+            kept: None,
             backend,
             model,
             context_size: config.context_size,
@@ -503,6 +607,10 @@ impl LlmEngine {
             .lock()
             .unwrap()
             .insert(model_id.clone(), real_model);
+        self.context_sizes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(model_id.clone(), config.context_size);
 
         // Update status to ready
         if let Some(model) = self.model_info.write().await.get_mut(&model_id) {
@@ -560,10 +668,35 @@ impl LlmEngine {
     /// back the `unsafe`) or a vendored `llama_adapter_lora_free` binding.
     pub async fn run_inference_with_adapter(
         &self,
-        mut request: InferenceRequest,
+        request: InferenceRequest,
         adapter_path: Option<std::path::PathBuf>,
     ) -> Result<InferenceResult> {
+        self.run_inference_for_session(request, adapter_path, None)
+            .await
+    }
+
+    /// Inference that may reuse the context kept for `owner`'s chat session
+    /// (UKH1 U10, plan D22). With `owner: None`, with a LoRA adapter, or with
+    /// `LLAMA_SESSION_CONTEXT_REUSE` not true, this is the path before
+    /// 8.67.3: a new context per request, nothing kept, and whatever context
+    /// was kept is dropped first so two contexts never share the VRAM.
+    ///
+    /// A request takes the kept context OUT of its slot and puts it back only
+    /// after a clean finish, so any error on the way drops it. Billing
+    /// counters and the reply are those of the no-reuse path: the prompt
+    /// token count is the WHOLE prompt whether or not part of it was reused.
+    pub async fn run_inference_for_session(
+        &self,
+        mut request: InferenceRequest,
+        adapter_path: Option<std::path::PathBuf>,
+        owner: Option<ReuseOwner>,
+    ) -> Result<InferenceResult> {
         let start_time = Instant::now();
+        let effective_owner = if self.tuning.session_context_reuse && adapter_path.is_none() {
+            owner
+        } else {
+            None
+        };
 
         // Check if model exists
         if !self.model_info.read().await.contains_key(&request.model_id) {
@@ -594,7 +727,7 @@ impl LlmEngine {
             }
 
             // Create necessary data before borrowing the model
-            let (prompt_tokens, context_size, eos_token, stop_token_ids) = {
+            let (prompt_tokens, context_size, eos_token, stop_token_ids, turn_marker) = {
                 let model = models
                     .get_mut(&request.model_id)
                     .ok_or_else(|| anyhow!("Model not found in storage"))?;
@@ -651,7 +784,22 @@ impl LlmEngine {
                     stop_ids.iter().map(|t| t.0).collect::<Vec<_>>()
                 );
 
-                (tokens_list, model.context_size, eos, stop_ids)
+                // U10: the turn marker, for ChatML only and only when it is
+                // exactly one token. Other templates take no snapshot.
+                let turn_marker = if effective_owner.is_some()
+                    && matches!(template, crate::inference::ChatTemplate::ChatML)
+                {
+                    let marker = tokenize_like_0_1_154(&model.model, "<|im_start|>", false);
+                    if marker.len() == 1 {
+                        Some(marker[0])
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                (tokens_list, model.context_size, eos, stop_ids, turn_marker)
             };
 
             // Check for context overflow before creating context
@@ -664,6 +812,113 @@ impl LlmEngine {
                     overflow
                 ));
             }
+
+            // U10: take the kept context OUT of its slot and decide what it
+            // is good for. From here to the store at the end it lives in
+            // locals only, so every early return drops (and wipes) it.
+            let mut prefill_from = 0usize;
+            let mut reuse_plan = "fresh";
+            let mut reused: Option<KeptContext> = None;
+            let taken = models
+                .get_mut(&request.model_id)
+                .and_then(|m| m.kept.take());
+            if let Some(mut kept) = taken {
+                self.note_slot(None);
+                let same_owner = match effective_owner.as_ref() {
+                    Some(o) => kept.owner.same_session(o) && kept.n_ctx == context_size,
+                    None => false,
+                };
+                if !same_owner {
+                    // another session, another context size, or a request
+                    // with no owner: displaced
+                    self.bump_stats(|s| s.evicted += 1);
+                    drop(kept);
+                } else if kept.context.kv_cache_seq_pos_max(0) != kept.tokens.0.len() as i32 - 1 {
+                    // the context does not hold what was recorded: no reuse
+                    drop(kept);
+                } else {
+                    let kept_ids: Vec<i32> = kept.tokens.0.iter().map(|t| t.0).collect();
+                    let prompt_ids: Vec<i32> = prompt_tokens.iter().map(|t| t.0).collect();
+                    let positions: Vec<usize> = kept.snapshots.iter().map(|(p, _)| *p).collect();
+                    match plan_reuse(&kept_ids, &positions, &prompt_ids) {
+                        ReusePlan::Fresh => drop(kept),
+                        ReusePlan::Continue { from } => {
+                            prefill_from = from;
+                            reuse_plan = "continued";
+                            reused = Some(kept);
+                        }
+                        ReusePlan::Restore {
+                            snapshot_index,
+                            from,
+                        } => {
+                            // SAFETY: the bytes were written by
+                            // state_seq_get_data_ext on this same context.
+                            let restored = unsafe {
+                                kept.context.context.state_seq_set_data_ext(
+                                    kept.snapshots[snapshot_index].1.as_slice(),
+                                    0,
+                                    LlamaStateSeqFlags::PARTIAL_ONLY,
+                                )
+                            };
+                            let cut = restored
+                                && kept
+                                    .context
+                                    .kv_cache_seq_rm(0, Some(from as u32), None)
+                                    .is_ok()
+                                && kept.context.kv_cache_seq_pos_max(0) == from as i32 - 1;
+                            if cut {
+                                // (the token list is rebuilt from the prompt
+                                // when the context is stored again)
+                                kept.snapshots.retain(|(p, _)| *p <= from);
+                                prefill_from = from;
+                                reuse_plan = "restored";
+                                reused = Some(kept);
+                            } else {
+                                drop(kept);
+                            }
+                        }
+                        ReusePlan::Truncate { from } => {
+                            // A plain attention model can be cut back
+                            // directly; a recurrent one refuses.
+                            let cut = kept
+                                .context
+                                .kv_cache_seq_rm(0, Some(from as u32), None)
+                                .is_ok()
+                                && kept.context.kv_cache_seq_pos_max(0) == from as i32 - 1;
+                            if cut {
+                                // (the token list is rebuilt from the prompt
+                                // when the context is stored again)
+                                kept.snapshots.retain(|(p, _)| *p <= from);
+                                prefill_from = from;
+                                reuse_plan = "truncated";
+                                reused = Some(kept);
+                            } else {
+                                drop(kept);
+                            }
+                        }
+                    }
+                }
+            }
+            let (reused_context, mut snapshots) = match reused {
+                Some(kept) => {
+                    let KeptContext {
+                        context, snapshots, ..
+                    } = kept;
+                    (Some(context), snapshots)
+                }
+                None => {
+                    // Never two contexts in VRAM: before a new one is
+                    // created, drop the context kept by ANY loaded model.
+                    for other in models.values_mut() {
+                        if let Some(kept) = other.kept.take() {
+                            self.bump_stats(|s| s.evicted += 1);
+                            drop(kept);
+                        }
+                    }
+                    self.note_slot(None);
+                    (None, Vec::new())
+                }
+            };
 
             // Now work with the model again for context creation and generation
             let model = models
@@ -728,10 +983,13 @@ impl LlmEngine {
                 None => None,
             };
 
-            let mut context = model
-                .model
-                .new_context(&model.backend, ctx_params)
-                .map_err(|e| anyhow!("Failed to create context: {:?}", e))?;
+            let mut context = match reused_context {
+                Some(context) => context,
+                None => LiveContext {
+                    context: new_static_context(&model.model, &model.backend, ctx_params)?,
+                    wipe_on_drop: effective_owner.is_some(),
+                },
+            };
 
             // TD9 application point: immediately after context creation,
             // inside the models-mutex scope, at scale 1.0.
@@ -749,25 +1007,56 @@ impl LlmEngine {
             // Previously all tokens were added to a single batch, causing
             // InsufficientSpace errors when prompt exceeded batch_size.
             let total_prompt_tokens = prompt_tokens.len();
-            let mut processed = 0;
-            while processed < total_prompt_tokens {
-                batch.clear();
-                let chunk_end = (processed + self.config.batch_size).min(total_prompt_tokens);
-                for i in processed..chunk_end {
-                    let is_last = i == total_prompt_tokens - 1;
-                    batch
-                        .add(prompt_tokens[i], i as i32, &[0], is_last)
-                        .map_err(|e| anyhow!("Failed to add token to batch: {:?}", e))?;
+            // U10: with an owner the prefill starts after the reused part and
+            // may stop once at the turn boundary to take a snapshot. With no
+            // owner there is one range, 0 to the end: the loop before 8.67.3.
+            let (snapshot_at, prefill_ranges) = if effective_owner.is_some() {
+                let boundary = turn_marker
+                    .and_then(|marker| {
+                        let ids: Vec<i32> = prompt_tokens.iter().map(|t| t.0).collect();
+                        turn_boundary(&ids, marker.0)
+                    })
+                    .filter(|b| !snapshots.iter().any(|(p, _)| p == b));
+                prefill_segments(prefill_from, boundary, total_prompt_tokens)
+            } else {
+                (None, vec![0..total_prompt_tokens])
+            };
+            for range in prefill_ranges {
+                if snapshot_at == Some(range.start) {
+                    let partial = LlamaStateSeqFlags::PARTIAL_ONLY;
+                    let size = context.state_seq_get_size_ext(0, partial);
+                    if size > 0 && size <= MAX_SNAPSHOT_BYTES {
+                        let mut bytes = SnapshotBytes::new(vec![0u8; size]);
+                        // SAFETY: the buffer is `size` bytes, the size
+                        // llama.cpp has just reported for this state.
+                        let written = unsafe {
+                            context.state_seq_get_data_ext(bytes.as_mut_ptr(), 0, partial)
+                        };
+                        if written == size {
+                            push_snapshot(&mut snapshots, range.start, bytes, MAX_SNAPSHOTS);
+                        }
+                    }
                 }
-                context.decode(&mut batch).map_err(|e| {
-                    anyhow!(
-                        "Decode failed at chunk {}/{}: {:?}",
-                        processed,
-                        total_prompt_tokens,
-                        e
-                    )
-                })?;
-                processed = chunk_end;
+                let mut processed = range.start;
+                while processed < range.end {
+                    batch.clear();
+                    let chunk_end = (processed + self.config.batch_size).min(range.end);
+                    for i in processed..chunk_end {
+                        let is_last = i == total_prompt_tokens - 1;
+                        batch
+                            .add(prompt_tokens[i], i as i32, &[0], is_last)
+                            .map_err(|e| anyhow!("Failed to add token to batch: {:?}", e))?;
+                    }
+                    context.decode(&mut batch).map_err(|e| {
+                        anyhow!(
+                            "Decode failed at chunk {}/{}: {:?}",
+                            processed,
+                            total_prompt_tokens,
+                            e
+                        )
+                    })?;
+                    processed = chunk_end;
+                }
             }
 
             // Generate tokens
@@ -790,6 +1079,9 @@ impl LlmEngine {
             let mut stop_reason = "loop_condition"; // v8.4.18: Track why we stopped
             let mut utf8_buf: Vec<u8> = Vec::new();
             let mut utf8_token_ids: Vec<i32> = Vec::new();
+            // U10: every generated token that was decoded into the context
+            // (the EOS or stop token that ends the loop is not).
+            let mut decoded_reply: Vec<LlamaToken> = Vec::new();
 
             let (_, _, _, penalty_last_n) = get_penalty_defaults();
             tracing::info!(
@@ -954,6 +1246,7 @@ impl LlmEngine {
                 context
                     .decode(&mut batch)
                     .map_err(|e| anyhow!("Decode failed: {:?}", e))?;
+                decoded_reply.push(new_token_id);
 
                 n_cur += 1;
             } // end generation loop
@@ -995,6 +1288,51 @@ impl LlmEngine {
                 prompt_tokens.len() + max_tokens,
                 stop_reason
             );
+
+            // U10: after a clean finish, and only while the owner's
+            // connection is alive, put the context back with exactly the
+            // tokens it has decoded. Otherwise it drops (wiped) with this
+            // block. A cancelled reply leaves the context consistent with the
+            // recorded tokens, so it is kept too.
+            if let Some(owner) = effective_owner {
+                let snapshot_count = snapshots.len();
+                let snapshot_bytes: usize = snapshots.iter().map(|(_, b)| b.len()).sum();
+                let keep = owner.alive.load(Ordering::Acquire)
+                    && !self.reuse_stopping.load(Ordering::Acquire);
+                self.bump_stats(|s| {
+                    match reuse_plan {
+                        "continued" => s.continued += 1,
+                        "restored" => s.restored += 1,
+                        "truncated" => s.truncated += 1,
+                        _ => s.fresh += 1,
+                    }
+                    s.last_reused_tokens = prefill_from;
+                    s.last_decoded_prompt_tokens = total_prompt_tokens - prefill_from;
+                });
+                tracing::info!(
+                    "♻️  session context: plan={}, reused_tokens={}, decoded_prompt_tokens={}, snapshots={}, snapshot_bytes={}, kept={}",
+                    reuse_plan,
+                    prefill_from,
+                    total_prompt_tokens - prefill_from,
+                    snapshot_count,
+                    snapshot_bytes,
+                    keep
+                );
+                if keep {
+                    let mut tokens = prompt_tokens.clone();
+                    tokens.extend(decoded_reply.iter().copied());
+                    let kept = KeptContext {
+                        context,
+                        tokens: WipedTokens(tokens),
+                        snapshots,
+                        owner,
+                        n_ctx: context_size,
+                        last_used: Instant::now(),
+                    };
+                    self.note_slot(Some(&kept));
+                    model.kept = Some(kept);
+                }
+            }
 
             (
                 output,
@@ -1065,6 +1403,18 @@ impl LlmEngine {
         request: InferenceRequest,
         adapter_path: Option<std::path::PathBuf>,
     ) -> Result<(TokenStream, tokio::sync::oneshot::Receiver<InferenceResult>)> {
+        self.run_inference_stream_for_session(request, adapter_path, None)
+            .await
+    }
+
+    /// Streaming inference that may reuse the context kept for `owner`'s
+    /// chat session; see [`run_inference_for_session`](Self::run_inference_for_session).
+    pub async fn run_inference_stream_for_session(
+        &self,
+        request: InferenceRequest,
+        adapter_path: Option<std::path::PathBuf>,
+        owner: Option<ReuseOwner>,
+    ) -> Result<(TokenStream, tokio::sync::oneshot::Receiver<InferenceResult>)> {
         // Check if model exists
         if !self.model_info.read().await.contains_key(&request.model_id) {
             return Err(anyhow!("Model not found: {}", request.model_id));
@@ -1100,7 +1450,7 @@ impl LlmEngine {
                     // this result to a terminal frame. Log it loudly meanwhile,
                     // so an operator can tell a hang from a silent success.
                     if let Err(error) = engine
-                        .run_inference_with_adapter(inference_request, adapter_path)
+                        .run_inference_for_session(inference_request, adapter_path, owner)
                         .await
                     {
                         tracing::error!(
@@ -1122,9 +1472,153 @@ impl LlmEngine {
     }
 
     pub async fn unload_model(&mut self, model_id: &str) -> Result<()> {
-        self.models.lock().unwrap().remove(model_id);
+        {
+            let mut models = self.models.lock().unwrap();
+            if let Some(mut model) = models.remove(model_id) {
+                // U10: the kept context goes first, explicitly (the field
+                // order would free it before the model anyway).
+                if let Some(kept) = model.kept.take() {
+                    drop(kept);
+                    self.bump_stats(|s| s.released += 1);
+                    self.note_slot(None);
+                }
+                drop(model);
+            }
+        }
+        self.context_sizes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(model_id);
         self.model_info.write().await.remove(model_id);
         Ok(())
+    }
+
+    // === UKH1 U10: session context reuse (plan D22) ===
+
+    fn bump_stats(&self, change: impl FnOnce(&mut ReuseStats)) {
+        let mut stats = self.reuse_stats.lock().unwrap_or_else(|e| e.into_inner());
+        change(&mut stats);
+    }
+
+    /// Record what the slot holds now (`None` = empty).
+    fn note_slot(&self, kept: Option<&KeptContext>) {
+        self.bump_stats(|s| {
+            s.kept = kept.is_some();
+            s.kept_tokens = kept.map_or(0, |k| k.tokens.0.len());
+            s.snapshots = kept.map_or(0, |k| k.snapshots.len());
+            s.snapshot_bytes = kept.map_or(0, |k| k.snapshot_bytes());
+        });
+    }
+
+    /// Orderly stop: from now on no request keeps its context. Call it
+    /// before the final `release_session_contexts(ReleaseWhich::All)`.
+    pub fn stop_session_reuse(&self) {
+        self.reuse_stopping.store(true, Ordering::Release);
+    }
+
+    /// `LLAMA_SESSION_CONTEXT_REUSE=true`.
+    pub fn session_reuse_enabled(&self) -> bool {
+        self.tuning.session_context_reuse
+    }
+
+    /// `LLAMA_SESSION_CONTEXT_IDLE_SECS` (default 600 s).
+    pub fn session_reuse_idle(&self) -> Duration {
+        Duration::from_secs(self.tuning.session_context_idle_secs)
+    }
+
+    /// Counters and the state of the slot. Never takes the models mutex.
+    pub fn session_reuse_stats(&self) -> ReuseStats {
+        self.reuse_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Drop every kept context `drop_it` says yes to (owner, time since last
+    /// use), over every loaded model. On drop the cache buffers are cleared
+    /// and the snapshot bytes and token list zeroised.
+    fn release_kept_in(
+        &self,
+        models: &mut HashMap<String, RealLlamaModel>,
+        drop_it: impl Fn(&ReuseOwner, Duration) -> bool,
+    ) -> usize {
+        let mut released = 0usize;
+        for model in models.values_mut() {
+            let matches = model
+                .kept
+                .as_ref()
+                .is_some_and(|k| drop_it(&k.owner, k.last_used.elapsed()));
+            if matches {
+                if let Some(kept) = model.kept.take() {
+                    drop(kept);
+                    released += 1;
+                }
+            }
+        }
+        if released > 0 {
+            self.bump_stats(|s| s.released += released as u64);
+            let remaining = models.values().find_map(|m| m.kept.as_ref());
+            self.note_slot(remaining);
+            tracing::info!("♻️  session context released: count={released}");
+        }
+        released
+    }
+
+    /// Drop the kept context of a connection, of a job, or all of them.
+    /// BLOCKING: waits for the models mutex, so behind a running generation,
+    /// and then drops what that generation kept. Call it from
+    /// `spawn_blocking`.
+    pub fn release_session_contexts(&self, which: ReleaseWhich) -> usize {
+        let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        self.release_kept_in(&mut models, |owner, _| which.covers(owner))
+    }
+
+    /// Drop every kept context `pred` says yes to (owner, time since last
+    /// use). Never waits: when a generation holds the models mutex nothing is
+    /// released and 0 is returned (a context in use is not in its slot).
+    pub fn try_release_session_contexts_if(
+        &self,
+        pred: impl Fn(&ReuseOwner, Duration) -> bool,
+    ) -> usize {
+        let mut models = match self.models.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return 0,
+        };
+        self.release_kept_in(&mut models, pred)
+    }
+
+    /// Drop kept contexts unused for `max_idle` or longer. Never waits: a
+    /// running generation is not idle.
+    pub fn try_release_idle_session_contexts(&self, max_idle: Duration) -> usize {
+        self.try_release_session_contexts_if(|_, idle| idle >= max_idle)
+    }
+
+    /// Exact token counts of `texts` with the loaded model's tokenizer,
+    /// tokenised as the engine tokenises a prompt but WITHOUT the BOS token.
+    /// BLOCKING: waits for the models mutex.
+    pub fn count_tokens_many(&self, model_id: &str, texts: &[&str]) -> Result<Vec<usize>> {
+        let models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        let model = models
+            .get(model_id)
+            .ok_or_else(|| anyhow!("Model {} is not loaded in memory", model_id))?;
+        Ok(texts
+            .iter()
+            .map(|text| {
+                let sanitized = sanitize_prompt_for_tokenizer(text);
+                tokenize_like_0_1_154(&model.model, &sanitized, false).len()
+            })
+            .collect())
+    }
+
+    /// The context size a loaded model was loaded with. Does not take the
+    /// models mutex.
+    pub fn model_context_size(&self, model_id: &str) -> Option<usize> {
+        self.context_sizes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(model_id)
+            .copied()
     }
 
     pub async fn cancel_inference(&self, _inference_id: &str) -> Result<()> {

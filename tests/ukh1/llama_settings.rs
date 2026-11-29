@@ -209,3 +209,67 @@ fn engine_places_top_k_before_top_p_and_ignores_request_top_k() {
     assert!(prod.contains("self.tuning.apply_to_context(ctx_params)"));
     assert!(prod.contains("self.tuning.model_params("));
 }
+
+// === UKH1 U10 (plan D22g): session context reuse settings ===
+
+#[test]
+fn session_context_reuse_is_off_unless_true() {
+    let d = tuning(&[]).unwrap();
+    assert!(!d.session_context_reuse, "unset = off");
+    assert!(!LlamaTuning::default().session_context_reuse);
+    for off in ["", " ", "false", "FALSE"] {
+        assert!(
+            !tuning(&[("LLAMA_SESSION_CONTEXT_REUSE", off)])
+                .unwrap()
+                .session_context_reuse,
+            "{off:?} must be off"
+        );
+    }
+    for on in ["true", "TRUE", " true "] {
+        assert!(
+            tuning(&[("LLAMA_SESSION_CONTEXT_REUSE", on)])
+                .unwrap()
+                .session_context_reuse,
+            "{on:?} must be on"
+        );
+    }
+    for bad in ["1", "yes", "on", "0"] {
+        assert!(
+            tuning(&[("LLAMA_SESSION_CONTEXT_REUSE", bad)]).is_err(),
+            "{bad:?} must refuse the start"
+        );
+    }
+}
+
+#[test]
+fn session_context_idle_secs_defaults_to_600_and_must_be_positive() {
+    assert_eq!(tuning(&[]).unwrap().session_context_idle_secs, 600);
+    assert_eq!(LlamaTuning::default().session_context_idle_secs, 600);
+    assert_eq!(
+        tuning(&[("LLAMA_SESSION_CONTEXT_IDLE_SECS", "")])
+            .unwrap()
+            .session_context_idle_secs,
+        600
+    );
+    assert_eq!(
+        tuning(&[("LLAMA_SESSION_CONTEXT_IDLE_SECS", "45")])
+            .unwrap()
+            .session_context_idle_secs,
+        45
+    );
+    assert!(tuning(&[("LLAMA_SESSION_CONTEXT_IDLE_SECS", "0")]).is_err());
+    assert!(tuning(&[("LLAMA_SESSION_CONTEXT_IDLE_SECS", "-5")]).is_err());
+    assert!(tuning(&[("LLAMA_SESSION_CONTEXT_IDLE_SECS", "ten")]).is_err());
+}
+
+#[test]
+fn describe_names_the_session_context_settings() {
+    let t = tuning(&[
+        ("LLAMA_SESSION_CONTEXT_REUSE", "true"),
+        ("LLAMA_SESSION_CONTEXT_IDLE_SECS", "45"),
+    ])
+    .unwrap();
+    let d = t.describe();
+    assert!(d.contains("session_context_reuse=true"), "{d}");
+    assert!(d.contains("session_context_idle_secs=45"), "{d}");
+}
