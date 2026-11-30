@@ -396,6 +396,10 @@ pub struct ApiServer {
     /// UKH1 U10: cancels the session context sweeper and settle-release
     /// tasks (started with the engine, only when reuse is enabled).
     session_context_tasks: Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>>,
+    /// UKH1 U11 (plan D23): cancels the two tasks that remove a settled
+    /// job's entries from the session store (started with the server, on
+    /// every host).
+    session_history_tasks: Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>>,
     /// 8.63.0: sessions the node has decided to settle. Shared with the
     /// checkpoint manager (`CheckpointManager::with_settled_sessions`).
     settled_sessions: Arc<crate::api::session_settled::SettledSessions>,
@@ -526,7 +530,7 @@ impl ApiServer {
 
         let checkpoint_manager_slot = Arc::new(RwLock::new(None));
         let ltx_tracker_slot = Arc::new(crate::ltx::billing::LtxTracker::new());
-        ApiServer {
+        let server = ApiServer {
             config,
             addr,
             node: Arc::new(RwLock::new(None)),
@@ -547,6 +551,7 @@ impl ApiServer {
             transcode_results: Arc::new(std::sync::RwLock::new(None)),
             expiry_sweeper: Arc::new(std::sync::Mutex::new(None)),
             session_context_tasks: Arc::new(std::sync::Mutex::new(None)),
+            session_history_tasks: Arc::new(std::sync::Mutex::new(None)),
             settled_sessions: Arc::new(crate::api::session_settled::SettledSessions::new()),
             session_key_store: Arc::new(SessionKeyStore::new()),
             active_sessions_token: None,
@@ -608,7 +613,9 @@ impl ApiServer {
             shutdown_tx: None,
             server_task: None,
             listener: None,
-        }
+        };
+        server.start_session_history_tasks();
+        server
     }
 
     pub async fn new(config: ApiConfig) -> Result<Self> {
@@ -737,6 +744,7 @@ impl ApiServer {
             transcode_results: Arc::new(std::sync::RwLock::new(transcode_results)),
             expiry_sweeper: Arc::new(std::sync::Mutex::new(None)),
             session_context_tasks: Arc::new(std::sync::Mutex::new(None)),
+            session_history_tasks: Arc::new(std::sync::Mutex::new(None)),
             settled_sessions: Arc::new(crate::api::session_settled::SettledSessions::new()),
             session_key_store: Arc::new(SessionKeyStore::new()),
             max_images_per_message: crate::api::image_input::max_images_per_message_from_env(
@@ -895,6 +903,9 @@ impl ApiServer {
             }
         }
 
+        // U11: a settled job's conversation leaves memory, on every host.
+        server.start_session_history_tasks();
+
         // Start the HTTP server in the background
         server.start_http_server().await;
 
@@ -942,6 +953,7 @@ impl ApiServer {
             transcode_results: self.transcode_results.clone(),
             expiry_sweeper: self.expiry_sweeper.clone(),
             session_context_tasks: self.session_context_tasks.clone(),
+            session_history_tasks: self.session_history_tasks.clone(),
             settled_sessions: self.settled_sessions.clone(),
             session_key_store: self.session_key_store.clone(),
             active_sessions_token: self.active_sessions_token.clone(),
@@ -1039,6 +1051,40 @@ impl ApiServer {
         ));
     }
 
+    /// UKH1 U11 (plan D23): start, once, the two tasks that remove a settled
+    /// job's entries (history, vectors, settings) from the session store: on
+    /// the settlement notice, and a sweep each minute. Always, on every
+    /// host: they depend on no setting and on no engine. They read this
+    /// server's own settled-session registry, the one the checkpoint manager
+    /// announces into. Outside a runtime (a synchronous test) nothing starts.
+    fn start_session_history_tasks(&self) {
+        let mut slot = self
+            .session_history_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        *slot = Some(cancel.clone());
+        runtime.spawn(
+            crate::api::session_history_release::run_settled_history_release(
+                self.session_store.clone(),
+                self.settled_sessions.clone(),
+                cancel.clone(),
+            ),
+        );
+        runtime.spawn(crate::api::session_history_release::run_history_sweeper(
+            self.session_store.clone(),
+            self.settled_sessions.clone(),
+            crate::api::session_history_release::HISTORY_SWEEP_INTERVAL,
+            cancel,
+        ));
+    }
+
     /// UKH1 U10: drop every kept session context at an orderly stop. Bounded,
     /// so a running generation cannot hang the stop. Returns how many went.
     pub async fn release_session_contexts_for_shutdown(&self) -> usize {
@@ -1076,6 +1122,9 @@ impl ApiServer {
     /// with exact token counts, and the caller must render every message of
     /// it. If the counts cannot be had (no engine, model not loaded) the turn
     /// falls back to the behaviour without an owner.
+    ///
+    /// The fourth value says whether the turn is stored in the session history
+    /// afterwards: false only for an aside (plan D22j).
     #[allow(clippy::too_many_arguments)]
     pub async fn session_turn_inputs(
         &self,
@@ -1091,9 +1140,10 @@ impl ApiServer {
         String,
         Vec<crate::job_processor::Message>,
         Option<crate::inference::session_reuse::ReuseOwner>,
+        bool,
     ) {
         let Some(sid) = session_id else {
-            return (plaintext_prompt.to_string(), Vec::new(), None);
+            return (plaintext_prompt.to_string(), Vec::new(), None, true);
         };
         // Reuse candidate? The job is the one the request will bill
         // (`request_job`), so a settlement of it releases this context.
@@ -1118,20 +1168,20 @@ impl ApiServer {
                     },
                     session.get_context_messages(),
                 ),
-                None => return (plaintext_prompt.to_string(), Vec::new(), None),
+                None => return (plaintext_prompt.to_string(), Vec::new(), None, true),
             }
         };
         // Extraction searches for the last stored reply, which both views end with.
         let todays = |history: Vec<crate::job_processor::Message>| {
             if history.is_empty() {
-                (plaintext_prompt.to_string(), Vec::new(), None)
+                (plaintext_prompt.to_string(), Vec::new(), None, true)
             } else {
                 let latest = extract_latest_user_message(plaintext_prompt, &history);
                 info!(
                     "📝 Multi-turn: extracted latest user message ({} chars) from prompt ({} chars), {} history messages",
                     latest.len(), plaintext_prompt.len(), history.len()
                 );
-                (latest, history, None)
+                (latest, history, None, true)
             }
         };
         let (Some(engine), Some(all), Some(key), Some(job)) =
@@ -1149,6 +1199,18 @@ impl ApiServer {
         // still holds, so the stale turns are not sent to the model again.
         let mut all = all;
         let latest = match crate::utils::context::reconcile_transcript(plaintext_prompt, &all) {
+            // Plan D22j: not a turn of the chat (the UI's context compaction
+            // sends one). It carries its own material, so it is answered with
+            // no stored history, it never uses or keeps the session's
+            // context, and neither it nor its reply is stored.
+            Some(turn) if turn.aside => {
+                info!(
+                    "📝 Multi-turn (context reuse): an aside ({} chars), answered on its own; {} stored messages untouched",
+                    turn.latest.len(),
+                    all.len()
+                );
+                return (turn.latest, Vec::new(), None, false);
+            }
             Some(turn) => {
                 if let Some(keep) = turn.keep_history.filter(|keep| *keep < all.len()) {
                     let dropped = self
@@ -1209,7 +1271,7 @@ impl ApiServer {
             key,
             reuse_alive.clone(),
         );
-        (latest, all[start..].to_vec(), Some(owner))
+        (latest, all[start..].to_vec(), Some(owner), true)
     }
 
     /// The loaded model a request for `requested` runs on (the rule
@@ -1768,6 +1830,16 @@ impl ApiServer {
             .unwrap_or(false)
     }
 
+    /// UKH1 U11: whether the loaded engine keeps a chat session's context
+    /// between turns (`LLAMA_SESSION_CONTEXT_REUSE`). False with no engine.
+    /// Advertised as `capabilities.sessionContextReuse` in `/v1/version`.
+    pub fn session_context_reuse_capability(&self) -> bool {
+        self.engine
+            .try_read()
+            .map(|g| g.as_ref().map_or(false, |e| e.session_reuse_enabled()))
+            .unwrap_or(false)
+    }
+
     /// NP2: the session key that keys a WebSocket request's proof content
     /// commitments: the key THIS connection stored for this session (never
     /// another connection's), or `None` (the job then gets a random
@@ -1821,6 +1893,14 @@ impl ApiServer {
         }
         if let Some(tasks) = self
             .session_context_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            tasks.cancel();
+        }
+        if let Some(tasks) = self
+            .session_history_tasks
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take()
@@ -2889,7 +2969,12 @@ pub fn version_body(server: &ApiServer) -> serde_json::Value {
     let mut v = crate::version::get_version_info();
     v["contentChecks"] = server.content_checks().status_json();
     // D21 (8.67.2): a host property, not a model property.
-    v["capabilities"] = serde_json::json!({ "imageInput": server.image_input_capability() });
+    // U11 (8.67.4): `sessionContextReuse` tells a client not to send
+    // context-compaction prompts to this host (plan D22j).
+    v["capabilities"] = serde_json::json!({
+        "imageInput": server.image_input_capability(),
+        "sessionContextReuse": server.session_context_reuse_capability(),
+    });
     v
 }
 
@@ -5910,6 +5995,7 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                     effective_prompt,
                                                                     turn_history,
                                                                     reuse_owner,
+                                                                    store_turn,
                                                                 ) = server
                                                                     .session_turn_inputs(
                                                                         connection_keys.conn_id(),
@@ -6262,12 +6348,14 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                                 total_tokens
                                                                             );
 
-                                                                            // Store user prompt and assistant response in session history (v8.22.5+)
+                                                                            // Store user prompt and assistant response in session history (v8.22.5+).
+                                                                            // An aside (plan D22j) is not a turn of the chat and is not stored.
                                                                             if let Some(ref sid) =
                                                                                 current_session_id
                                                                             {
-                                                                                if !accumulated_text
-                                                                                    .is_empty()
+                                                                                if store_turn
+                                                                                    && !accumulated_text
+                                                                                        .is_empty()
                                                                                 {
                                                                                     let mut store = server.session_store.write().await;
                                                                                     let _ = store.update_session(sid, crate::job_processor::Message {

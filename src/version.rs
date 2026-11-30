@@ -3,10 +3,10 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.67.3-session-context-reuse-2026-11-29";
+pub const VERSION: &str = "v8.67.4-settled-history-release-2026-11-29";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.67.3";
+pub const VERSION_NUMBER: &str = "8.67.4";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
@@ -15,13 +15,25 @@ pub const VERSION_MAJOR: u32 = 8;
 pub const VERSION_MINOR: u32 = 67;
 
 /// Patch version number
-pub const VERSION_PATCH: u32 = 3;
+pub const VERSION_PATCH: u32 = 4;
 
 /// Build date
 pub const BUILD_DATE: &str = "2026-11-29";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.67.4 UKH1 U11 (plan D23): on EVERY host, with no setting, a settled job's conversation leaves the node's
+    // memory at settlement: its session store entries (history, vectors, settings; the id as a number, with or
+    // without the SDK's trailing n) and the checkpoint publisher's buffered messages for its session. A sweep each
+    // minute collects what a missed notice left and the empty entry an init on a settled session creates. Before, an
+    // entry stayed until the process stopped and the store refused new sessions after 1,000. A session whose id
+    // names no job is not touched. Nothing changes on the wire: new work on a settled job was already refused.
+    "settled-history-release",
+    // v8.67.4 UKH1 U11 (plan D22j): /v1/version carries capabilities.sessionContextReuse, true exactly when the
+    // loaded engine has LLAMA_SESSION_CONTEXT_REUSE on. A client should not send context-compaction prompts to such a
+    // host. With reuse on, a prompt that holds part of the stored conversation but is not its next turn (an aside) is
+    // answered on its own and not stored; the stored history is cut only for a transcript of the plain chat shape.
+    "session-context-reuse-capability",
     // v8.67.3 UKH1 U10 (plan D22): LLAMA_SESSION_CONTEXT_REUSE=true (unset, empty or false = off = the behaviour
     // before 8.67.3) keeps ONE llama context alive between the turns of one encrypted WebSocket chat session, so a
     // follow-up turn decodes only its new tokens. Owner = connection + session + job + a tag of the session key; any
@@ -788,6 +800,8 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.67.4 - a settled job's conversation leaves memory; reuse capability advert (Nov 29, 2026); nothing changes on the wire
+    "v8.67.4: no wire change. On every host a settled job's conversation (session history, vectors, buffered checkpoint messages) is removed from the node's memory at settlement; before, it stayed until the process stopped and the store refused new sessions after 1,000. /v1/version gains capabilities.sessionContextReuse (true when LLAMA_SESSION_CONTEXT_REUSE is on): a client should not send context-compaction prompts to such a host. With reuse on, a prompt that carries part of the stored conversation but is not its next turn (a compaction prompt) is answered on its own and not stored; the stored history is cut only for a transcript of the plain chat shape; a reply the client holds only in part still anchors the transcript. Markers: settled-history-release, session-context-reuse-capability.",
     // v8.67.3 - session context reuse (Nov 29, 2026); nothing changes on the wire
     "v8.67.3: no wire change. New optional settings LLAMA_SESSION_CONTEXT_REUSE (unset = off = unchanged) and LLAMA_SESSION_CONTEXT_IDLE_SECS (default 600). With reuse on, an encrypted WebSocket chat's prompt is built from all stored history that fits the context (not the last 10 messages) and follow-up turns start sooner; when the client's transcript shows it went back (regenerate, edit, branch), the stored history is cut to the point the transcript still holds. On every host: when a client inlines the previous reply without its thinking block, the latest user message is now extracted instead of the whole transcript being taken as the new message. Marker: session-context-reuse.",
     // v8.67.2 - images refused instead of dropped (Nov 28, 2026)
@@ -1388,6 +1402,9 @@ mod tests {
         // v8.65.4
         assert!(FEATURES.contains(&"ltx-own-result-inputs-cleared"));
         assert!(VERSION_MINOR > 65 || VERSION_PATCH == 4);
+        // v8.67.4 UKH1 U11
+        assert!(FEATURES.contains(&"settled-history-release"));
+        assert!(FEATURES.contains(&"session-context-reuse-capability"));
         // v8.67.3 UKH1 U10
         assert!(FEATURES.contains(&"session-context-reuse"));
         // v8.67.2 UKH1 U2c
@@ -1632,14 +1649,14 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.67.3"));
+        assert!(version.contains("8.67.4"));
         assert!(version.contains("2026-11-29"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.67.3-session-context-reuse-2026-11-29");
-        assert_eq!(VERSION_NUMBER, "8.67.3");
+        assert_eq!(VERSION, "v8.67.4-settled-history-release-2026-11-29");
+        assert_eq!(VERSION_NUMBER, "8.67.4");
         assert_eq!(BUILD_DATE, "2026-11-29");
     }
 

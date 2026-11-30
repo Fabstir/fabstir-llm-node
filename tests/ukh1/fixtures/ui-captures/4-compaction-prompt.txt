@@ -1,0 +1,6 @@
+Summarize the following conversation concisely, preserving key facts, decisions, and code snippets needed for continuation. Keep under 500 words. Output ONLY the summary.
+
+User: What is inertia?
+Assistant: Inertia is an object's resistance to a change in its motion. It depends only on mass.
+User: Give me an everyday example.
+Assistant: In a braking car your body keeps moving forward until the seatbelt stops it.

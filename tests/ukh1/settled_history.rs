@@ -1,0 +1,154 @@
+// Copyright (c) 2026 Fabstir
+// SPDX-License-Identifier: BUSL-1.1
+//! UKH1 U11 (8.67.4, plan D23 and D22j).
+//!
+//! * The server removes a settled job's entries from its session store, on
+//!   every host, from the moment it is built until `shutdown`.
+//! * `/v1/version` advertises `capabilities.sessionContextReuse`: true
+//!   exactly when the loaded engine keeps a session's context between turns.
+//!
+//! No model is loaded here: an engine is built and given its settings only.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use fabstir_llm_node::api::server::{version_body, ApiServer};
+use fabstir_llm_node::api::session_settled::reason;
+use fabstir_llm_node::inference::llama_settings::LlamaTuning;
+use fabstir_llm_node::inference::{EngineConfig, LlmEngine};
+use fabstir_llm_node::job_processor::Message;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+/// A session with one stored message.
+async fn put(server: &ApiServer, id: &str) {
+    let mut store = server.session_store().write().await;
+    store
+        .create_session_with_id(id.to_string(), Default::default())
+        .await
+        .unwrap();
+    store
+        .update_session(
+            id,
+            Message {
+                role: "user".into(),
+                content: "hello".into(),
+                timestamp: None,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+async fn has(server: &ApiServer, id: &str) -> bool {
+    server.session_store().read().await.session_exists(id).await
+}
+
+/// Wait up to a second for `id` to leave the store.
+async fn leaves(server: &ApiServer, id: &str) -> bool {
+    for _ in 0..50 {
+        if !has(server, id).await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn the_server_removes_a_settled_jobs_history_until_shutdown() {
+    let server = ApiServer::new_for_test();
+    for id in ["77", "77n", "78", "chat-abc"] {
+        put(&server, id).await;
+    }
+    // let both tasks start: the release task has subscribed and the sweeper
+    // has made its first (empty) sweep, so only the notice can remove "77"
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for id in ["77", "77n", "78", "chat-abc"] {
+        assert!(has(&server, id).await, "{id}: nothing is settled yet");
+    }
+
+    server.settled_sessions().announce(77, reason::COMPLETION);
+    assert!(leaves(&server, "77").await, "gone within a second");
+    assert!(leaves(&server, "77n").await);
+    assert!(
+        has(&server, "78").await,
+        "an unsettled job keeps its history"
+    );
+    assert!(has(&server, "chat-abc").await, "an id that names no job");
+    let kept = server
+        .session_store()
+        .read()
+        .await
+        .get_session("78")
+        .await
+        .unwrap();
+    assert_eq!(kept.conversation_history().len(), 1);
+
+    // after shutdown the tasks are cancelled: a notice removes nothing
+    let store = server.session_store().clone();
+    let settled = server.settled_sessions().clone();
+    assert!(server.shutdown().await);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    settled.announce(78, reason::COMPLETION);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(store.read().await.session_exists("78").await);
+}
+
+async fn engine(reuse: bool) -> Arc<LlmEngine> {
+    let mut engine = LlmEngine::new(EngineConfig {
+        models_directory: PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ukh1-u11-no-models"),
+        ..EngineConfig::default()
+    })
+    .await
+    .unwrap();
+    engine.set_tuning(LlamaTuning {
+        session_context_reuse: reuse,
+        ..LlamaTuning::default()
+    });
+    Arc::new(engine)
+}
+
+#[tokio::test]
+async fn session_context_reuse_is_advertised_only_when_the_engine_has_it_on() {
+    let server = ApiServer::new_for_test();
+    assert_eq!(
+        version_body(&server)["capabilities"]["sessionContextReuse"],
+        json!(false),
+        "no engine"
+    );
+    server.set_engine(engine(false).await).await;
+    assert_eq!(
+        version_body(&server)["capabilities"]["sessionContextReuse"],
+        json!(false),
+        "an engine with the setting off"
+    );
+    let server = ApiServer::new_for_test();
+    server.set_engine(engine(true).await).await;
+    let v = version_body(&server);
+    assert_eq!(v["capabilities"]["sessionContextReuse"], json!(true));
+    assert_eq!(v["capabilities"]["imageInput"], json!(false));
+    assert!(server.shutdown().await);
+}
+
+#[tokio::test]
+async fn the_version_route_carries_session_context_reuse() {
+    let server = ApiServer::new_for_test();
+    server.set_engine(engine(true).await).await;
+    let resp = ApiServer::create_router(Arc::new(server))
+        .oneshot(Request::get("/v1/version").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        v["capabilities"],
+        json!({"imageInput": false, "sessionContextReuse": true})
+    );
+}

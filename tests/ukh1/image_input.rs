@@ -214,7 +214,10 @@ async fn the_version_route_carries_the_capability() {
         .await
         .unwrap();
     let v: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(v["capabilities"], json!({"imageInput": false}));
+    assert_eq!(
+        v["capabilities"],
+        json!({"imageInput": false, "sessionContextReuse": false})
+    );
 }
 
 // ---- REST never reads images ----

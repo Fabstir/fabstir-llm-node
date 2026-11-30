@@ -273,12 +273,14 @@ GET /v1/version
 | `contentChecks` | Object | LTX content checks: mode, pinned bundle hash and breaker state (dynamic) |
 | `capabilities` | Object | Runtime host capabilities (v8.67.2+). A field absent here (older node) means unknown, not false |
 | `capabilities.imageInput` | Boolean | `true` only when this host has a vision path configured (a VLM sidecar client, `VLM_ENDPOINT` non-blank). It is a host property, not a model property: a text-only model can read images through the host's sidecar. When `false`, a chat message carrying images is refused with `IMAGE_INPUT_UNAVAILABLE` (see [Image input](#image-input-v8672)) |
+| `capabilities.sessionContextReuse` | Boolean | v8.67.4+. `true` exactly when this host has `LLAMA_SESSION_CONTEXT_REUSE` on (see [Session context reuse](#session-context-reuse-v8673)). A client must not send context-compaction prompts to such a host: the node keeps the conversation inside the context itself. `false` when the setting is off or no model engine is loaded |
 
 #### Session context reuse (v8.67.3+)
 
 A host setting, off by default: `LLAMA_SESSION_CONTEXT_REUSE=true` (unset, empty or `false` leaves the node as it was
 before 8.67.3). Every node from 8.67.3 lists the feature `session-context-reuse` in `GET /v1/version`, whether the
 setting is on or off: the tag says the node has the code and the extraction change below, not that reuse is on.
+From 8.67.4 `capabilities.sessionContextReuse` in `GET /v1/version` says whether the setting is on.
 
 - **What it does.** The node keeps one llama context alive between the turns of one encrypted WebSocket chat session,
   so a follow-up turn decodes only its new tokens instead of the whole conversation. One context is kept at a time, for
@@ -301,6 +303,23 @@ setting is on or off: the tag says the node has the code and the extraction chan
   still holds, and everything after it is the new message. The first message sent again on its own restarts the
   history. A client that sends only its new message is not affected. With the setting off nothing is cut (as before
   8.67.3, the stale turns stay and the transcript is taken as the new message).
+- **Capability (v8.67.4).** `GET /v1/version` carries `capabilities.sessionContextReuse`: `true` exactly when the
+  setting is on for the loaded engine, `false` otherwise. It is read at request time, like `imageInput`. A client
+  should not send context-compaction prompts (a hidden "summarise the older messages" prompt on the chat session) to
+  a host that reports `true`: the history window above already keeps the prompt inside the context, and a
+  compaction prompt costs the chat its kept context. A hidden prompt of any kind must be sent only after the reply
+  in progress has finished.
+- **Asides (v8.67.4).** A prompt that holds stored replies but is not written in the chat shape (a compaction
+  prompt is one: it opens with an instruction, not with a turn or a `[...]` block) is an aside: it is answered on
+  its own, with no stored history in front of it and no kept context; neither the prompt nor its reply is stored in
+  the session's history; and the stored history is left untouched. (Like any prompt, it is still part of the
+  session's encrypted recovery record.) A step back (the cut described above) needs the chat shape: nothing stands
+  before the first turn except `[...]` blocks (`[Instructions]`, `[Response style]`, `[Conversation summary]`). The
+  history is then cut after the last reply the transcript still holds and everything after it is taken as the new
+  message, so nothing the client sent is lost and the node agrees with the client again from the next turn. A
+  reply the client holds only in part (a dropped connection) still anchors the transcript, wherever it stands; an
+  empty copy does not. The first message sent again on its own restarts the history only for a client known to
+  send transcripts (its later turns carry the `User:` label, or there is only one exchange so far).
 - **When the kept context is dropped.** WebSocket close, settlement of the job, `LLAMA_SESSION_CONTEXT_IDLE_SECS`
   seconds without use (default 600), a request from another owner, model unload and an orderly stop. On drop the
   context's cache buffers are cleared and the kept token list and state snapshots are zeroised (logits, compute
@@ -314,6 +333,20 @@ setting is on or off: the tag says the node has the code and the extraction chan
   Before, a short reply that occurred earlier in the conversation ("Yes.") returned part of the transcript as the new
   message, and a reply inlined without its thinking was not found, so the whole transcript was taken as the new
   message.
+
+#### Settled sessions leave memory (v8.67.4)
+
+On every host, with no setting: when the node settles a job, that job's conversation is removed from the node's
+memory. That is the session's entry in the session store (history, vectors and settings, for the session id as a
+number with or without the SDK's trailing `n`) and the messages buffered for its next encrypted checkpoint. A sweep
+each minute removes anything a settled job still has there. Before 8.67.4 an entry stayed until the process stopped,
+and the store refused new sessions once it held 1,000, after which a new chat had no node-side history.
+
+A client sees nothing new. New work on a settled job was already refused with `SESSION_SETTLED`, so nothing reads
+what is dropped. `encrypted_session_init` on a settled session still succeeds (it is how a dropped transcode's result
+is fetched) and is followed by the `session_settled` notice as before. A session that is not settled is untouched: a
+reconnect finds its history. A session whose id names no job is never removed this way. Feature tag:
+`settled-history-release`.
 
 #### Image input (v8.67.2+)
 

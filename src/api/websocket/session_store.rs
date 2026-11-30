@@ -233,6 +233,35 @@ impl SessionStore {
         }
     }
 
+    /// Remove every session whose id satisfies `pred` (and its persisted
+    /// copy when persistence is on). Returns how many went.
+    pub async fn remove_sessions_where(&self, pred: impl Fn(&str) -> bool) -> usize {
+        let mut sessions = self.sessions.write().await;
+        let ids: Vec<String> = sessions.keys().filter(|id| pred(id)).cloned().collect();
+        let mut removed = 0;
+        for id in ids {
+            if let Some(session) = sessions.remove(&id) {
+                // stop the session's background work (vector loading)
+                session.cancel_token.cancel();
+                removed += 1;
+                if let Some(persistence) = &self.persistence {
+                    let _ = persistence.delete_session(session.chain_id, &id).await;
+                }
+            }
+        }
+        removed
+    }
+
+    /// Remove every session whose id names `job_id` (plan D23): the id as a
+    /// number, with or without the SDK's trailing `n`, by the same rule the
+    /// settled gates use (`request_job`). Returns how many went.
+    pub async fn remove_sessions_for_job(&self, job_id: u64) -> usize {
+        self.remove_sessions_where(|id| {
+            crate::api::session_settled::request_job(None, Some(id)) == Some(job_id)
+        })
+        .await
+    }
+
     pub async fn session_exists(&self, session_id: &str) -> bool {
         let sessions = self.sessions.read().await;
         sessions.contains_key(session_id)
@@ -370,5 +399,63 @@ impl SessionStore {
         // This would need a different approach in production
         // For now, return a placeholder
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn store_with(ids: &[&str]) -> SessionStore {
+        let mut store = SessionStore::new(SessionStoreConfig::default());
+        for id in ids {
+            store
+                .create_session_with_id(id.to_string(), SessionConfig::default())
+                .await
+                .unwrap();
+        }
+        store
+    }
+
+    #[tokio::test]
+    async fn remove_sessions_for_job_takes_the_id_with_and_without_the_trailing_n() {
+        let store = store_with(&["77", "77n", "78", "78n", "7", "770", "chat-77", "n"]).await;
+        assert_eq!(store.remove_sessions_for_job(77).await, 2);
+        assert!(!store.session_exists("77").await);
+        assert!(!store.session_exists("77n").await);
+        for id in ["78", "78n", "7", "770", "chat-77", "n"] {
+            assert!(store.session_exists(id).await, "{id} must stay");
+        }
+        assert_eq!(store.async_session_count().await, 6);
+        // nothing left for that job
+        assert_eq!(store.remove_sessions_for_job(77).await, 0);
+        assert_eq!(store.remove_sessions_for_job(999).await, 0);
+    }
+
+    #[tokio::test]
+    async fn removing_a_session_cancels_its_background_work() {
+        let store = store_with(&["77", "78"]).await;
+        let gone = store.get_session("77").await.unwrap().cancel_token.clone();
+        let kept = store.get_session("78").await.unwrap().cancel_token.clone();
+        assert!(!gone.is_cancelled());
+        assert_eq!(store.remove_sessions_for_job(77).await, 1);
+        assert!(
+            gone.is_cancelled(),
+            "the removed session's token is cancelled"
+        );
+        assert!(!kept.is_cancelled(), "another session's is not");
+    }
+
+    #[tokio::test]
+    async fn remove_sessions_where_removes_exactly_the_matches() {
+        let store = store_with(&["a1", "a2", "b1"]).await;
+        assert_eq!(
+            store.remove_sessions_where(|id| id.starts_with('a')).await,
+            2
+        );
+        assert!(store.session_exists("b1").await);
+        assert_eq!(store.async_session_count().await, 1);
+        assert_eq!(store.remove_sessions_where(|_| false).await, 0);
+        assert_eq!(store.async_session_count().await, 1);
     }
 }

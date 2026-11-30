@@ -1819,12 +1819,31 @@ impl CheckpointManager {
     /// everything for the job goes.
     async fn cleanup_after_settlement(&self, job_id: u64) {
         let mut trackers = self.job_trackers.write().await;
-        if trackers.remove(&job_id).is_some() {
+        let removed = trackers.remove(&job_id);
+        if removed.is_some() {
             info!("Cleaned up tracker for job {}", job_id);
         }
         drop(trackers);
+        // D23 (8.67.4): the messages buffered for the session's next
+        // encrypted checkpoint leave memory with the tracker.
+        self.drop_publisher_state_of(removed).await;
         self.content_hashes.clear_content_hashes(job_id).await;
         self.proof_cache.cleanup_job(job_id).await;
+    }
+
+    /// D23 (8.67.4): remove the checkpoint publisher's state for the session of
+    /// a tracker that has just been removed. Not while a checkpoint of that
+    /// job is still being published in the background: the publish needs the
+    /// session's recovery key from that state, and without it the encrypted
+    /// delta would be dropped (the proof itself is unaffected).
+    async fn drop_publisher_state_of(&self, removed: Option<JobTokenTracker>) {
+        let Some(tracker) = removed else { return };
+        if tracker.submission_in_progress {
+            return;
+        }
+        if let Some(session_id) = tracker.session_id {
+            self.checkpoint_publisher.remove_session(&session_id).await;
+        }
     }
 
     /// Cleanup when the session may NOT be settled (a failed or unknown
@@ -1845,10 +1864,14 @@ impl CheckpointManager {
             );
             return;
         }
-        if trackers.remove(&job_id).is_some() {
+        let removed = trackers.remove(&job_id);
+        if removed.is_some() {
             info!("Cleaned up tracker for job {}", job_id);
         }
         drop(trackers);
+        // D23 (8.67.4): as in `cleanup_after_settlement`, only when the
+        // tracker went.
+        self.drop_publisher_state_of(removed).await;
         self.content_hashes.clear_content_hashes(job_id).await;
         self.proof_cache.cleanup_job(job_id).await;
     }
@@ -3445,6 +3468,142 @@ mod tests {
 
         // Verify session is gone
         assert!(publisher.get_session_state(session_id).await.is_none());
+    }
+
+    // ---- D23 (8.67.4): the publisher's session buffer leaves with the tracker ----
+
+    /// A manager over a stub RPC (it answers `eth_chainId` only) and the
+    /// in-memory S5 backend. Built field by field: `new` reads the process
+    /// environment, which other tests in this binary change.
+    async fn d23_manager() -> CheckpointManager {
+        use axum::{routing::post, Json, Router};
+        let app = Router::new().fallback(post(|Json(req): Json<serde_json::Value>| async move {
+            Json(serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": "0x14a34"}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rpc_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let web3 = Web3Client::new(crate::contracts::client::Web3Config {
+            rpc_url,
+            chain_id: 84532,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        CheckpointManager {
+            web3_client: Arc::new(web3),
+            job_trackers: Arc::new(RwLock::new(HashMap::new())),
+            ltx_proof_jobs: Arc::new(RwLock::new(std::collections::HashSet::new())),
+            content_hashes: Arc::new(ContentCommitments::default()),
+            proof_system_address: Address::zero(),
+            host_address: Address::zero(),
+            s5_storage: Box::new(crate::storage::s5_client::MockS5Backend::new()),
+            checkpoint_publisher: Arc::new(CheckpointPublisher::new("0xhost".to_string())),
+            proof_cache: Arc::new(ProofSubmissionCache::new(Duration::from_secs(3600))),
+            dispute_window_secs: 30,
+            completion_guard: Arc::new(CompletionGuard::new()),
+            settled_sessions: Arc::new(crate::api::session_settled::SettledSessions::new()),
+        }
+    }
+
+    /// A tracker for `job_id` and one buffered checkpoint message for its session.
+    async fn d23_track(
+        cm: &CheckpointManager,
+        job_id: u64,
+        session_id: Option<&str>,
+        tokens_generated: u64,
+        last_checkpoint: u64,
+    ) {
+        cm.job_trackers.write().await.insert(
+            job_id,
+            JobTokenTracker {
+                job_id,
+                tokens_generated,
+                last_checkpoint,
+                session_id: session_id.map(String::from),
+                submission_in_progress: false,
+                last_proof_timestamp: None,
+                submission_started_at: None,
+                proof_interval: 100,
+            },
+        );
+        if let Some(sid) = session_id {
+            cm.checkpoint_publisher
+                .buffer_message(
+                    sid,
+                    crate::checkpoint::CheckpointMessage::new_user("Test".to_string(), 1),
+                )
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn d23_cleanup_after_settlement_drops_the_sessions_publisher_state() {
+        let cm = d23_manager().await;
+        d23_track(&cm, 77, Some("77n"), 500, 100).await;
+        d23_track(&cm, 78, Some("78n"), 500, 100).await;
+        d23_track(&cm, 79, None, 500, 100).await;
+        let publisher = cm.checkpoint_publisher.clone();
+        assert!(publisher.get_session_state("77n").await.is_some());
+
+        cm.cleanup_after_settlement(77).await;
+        assert!(!cm.job_trackers.read().await.contains_key(&77));
+        assert!(
+            publisher.get_session_state("77n").await.is_none(),
+            "the settled job's buffered messages must leave memory"
+        );
+        // another job's session and tracker are untouched
+        assert!(publisher.get_session_state("78n").await.is_some());
+        assert!(cm.job_trackers.read().await.contains_key(&78));
+
+        // a tracker with no session id: the tracker goes, nothing else does
+        cm.cleanup_after_settlement(79).await;
+        assert!(!cm.job_trackers.read().await.contains_key(&79));
+        assert_eq!(publisher.session_count().await, 1);
+        // a job with no tracker: nothing happens
+        cm.cleanup_after_settlement(4242).await;
+        assert_eq!(publisher.session_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn d23_a_checkpoint_still_being_published_keeps_its_publisher_state() {
+        let cm = d23_manager().await;
+        d23_track(&cm, 9, Some("9"), 500, 500).await;
+        cm.job_trackers
+            .write()
+            .await
+            .get_mut(&9)
+            .unwrap()
+            .submission_in_progress = true;
+        cm.cleanup_after_settlement(9).await;
+        assert!(
+            cm.job_trackers.read().await.get(&9).is_none(),
+            "the tracker goes"
+        );
+        assert!(
+            cm.checkpoint_publisher
+                .get_session_state("9")
+                .await
+                .is_some(),
+            "the publisher state stays for the publish in flight"
+        );
+    }
+
+    #[tokio::test]
+    async fn d23_cleanup_unless_unproven_drops_publisher_state_only_with_the_tracker() {
+        let cm = d23_manager().await;
+        let publisher = cm.checkpoint_publisher.clone();
+        // unproven tokens: the tracker is kept for the retry, and so is the buffer
+        d23_track(&cm, 77, Some("77n"), 500, 100).await;
+        cm.cleanup_unless_unproven(77).await;
+        assert!(cm.job_trackers.read().await.contains_key(&77));
+        assert!(publisher.get_session_state("77n").await.is_some());
+        // fully proven: the tracker goes, and the buffer with it
+        d23_track(&cm, 78, Some("78n"), 500, 500).await;
+        cm.cleanup_unless_unproven(78).await;
+        assert!(!cm.job_trackers.read().await.contains_key(&78));
+        assert!(publisher.get_session_state("78n").await.is_none());
+        assert!(publisher.get_session_state("77n").await.is_some());
     }
 
     /// Test that session_id is properly passed through token tracking

@@ -9,6 +9,8 @@
 //! 2. a third message, where the second reply had an EMPTY thinking block;
 //! 3. a follow-up after a reply stopped while it was still thinking (opening
 //!    `<think>`, the thinking that had arrived, no closing tag).
+//! 4. the page's context-compaction prompt, and 5. the first chat prompt
+//!    after it (plan D22j).
 
 use fabstir_llm_node::job_processor::Message;
 use fabstir_llm_node::utils::context::{
@@ -21,6 +23,12 @@ const CAPTURE_2: &str =
     include_str!("fixtures/ui-captures/2-third-message-reply-with-empty-think.txt");
 const CAPTURE_3: &str =
     include_str!("fixtures/ui-captures/3-follow-up-after-a-reply-stopped-while-thinking.txt");
+// 4 and 5 are not captures off the wire: the UI developer produced them on 29 November 2026 with the page's own
+// prompt-building code on a sample chat, so the form is exact (the summary line in 5 stands in for the model's
+// reply). In 4 the older messages are joined by ONE newline; a chat prompt uses a blank line.
+const COMPACTION_PROMPT: &str = include_str!("fixtures/ui-captures/4-compaction-prompt.txt");
+const AFTER_COMPACTION: &str =
+    include_str!("fixtures/ui-captures/5-first-prompt-after-compaction.txt");
 
 /// The turns of a captured transcript: (is_user, text), in order.
 fn turns(capture: &str) -> Vec<(bool, String)> {
@@ -101,7 +109,8 @@ fn each_capture_reads_as_an_ordinary_turn_with_the_new_message_exact() {
             reconcile_transcript(capture, &history),
             Some(TranscriptTurn {
                 latest: new_message.clone(),
-                keep_history: None
+                keep_history: None,
+                aside: false
             }),
             "capture {name}"
         );
@@ -211,4 +220,97 @@ fn the_prompt_of_each_captured_turn_begins_the_prompt_of_the_next() {
         i += 2;
     }
     assert_eq!(history.len(), 5);
+}
+
+/// The sample chat behind texts 4 and 5, as the node stores it: five
+/// exchanges, the first user message bare, later ones with the UI's label.
+fn inertia_chat(exchanges: usize) -> Vec<Message> {
+    let turns = [
+        ("What is inertia?", "Inertia is an object's resistance to a change in its motion. It depends only on mass."),
+        ("Give me an everyday example.", "In a braking car your body keeps moving forward until the seatbelt stops it."),
+        ("Then what is the difference between inertia and momentum?", "Inertia is a property (mass only). Momentum is a quantity, p = m × v, with a direction."),
+        ("Can something have inertia but no momentum?", "Yes: a parked car has mass, so it has inertia, but with v = 0 its momentum is zero."),
+        ("And the reverse?", "No. Anything with momentum has mass, so it has inertia."),
+    ];
+    let mut history = Vec::new();
+    for (i, (user, reply)) in turns.iter().take(exchanges).enumerate() {
+        let user = if i == 0 {
+            user.to_string()
+        } else {
+            format!("User: {user}")
+        };
+        history.push(msg("user", &user));
+        history.push(msg("assistant", reply));
+    }
+    history
+}
+
+#[test]
+fn the_compaction_prompt_is_an_aside_whenever_it_arrives() {
+    // after the fifth reply has finished, or while it is still in progress
+    for exchanges in [5, 4] {
+        let got = reconcile_transcript(COMPACTION_PROMPT, &inertia_chat(exchanges)).expect("read");
+        assert!(
+            got.aside,
+            "{exchanges} exchanges stored: not a turn of the chat"
+        );
+        assert_eq!(
+            got.keep_history, None,
+            "{exchanges} exchanges stored: nothing is cut"
+        );
+        assert_eq!(got.latest, COMPACTION_PROMPT, "it is answered whole");
+    }
+}
+
+#[test]
+fn a_second_compaction_with_a_previous_summary_is_an_aside_too() {
+    // built from the developer's description: [Previous summary] and the old
+    // summary come before the messages (here the next two exchanges)
+    let prompt = format!(
+        "{}\n\n[Previous summary]\nThe user asked about inertia and an everyday example.\n\nUser: Then what is the difference between inertia and momentum?\nAssistant: Inertia is a property (mass only). Momentum is a quantity, p = m × v, with a direction.\nUser: Can something have inertia but no momentum?\nAssistant: Yes: a parked car has mass, so it has inertia, but with v = 0 its momentum is zero.",
+        COMPACTION_PROMPT.lines().next().unwrap()
+    );
+    let got = reconcile_transcript(&prompt, &inertia_chat(5)).expect("read");
+    assert!(got.aside && got.keep_history.is_none());
+}
+
+#[test]
+fn the_first_prompt_after_compaction_is_an_ordinary_turn() {
+    let new_message = "User: How does a seatbelt reduce the force on me?";
+    assert_eq!(
+        reconcile_transcript(AFTER_COMPACTION, &inertia_chat(5)),
+        Some(TranscriptTurn {
+            latest: new_message.to_string(),
+            keep_history: None, // the node keeps its own, fuller history
+            aside: false
+        })
+    );
+    // and on a host without context reuse the new message is found as well
+    assert_eq!(
+        extract_latest_user_message(AFTER_COMPACTION, &inertia_chat(5)),
+        new_message
+    );
+    // with [Instructions] and [Response style] blocks in front, as the page adds them
+    let with_blocks =
+        format!("[Instructions]\nBe brief.\n\n[Response style]\nPlain.\n\n{AFTER_COMPACTION}");
+    let got = reconcile_transcript(&with_blocks, &inertia_chat(5)).expect("read");
+    assert_eq!(
+        (got.latest.as_str(), got.keep_history, got.aside),
+        (new_message, None, false)
+    );
+}
+
+#[test]
+fn going_back_inside_a_compacted_chat_cuts_after_the_last_reply_still_sent() {
+    // regenerate the fifth reply: the compacted transcript stops at its question
+    let end = AFTER_COMPACTION
+        .find("\n\nAssistant: No. Anything")
+        .unwrap();
+    let regenerate = &AFTER_COMPACTION[..end];
+    assert!(regenerate.ends_with("User: And the reverse?"));
+    let got = reconcile_transcript(regenerate, &inertia_chat(5)).expect("read");
+    assert_eq!(
+        (got.latest.as_str(), got.keep_history, got.aside),
+        ("User: And the reverse?", Some(8), false)
+    );
 }

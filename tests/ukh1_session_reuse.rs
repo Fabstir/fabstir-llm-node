@@ -793,7 +793,7 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
     let (engine, id) = engine(true).await;
     let engine = Arc::new(engine);
     let server = server_with(engine.clone(), &id, &stored).await;
-    let (latest, window, owner) = server
+    let (latest, window, owner, _stored) = server
         .session_turn_inputs(
             "conn-1",
             Some("77"),
@@ -816,7 +816,7 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
     );
     assert!(Arc::ptr_eq(&owner.alive, &alive));
     // an explicit job id wins over the session id
-    let (_, _, o) = server
+    let (_, _, o, _stored) = server
         .session_turn_inputs(
             "conn-1",
             Some("77"),
@@ -837,7 +837,7 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
             .await
             .unwrap();
     }
-    let (latest, window, o) = server
+    let (latest, window, o, _stored) = server
         .session_turn_inputs(
             "conn-1",
             Some("78"),
@@ -855,7 +855,7 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
     // no owner, and the last-20 history as before, when: no session key, a
     // LoRA session, no job id, or an unknown session
     for (sid, key, adapter_free) in [("77", None, true), ("77", Some(&key), false)] {
-        let (latest, window, o) = server
+        let (latest, window, o, _stored) = server
             .session_turn_inputs(
                 "conn-1",
                 Some(sid),
@@ -879,7 +879,7 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
             .await
             .unwrap();
     }
-    let (_, _, o) = server
+    let (_, _, o, _stored) = server
         .session_turn_inputs(
             "conn-1",
             Some("not-a-number"),
@@ -892,7 +892,7 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
         )
         .await;
     assert!(o.is_none(), "no job id, no owner");
-    let (latest, window, o) = server
+    let (latest, window, o, _stored) = server
         .session_turn_inputs(
             "conn-1",
             Some("unknown"),
@@ -908,7 +908,7 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
         (latest.as_str(), window.len(), o.is_none()),
         ("Hi", 0, true)
     );
-    let (latest, window, o) = server
+    let (latest, window, o, _stored) = server
         .session_turn_inputs("conn-1", None, Some(1), Some(&key), true, "", "Hi", &alive)
         .await;
     assert_eq!(
@@ -933,7 +933,7 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
     // reuse off: exactly the behaviour before 8.67.3
     let (engine, id) = self::engine(false).await;
     let server = server_with(Arc::new(engine), &id, &stored).await;
-    let (latest, window, o) = server
+    let (latest, window, o, _stored) = server
         .session_turn_inputs(
             "conn-1",
             Some("77"),
@@ -1032,7 +1032,7 @@ async fn t16_a_client_that_went_back_has_its_stored_history_cut_only_with_reuse_
     // reuse on: cut to 4 messages, the new message is the question again
     let (reuse_on, id) = engine(true).await;
     let server = server_with(Arc::new(reuse_on), &id, &stored).await;
-    let (latest, window, owner) = server
+    let (latest, window, owner, _stored) = server
         .session_turn_inputs(
             "conn-1",
             Some("77"),
@@ -1056,7 +1056,7 @@ async fn t16_a_client_that_went_back_has_its_stored_history_cut_only_with_reuse_
 
     // an ordinary next turn cuts nothing
     let next = "User: Question number 0?\n\nAssistant: Answer number 1.\n\nUser: Question number 2?\n\nAssistant: Answer number 3.\n\nUser: And now?";
-    let (latest, window, _) = server
+    let (latest, window, _, _stored) = server
         .session_turn_inputs(
             "conn-1",
             Some("77"),
@@ -1073,7 +1073,7 @@ async fn t16_a_client_that_went_back_has_its_stored_history_cut_only_with_reuse_
 
     // editing the second question: back to the first exchange
     let edit = "User: Question number 0?\n\nAssistant: Answer number 1.\n\nUser: A different second question?";
-    let (latest, window, _) = server
+    let (latest, window, _, _stored) = server
         .session_turn_inputs(
             "conn-1",
             Some("77"),
@@ -1090,7 +1090,7 @@ async fn t16_a_client_that_went_back_has_its_stored_history_cut_only_with_reuse_
     assert_eq!(stored_len(&server).await, 2);
 
     // regenerating the first reply: the first message alone restarts the history
-    let (latest, window, _) = server
+    let (latest, window, _, _stored) = server
         .session_turn_inputs(
             "conn-1",
             Some("77"),
@@ -1128,7 +1128,7 @@ async fn t17_with_reuse_off_a_client_that_went_back_cuts_nothing() {
     };
     let (reuse_off, id) = engine(false).await;
     let server = server_with(Arc::new(reuse_off), &id, &stored).await;
-    let (_, window, owner) = server
+    let (_, window, owner, _stored) = server
         .session_turn_inputs(
             "conn-1",
             Some("77"),
@@ -1147,4 +1147,65 @@ async fn t17_with_reuse_off_a_client_that_went_back_cuts_nothing() {
         6,
         "reuse off: the stored history is untouched"
     );
+}
+
+/// Plan D22j: a prompt that carries part of the stored conversation but is not its next turn (the UI's context
+/// compaction) is answered on its own: no history, no owner, nothing cut, and the caller is told not to store it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the GPU and models/tiny-vicuna-1b.q4_k_m.gguf"]
+async fn t18_an_aside_gets_no_history_no_owner_and_is_not_stored() {
+    let stored = history(8); // Q0 A1 Q2 A3 Q4 A5 Q6 A7
+    let key = [9u8; 32];
+    let alive = Arc::new(AtomicBool::new(true));
+    let (reuse_on, id) = engine(true).await;
+    let server = server_with(Arc::new(reuse_on), &id, &stored).await;
+    // the older part of the chat (its first exchange) under an instruction
+    let compaction = "Summarize the following conversation concisely. Output ONLY the summary.\n\nUser: Question number 0?\n\nAssistant: Answer number 1.";
+    let (latest, window, owner, store_turn) = server
+        .session_turn_inputs(
+            "conn-1",
+            Some("77"),
+            None,
+            Some(&key),
+            true,
+            "",
+            compaction,
+            &alive,
+        )
+        .await;
+    assert_eq!(latest, compaction, "the whole prompt is the message");
+    assert!(window.is_empty(), "no stored history is sent with it");
+    assert!(
+        owner.is_none(),
+        "it neither uses nor keeps the session's context"
+    );
+    assert!(!store_turn, "and it is not stored");
+    let kept = {
+        let store = server.session_store().read().await;
+        store
+            .get_session("77")
+            .await
+            .unwrap()
+            .get_all_messages()
+            .len()
+    };
+    assert_eq!(kept, 8, "the stored conversation is untouched");
+
+    // the next real turn (summary + the recent six + a new message) is ordinary
+    let next = "[Conversation summary]\nA summary.\n\n[Recent conversation]\n\nUser: Question number 2?\n\nAssistant: Answer number 3.\n\nUser: Question number 4?\n\nAssistant: Answer number 5.\n\nUser: Question number 6?\n\nAssistant: Answer number 7.\n\nUser: And now?";
+    let (latest, window, owner, store_turn) = server
+        .session_turn_inputs(
+            "conn-1",
+            Some("77"),
+            None,
+            Some(&key),
+            true,
+            "",
+            next,
+            &alive,
+        )
+        .await;
+    assert_eq!(latest, "User: And now?");
+    assert_eq!(window.len(), 8, "the node keeps its fuller history");
+    assert!(owner.is_some() && store_turn);
 }

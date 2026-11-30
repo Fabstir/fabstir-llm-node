@@ -538,17 +538,25 @@ pub(crate) fn strip_think_block(reply: &str) -> &str {
     }
 }
 
-/// What one turn of a labelled client transcript means for the stored
-/// conversation (UKH1 U10, plan D22i).
+/// What one prompt of a labelled client transcript means for the stored
+/// conversation (UKH1 U10, plan D22i and D22j).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptTurn {
-    /// The new user message (what follows the last reply the client kept).
+    /// The new user message (what follows the last reply the client kept), or
+    /// for an aside the whole prompt.
     pub latest: String,
     /// `Some(n)`: the client's conversation stops after the first `n` stored
     /// messages (it regenerated or edited a later message, or branched), so
     /// the stored history must be cut to `n` before this turn. `None`: the
     /// stored history stands.
     pub keep_history: Option<usize>,
+    /// The prompt is NOT a turn of the chat: it carries part of the stored
+    /// conversation but is neither its next turn nor a clean step back (the
+    /// UI's context compaction sends one: an instruction to summarise,
+    /// followed by the older messages). It is answered on its own: no stored
+    /// history is read, the history is not cut, and neither the prompt nor
+    /// its reply is stored.
+    pub aside: bool,
 }
 
 /// Read a labelled transcript (`User: ...` / `Assistant: ...`, the
@@ -557,25 +565,28 @@ pub struct TranscriptTurn {
 /// The UI sends every kept reply back exactly as the node streamed it, so a
 /// stored reply is an anchor: it is looked for directly after an
 /// `Assistant:` label and directly before a `User:` label, each anchor after
-/// the one before. Then:
-/// - the LAST stored reply is there: an ordinary turn, the new message is
-///   what follows it (`keep_history: None`). Older replies may be missing
-///   (the UI replaces them with a summary in a long chat); the stored history
-///   is kept, it is fuller than the summary.
-/// - the last stored reply is NOT there but an earlier one is: the client
-///   has gone back (regenerate, edit, branch). The history is cut after the
-///   latest stored reply the transcript still holds, and the new message is
-///   everything after it. Nothing the client sent is lost: whatever follows
-///   the anchor is in the new message.
-/// - the transcript has no `Assistant:` turn and is exactly the stored first
-///   message: the first turn is being regenerated, the history is cut to 0.
-/// - anything else: `None` (the caller uses `extract_latest_user_message`
-///   and leaves the history alone).
-///
-/// A last reply the client received only in part (a connection dropped
-/// mid-stream: its copy is a beginning of the stored one) still counts as
-/// there, so that turn's message (and any file text it carried) is not
-/// rolled back.
+/// the one before. A reply the client received only in part (a connection
+/// dropped mid-stream: its copy is a beginning of the stored one) still
+/// anchors. Then:
+/// - every stored reply is there (or, when the UI has replaced the older
+///   messages with a summary, a run of them ending at the LAST one): an
+///   ordinary turn, the new message is what follows the last reply. The
+///   stored history is kept; it is fuller than a summary.
+/// - the stored replies are there only up to some point, in a transcript of
+///   the chat shape (nothing before the first turn but `[...]` blocks): the
+///   client has gone back (regenerate, edit, branch) or holds a different
+///   continuation. The history is cut after the latest stored reply the
+///   transcript still holds, and everything after it is the new message, so
+///   nothing the client sent is lost and the two agree again afterwards.
+/// - the prompt holds stored replies but is not of the chat shape: an aside
+///   (see [`TranscriptTurn::aside`]). Cutting history is destructive, so it
+///   needs that shape; anything else leaves the store alone.
+/// - no `Assistant:` turn and the prompt is exactly the stored first
+///   message, from a client known to send transcripts: the first turn is
+///   being regenerated, the history is cut to 0.
+/// - anything else (a client that sends only its message, a transcript of
+///   some other conversation): `None`; the caller uses
+///   `extract_latest_user_message` and leaves the history alone.
 pub fn reconcile_transcript(prompt: &str, history: &[Message]) -> Option<TranscriptTurn> {
     let replies: Vec<(usize, &str)> = history
         .iter()
@@ -595,13 +606,23 @@ pub fn reconcile_transcript(prompt: &str, history: &[Message]) -> Option<Transcr
         let bare = prompt.trim();
         let stored = first.content.trim();
         let unlabelled = bare.strip_prefix("User:").map(str::trim_start);
+        // A client that sends only its new message may simply repeat its
+        // first one, and that must not wipe its history. The UI's later
+        // turns are stored with the `User:` label, so a labelled third
+        // message (or no third message yet) is what marks a transcript
+        // client, for which the first message alone means "start again".
+        let transcript_client = history
+            .get(2)
+            .map_or(true, |m| m.role == "user" && m.content.starts_with("User:"));
         if first.role == "user"
+            && transcript_client
             && !bare.is_empty()
             && (bare == stored || unlabelled == Some(stored))
         {
             return Some(TranscriptTurn {
                 latest: bare.to_string(),
                 keep_history: Some(0),
+                aside: false,
             });
         }
         return None;
@@ -611,26 +632,38 @@ pub fn reconcile_transcript(prompt: &str, history: &[Message]) -> Option<Transcr
     let ordinary = |end: usize| TranscriptTurn {
         latest: prompt[end..].trim().to_string(),
         keep_history: None,
+        aside: false,
     };
-    let back_to = |end: usize, reply: usize| TranscriptTurn {
-        latest: prompt[end..].trim().to_string(),
-        keep_history: Some(replies[reply].0 + 1),
+    let aside = || TranscriptTurn {
+        latest: prompt.trim().to_string(),
+        keep_history: None,
+        aside: true,
     };
-    match align_replies(prompt, &replies, 0) {
+    // A step back is accepted only in a transcript of the chat shape: nothing
+    // before the first turn except `[...]` blocks. The history is cut after
+    // the last reply still held and EVERYTHING after it becomes the new
+    // message, so nothing the client sent is lost and the store agrees with
+    // the client again from the next turn on. Without that shape (an
+    // instruction to summarise in front, say) nothing is cut: an aside.
+    let back_to = |end: usize, reply: usize| {
+        let rest = prompt[end..].trim();
+        if has_chat_preamble(prompt) {
+            TranscriptTurn {
+                latest: rest.to_string(),
+                keep_history: Some(replies[reply].0 + 1),
+                aside: false,
+            }
+        } else {
+            aside()
+        }
+    };
+    match align_replies(prompt, &replies, true) {
         // every stored reply, in order: an ordinary turn
         Ok(end) => Some(ordinary(end)),
         // The transcript begins with this conversation and holds its first
         // `held` replies, then departs from it.
         Err(held) if held >= 1 => {
-            let end = align_replies(prompt, &replies[..held], 0).ok()?;
-            if held == last {
-                // only the last reply differs: the client may hold just the
-                // beginning of it (a connection dropped mid-stream)
-                if let Some(partial_end) = partial_reply_end(prompt, replies[last].1, end) {
-                    return Some(ordinary(partial_end));
-                }
-            }
-            // the client went back (regenerate, edit, branch)
+            let end = align_replies(prompt, &replies[..held], true).ok()?;
             Some(back_to(end, held - 1))
         }
         // The first stored reply is not there: the UI has replaced the older
@@ -639,19 +672,23 @@ pub fn reconcile_transcript(prompt: &str, history: &[Message]) -> Option<Transcr
             if let Some(end) = align_replies_ending_at(prompt, &replies, last) {
                 return Some(ordinary(end));
             }
-            if last == 0 {
-                return partial_reply_end(prompt, replies[0].1, 0).map(ordinary);
-            }
-            if let Some(end) = align_replies_ending_at(prompt, &replies, last - 1) {
-                if let Some(partial_end) = partial_reply_end(prompt, replies[last].1, end) {
-                    return Some(ordinary(partial_end));
+            // The latest earlier reply that stands as a full turn. A run can
+            // only end at a reply that is itself there, so one scan per reply
+            // finds the candidate and the (costlier) run is walked once.
+            for held in (0..last).rev() {
+                if labelled_reply_end(prompt, replies[held].1, 0).is_none() {
+                    continue;
                 }
-                return Some(back_to(end, last - 1));
-            }
-            for held in (0..last.saturating_sub(1)).rev() {
                 if let Some(end) = align_replies_ending_at(prompt, &replies, held) {
                     return Some(back_to(end, held));
                 }
+            }
+            // no reply stands as a full turn; is any of them there at all?
+            if replies
+                .iter()
+                .any(|(_, reply)| reply_after_label(prompt, reply, 0).is_some())
+            {
+                return Some(aside());
             }
             None
         }
@@ -663,42 +700,92 @@ fn has_assistant_label(prompt: &str) -> bool {
     prompt.starts_with("Assistant:") || prompt.contains("\nAssistant:")
 }
 
-/// End of the first occurrence of `reply` at or after `from` that stands
-/// directly after an `Assistant:` label at a line start and directly before a
-/// `User:` label (white space aside).
-fn labelled_reply_end(prompt: &str, reply: &str, from: usize) -> Option<usize> {
-    for (pos, _) in prompt[from..].match_indices(reply) {
-        let start = from + pos;
+/// The text before the first turn of `prompt` is empty or made of the UI's
+/// `[...]` blocks (`[Instructions]`, `[Response style]`,
+/// `[Conversation summary]`), as in every chat transcript the UI sends. A
+/// free-text opening (an instruction to summarise, for example) is not.
+fn has_chat_preamble(prompt: &str) -> bool {
+    let first_turn = ["User:", "Assistant:"]
+        .iter()
+        .filter_map(|label| {
+            if prompt.starts_with(label) {
+                Some(0)
+            } else {
+                prompt.find(&format!("\n{label}")).map(|p| p + 1)
+            }
+        })
+        .min();
+    let before = match first_turn {
+        Some(pos) => prompt[..pos].trim(),
+        None => return false,
+    };
+    before.is_empty() || before.starts_with('[')
+}
+
+/// Start and end of the first occurrence of `reply` at or after `from` that
+/// stands directly after an `Assistant:` label at a line start (white space
+/// aside), whatever follows it.
+fn reply_after_label(prompt: &str, reply: &str, from: usize) -> Option<(usize, usize)> {
+    let mut search = from;
+    while let Some(pos) = prompt[search..].find(reply) {
+        let start = search + pos;
         let end = start + reply.len();
         let before = prompt[..start].trim_end();
-        let Some(head) = before.strip_suffix("Assistant:") else {
-            continue;
-        };
-        if !(head.is_empty() || head.ends_with('\n')) {
-            continue;
+        if let Some(head) = before.strip_suffix("Assistant:") {
+            if head.is_empty() || head.ends_with('\n') {
+                return Some((start, end));
+            }
         }
-        if prompt[end..].trim_start().starts_with("User:") {
-            return Some(end);
-        }
+        // step to the next character boundary after this occurrence's start
+        search = start + prompt[start..].chars().next().map_or(1, |c| c.len_utf8());
     }
     None
 }
 
-/// Walk `replies` (stored order) through the transcript from `from`, each
+/// End of the first occurrence of `reply` at or after `from` that stands
+/// directly after an `Assistant:` label at a line start and directly before a
+/// `User:` label (white space aside).
+fn labelled_reply_end(prompt: &str, reply: &str, from: usize) -> Option<usize> {
+    let mut search = from;
+    while let Some((start, end)) = reply_after_label(prompt, reply, search) {
+        if prompt[end..].trim_start().starts_with("User:") {
+            return Some(end);
+        }
+        search = start + prompt[start..].chars().next().map_or(1, |c| c.len_utf8());
+    }
+    None
+}
+
+/// Walk `replies` (stored order) through the transcript from its start, each
 /// after the one before. `Ok(end of the last)`, or `Err(index)` of the first
 /// reply that is not there. A reply is tried as stored, then as shown
-/// without its thinking block.
-fn align_replies(prompt: &str, replies: &[(usize, &str)], from: usize) -> Result<usize, usize> {
-    let mut cursor = from;
+/// without its thinking block, then as a partial copy (the client holds only
+/// its beginning) in the next `Assistant:` turn. The partial form needs a
+/// known place: it is tried for the first reply of the walk only when
+/// `from_conversation_start` says that reply is the conversation's first.
+fn align_replies(
+    prompt: &str,
+    replies: &[(usize, &str)],
+    from_conversation_start: bool,
+) -> Result<usize, usize> {
+    let mut cursor = 0usize;
     for (k, (_, stored)) in replies.iter().enumerate() {
         let shown = strip_think_block(stored);
-        let found = labelled_reply_end(prompt, stored, cursor).or_else(|| {
-            if shown != *stored && !shown.is_empty() {
-                labelled_reply_end(prompt, shown, cursor)
-            } else {
-                None
-            }
-        });
+        let found = labelled_reply_end(prompt, stored, cursor)
+            .or_else(|| {
+                if shown != *stored && !shown.is_empty() {
+                    labelled_reply_end(prompt, shown, cursor)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if k > 0 || from_conversation_start {
+                    partial_reply_end(prompt, stored, cursor)
+                } else {
+                    None
+                }
+            });
         match found {
             Some(end) => cursor = end,
             None => return Err(k),
@@ -713,7 +800,7 @@ fn align_replies(prompt: &str, replies: &[(usize, &str)], from: usize) -> Result
 fn align_replies_ending_at(prompt: &str, replies: &[(usize, &str)], j: usize) -> Option<usize> {
     let mut start = 0usize;
     loop {
-        match align_replies(prompt, &replies[start..=j], 0) {
+        match align_replies(prompt, &replies[start..=j], start == 0) {
             Ok(end) => return Some(end),
             Err(_) if start == j => return None,
             Err(k) => start = (start + k + 1).min(j),
@@ -721,10 +808,10 @@ fn align_replies_ending_at(prompt: &str, replies: &[(usize, &str)], j: usize) ->
     }
 }
 
-/// The client's copy of the last reply when it is only a beginning of the
-/// stored one (possibly nothing): the first `Assistant:` turn after `from`
-/// (the end of the reply before it) whose text, up to the next `User:` turn,
-/// is a prefix of `stored`. Returns the end of that copy.
+/// The client's copy of a reply when it is only a beginning of the stored
+/// one: the first `Assistant:` turn after `from` (the end
+/// of the reply before it) whose text, up to the next `User:` turn, is a
+/// prefix of `stored`. Returns the end of that copy.
 fn partial_reply_end(prompt: &str, stored: &str, from: usize) -> Option<usize> {
     let rest = &prompt[from..];
     let label = if from == 0 && rest.starts_with("Assistant:") {
@@ -735,7 +822,9 @@ fn partial_reply_end(prompt: &str, stored: &str, from: usize) -> Option<usize> {
     let text_start = from + label + "Assistant:".len();
     let text_end = text_start + prompt[text_start..].find("\nUser:")?;
     let copy = prompt[text_start..text_end].trim();
-    if stored.starts_with(copy) {
+    // An EMPTY copy is no evidence: a turn whose reply never came looks the
+    // same, and taking it for this reply would hide a step back.
+    if !copy.is_empty() && stored.starts_with(copy) {
         Some(text_end)
     } else {
         None
@@ -1694,21 +1783,28 @@ mod tests {
         cut[3].1 = "<think>\nabout fo";
         let got = reconcile_transcript(&transcript(&cut, "fifth"), &stored(&T)).unwrap();
         assert_eq!(got.latest, "User: fifth");
-        assert_eq!(got.keep_history, None);
-        // ... or nothing of it at all
-        cut[3].1 = "";
-        let got = reconcile_transcript(&transcript(&cut, "fifth"), &stored(&T)).unwrap();
-        assert_eq!(got.latest, "User: fifth");
-        assert_eq!(got.keep_history, None);
-        // a DIFFERENT reply in that place is not a partial copy: the client's
-        // text wins, the stored last exchange goes
-        cut[3].1 = "Something else entirely.";
-        let got = reconcile_transcript(&transcript(&cut, "fifth"), &stored(&T)).unwrap();
-        assert_eq!(got.keep_history, Some(6));
-        assert_eq!(
-            got.latest,
-            "User: fourth question\n\nAssistant: Something else entirely.\n\nUser: fifth"
-        );
+        assert_eq!((got.keep_history, got.aside), (None, false));
+        // An EMPTY copy is no evidence that the stored reply was ever sent (a
+        // turn whose reply never came looks the same), and a DIFFERENT reply
+        // is not a copy at all. Either way the client's text wins: the stored
+        // last exchange goes, and everything after the last reply both sides
+        // hold is the new message, so nothing the client sent is lost.
+        for theirs in ["", "Something else entirely."] {
+            cut[3].1 = theirs;
+            let got = reconcile_transcript(&transcript(&cut, "fifth"), &stored(&T)).unwrap();
+            assert_eq!(
+                (got.keep_history, got.aside),
+                (Some(6), false),
+                "{theirs:?}"
+            );
+            assert!(
+                got.latest
+                    .starts_with("User: fourth question\n\nAssistant:"),
+                "{theirs:?}"
+            );
+            assert!(got.latest.ends_with("\n\nUser: fifth"), "{theirs:?}");
+            assert!(got.latest.contains(theirs));
+        }
     }
 
     #[test]
@@ -1800,9 +1896,173 @@ mod tests {
 
     #[test]
     fn test_d22i_a_longer_reply_that_starts_like_the_stored_one_is_not_it() {
+        // "Yes" stands after the label but is not the whole reply there: it is
+        // no anchor (nothing is cut, no split inside the longer reply), and the
+        // prompt is answered on its own
         let turns = [("q1", "Yes")];
         let prompt = "User: q1\n\nAssistant: Yes, but longer.\n\nUser: q2";
-        assert_eq!(reconcile_transcript(prompt, &stored(&turns)), None);
+        let got = reconcile_transcript(prompt, &stored(&turns)).unwrap();
+        assert!(got.aside);
+        assert_eq!((got.latest.as_str(), got.keep_history), (prompt, None));
+    }
+
+    // === asides and the exact shape of a step back (plan D22j) ===
+
+    const COMPACT: &str = "Summarize the following conversation concisely, preserving key facts, decisions, and code snippets needed for continuation. Keep under 500 words. Output ONLY the summary.";
+
+    #[test]
+    fn test_d22j_compaction_prompt_is_an_aside_and_cuts_nothing() {
+        // the UI's context compaction: an instruction, then the OLDER messages
+        // (here the first two exchanges of four), ending with a reply
+        let older = "User: first question\n\nAssistant: <think>\nabout one\n</think>\n\nAnswer one.\n\nUser: second question\n\nAssistant: <think>\nabout two\n</think>\n\nAnswer two.";
+        let prompt = format!("{COMPACT}\n\n{older}");
+        let got = reconcile_transcript(&prompt, &stored(&T)).unwrap();
+        assert!(got.aside, "a compaction prompt is not a turn of the chat");
+        assert_eq!(got.keep_history, None, "and never a step back");
+        assert_eq!(got.latest, prompt);
+        // with a previous summary after the older messages
+        let prompt = format!("{COMPACT}\n\n{older}\n\nPrevious summary:\nThey talked.");
+        let got = reconcile_transcript(&prompt, &stored(&T)).unwrap();
+        assert!(got.aside && got.keep_history.is_none());
+    }
+
+    #[test]
+    fn test_d22j_compaction_prompt_ending_with_a_user_message_is_still_an_aside() {
+        // the older part ends with a user message, so what follows the last
+        // reply held is one user turn: only the free-text opening tells it
+        // from a step back
+        let prompt = format!("{COMPACT}\n\n{}", transcript(&T[..2], "third question"));
+        let got = reconcile_transcript(&prompt, &stored(&T)).unwrap();
+        assert!(got.aside);
+        assert_eq!(got.keep_history, None);
+        // the same turns WITHOUT the instruction are a step back (an edit or
+        // regenerate of the third message)
+        let got =
+            reconcile_transcript(&transcript(&T[..2], "third question"), &stored(&T)).unwrap();
+        assert_eq!((got.aside, got.keep_history), (false, Some(4)));
+    }
+
+    #[test]
+    fn test_d22j_compaction_prompt_with_one_older_reply_is_an_aside() {
+        // an 8 message chat: the older part is the first exchange only, and
+        // its reply is the last thing in the prompt
+        let prompt = format!(
+            "{COMPACT}\n\nUser: first question\n\nAssistant: <think>\nabout one\n</think>\n\nAnswer one."
+        );
+        let got = reconcile_transcript(&prompt, &stored(&T)).unwrap();
+        assert!(got.aside && got.keep_history.is_none());
+    }
+
+    #[test]
+    fn test_d22j_turn_after_compaction_is_ordinary_and_keeps_the_full_history() {
+        let prompt = format!(
+            "[Conversation summary]\nThey discussed one and two.\n\n[Recent conversation]\n\n{}",
+            transcript(&T[1..], "fifth")
+        );
+        let got = reconcile_transcript(&prompt, &stored(&T)).unwrap();
+        assert_eq!(
+            (got.latest.as_str(), got.keep_history, got.aside),
+            ("User: fifth", None, false)
+        );
+    }
+
+    #[test]
+    fn test_d22j_an_earlier_reply_received_in_part_still_anchors() {
+        // the connection dropped during the SECOND reply; two turns later the
+        // UI still holds only its beginning
+        let mut cut = T;
+        cut[1].1 = "<think>\nabout tw";
+        let got = reconcile_transcript(&transcript(&cut, "fifth"), &stored(&T)).unwrap();
+        assert_eq!(
+            (got.latest.as_str(), got.keep_history, got.aside),
+            ("User: fifth", None, false)
+        );
+        // an EMPTY second reply anchors nothing: the store is cut back to the
+        // first exchange and the rest of the transcript is the new message
+        cut[1].1 = "";
+        let got = reconcile_transcript(&transcript(&cut, "fifth"), &stored(&T)).unwrap();
+        assert_eq!((got.keep_history, got.aside), (Some(2), false));
+        assert!(got.latest.starts_with("User: second question"));
+        assert!(got.latest.contains("Answer three.") && got.latest.ends_with("User: fifth"));
+    }
+
+    #[test]
+    fn test_d22j_edit_that_pastes_a_transcript_keeps_the_whole_message() {
+        // the edited message itself holds reply lines; it is still the edit of
+        // the second message, and all of it is the new message
+        let new = "compare with this:\nAssistant: something\n\nUser: else";
+        let got = reconcile_transcript(&transcript(&T[..1], new), &stored(&T)).unwrap();
+        assert_eq!(
+            (got.latest, got.keep_history, got.aside),
+            (format!("User: {new}"), Some(2), false)
+        );
+    }
+
+    #[test]
+    fn test_d22j_a_store_that_disagrees_heals_on_the_next_turn() {
+        // The client holds a different fourth reply (its regenerate never
+        // reached the node). Turn A: the store is cut to what both hold and
+        // the rest becomes one message. Turn B: with that message and its
+        // reply stored, the next transcript is an ordinary turn again.
+        let mut theirs = T;
+        theirs[3].1 = "A reply the node never stored.";
+        let a = reconcile_transcript(&transcript(&theirs, "fifth"), &stored(&T)).unwrap();
+        assert_eq!((a.keep_history, a.aside), (Some(6), false));
+        let mut history = stored(&T);
+        history.truncate(6);
+        history.push(msg("user", &a.latest));
+        history.push(msg("assistant", "Reply five."));
+        let mut next = theirs.to_vec();
+        next.push(("fifth", "Reply five."));
+        let b = reconcile_transcript(&transcript(&next, "sixth"), &history).unwrap();
+        assert_eq!(
+            (b.latest.as_str(), b.keep_history, b.aside),
+            ("User: sixth", None, false)
+        );
+    }
+
+    #[test]
+    fn test_d22j_first_message_repeated_by_a_message_only_client_keeps_its_history() {
+        // a client that sends only its new message stores every turn bare
+        let history = vec![
+            msg("user", "hello"),
+            msg("assistant", "Hi there"),
+            msg("user", "what is 2+2"),
+            msg("assistant", "4"),
+        ];
+        assert_eq!(reconcile_transcript("hello", &history), None);
+        // the UI (later turns stored with the label) regenerating its first reply
+        let ui = vec![
+            msg("user", "hello"),
+            msg("assistant", "Hi there"),
+            msg("user", "User: what is 2+2"),
+            msg("assistant", "4"),
+        ];
+        assert_eq!(
+            reconcile_transcript("hello", &ui).unwrap().keep_history,
+            Some(0)
+        );
+        // one exchange only: nothing tells the two apart, and the first reply
+        // is regenerated (at worst a repeated first message starts afresh)
+        assert_eq!(
+            reconcile_transcript("hello", &ui[..2])
+                .unwrap()
+                .keep_history,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn test_d22j_step_back_keeps_working_with_ui_blocks_in_front() {
+        let prompt = format!(
+            "[Instructions]\nBe brief.\n\n[Response style]\nPlain.\n\n{}",
+            transcript(&T[..3], "fourth question")
+        );
+        let got = reconcile_transcript(&prompt, &stored(&T)).unwrap();
+        assert_eq!(
+            (got.latest.as_str(), got.keep_history, got.aside),
+            ("User: fourth question", Some(6), false)
+        );
     }
 
     #[test]

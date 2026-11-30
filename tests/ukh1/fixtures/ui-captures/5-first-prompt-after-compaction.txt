@@ -1,0 +1,17 @@
+[Conversation summary]
+The user asked about inertia (resistance to a change in motion; depends on mass only), an everyday example (a braking car and the seatbelt).
+
+[Recent conversation]
+User: Then what is the difference between inertia and momentum?
+
+Assistant: Inertia is a property (mass only). Momentum is a quantity, p = m × v, with a direction.
+
+User: Can something have inertia but no momentum?
+
+Assistant: Yes: a parked car has mass, so it has inertia, but with v = 0 its momentum is zero.
+
+User: And the reverse?
+
+Assistant: No. Anything with momentum has mass, so it has inertia.
+
+User: How does a seatbelt reduce the force on me?
