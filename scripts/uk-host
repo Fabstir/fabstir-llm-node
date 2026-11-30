@@ -255,6 +255,14 @@ cmd_stop() {
   fi
 }
 
+# The build string alone: /v1/version carries the whole feature list, which
+# filled the terminal.
+short_version() {
+  local build
+  build="$(printf '%s' "$1" | grep -o '"build":"[^"]*"' | head -1 | cut -d'"' -f4)"
+  echo "${build:-?}"
+}
+
 cmd_status() {
   if node_answers; then
     if node_log_has "$LOADED_LINE"; then
@@ -262,7 +270,7 @@ cmd_status() {
     else
       echo "Node: answering on ${API} but the model load line is not in its log"
     fi
-    echo "Version: $(curl -fsS --max-time 5 "${API}/v1/version" 2>/dev/null || echo '?')"
+    echo "Version: $(short_version "$(curl -fsS --max-time 5 "${API}/v1/version" 2>/dev/null)")"
     echo "Active sessions: $(sessions)"
   elif node_running; then
     echo "Node: running, not answering yet (loading)"
@@ -273,7 +281,7 @@ cmd_status() {
   if [[ -n "$PUBLIC_URL" ]]; then
     local body
     if body="$(curl -fsS --max-time 10 "${PUBLIC_URL%/}/v1/version" 2>/dev/null)"; then
-      echo "Public URL ${PUBLIC_URL}: answering: ${body}"
+      echo "Public URL ${PUBLIC_URL}: answering: $(short_version "$body")"
     else
       echo "Public URL ${PUBLIC_URL}: NOT answering (Funnel off, or the node stopped)"
     fi

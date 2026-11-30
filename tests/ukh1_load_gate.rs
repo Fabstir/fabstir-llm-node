@@ -16,7 +16,7 @@ use fabstir_llm_node::inference::llama_settings::LlamaTuning;
 use fabstir_llm_node::inference::{
     ChatTemplate, EngineConfig, InferenceRequest, InferenceResult, LlmEngine, ModelConfig,
 };
-use fabstir_llm_node::inference::session_reuse::ReuseOwner;
+use fabstir_llm_node::inference::session_reuse::{ReleaseWhich, ReuseOwner};
 use fabstir_llm_node::job_processor::Message;
 use fabstir_llm_node::utils::context::{build_prompt_with_context, build_prompt_with_history_window};
 use sha2::{Digest, Sha256};
@@ -322,6 +322,87 @@ async fn flash_next_gate() {
             turn(&engine, &model_id, "C1-other-owner", &mut h2, "User: Say the single word ready.", "disabled", &a2, 50, true).await;
             let st = engine.session_reuse_stats();
             println!("STATS {st:?}");
+        } else if let Some(n) = step.strip_prefix("edits:") {
+            // D22k (8.67.5): the edit that paid a full read on 30 November.
+            // Three turns, the kept context dropped as the idle sweep drops
+            // it, one full read, then edits of that same message. With
+            // LLAMA_SESSION_CONTEXT_REUSE=true the full read must leave three
+            // snapshots and every edit must restore one; the step panics at
+            // its end when a CHECK line says FAILED.
+            let n: usize = n.parse().expect("edits:<tokens>");
+            let doc = long_question(n);
+            let on = engine.session_reuse_enabled();
+            let mut failed: Vec<String> = Vec::new();
+            // `before` is the counter read before the turn: fresh, restored,
+            // or for "reused" continued + restored (a follow-up continues the
+            // live context, or restores its newest snapshot when the stored
+            // reply does not tokenise to exactly what was generated).
+            let mut check = |label: &str, want_plan: &str, want_snapshots: usize, before: u64| {
+                let st = engine.session_reuse_stats();
+                let now = match want_plan {
+                    "restored" => st.restored,
+                    "fresh" => st.fresh,
+                    _ => st.continued + st.restored,
+                };
+                let ok = !on || (now == before + 1 && st.snapshots == want_snapshots);
+                println!(
+                    "CHECK {label} want plan={want_plan} snapshots={want_snapshots}: {} (snapshots={} decoded={})",
+                    if ok { "ok" } else { "FAILED" },
+                    st.snapshots,
+                    st.last_decoded_prompt_tokens
+                );
+                if !ok {
+                    failed.push(label.to_string());
+                }
+            };
+            let reused = |e: &LlmEngine| {
+                let st = e.session_reuse_stats();
+                st.continued + st.restored
+            };
+            let e = owner("conn-e", "session-e", 9003);
+            let mut h: Vec<Message> = Vec::new();
+            let b = engine.session_reuse_stats().fresh;
+            turn(&engine, &model_id, "E1-long", &mut h, &doc, "low", &e, 300, true).await;
+            check("E1-long", "fresh", 1, b);
+            let b = reused(&engine);
+            turn(&engine, &model_id, "E2", &mut h, "User: How many satellites did the record just after that note track? Answer with the number only.", "low", &e, 300, true).await;
+            check("E2", "reused", 2, b);
+            let b = reused(&engine);
+            turn(&engine, &model_id, "E3", &mut h, "User: Which station logged record 000010, and what was its C/N0? One line.", "low", &e, 300, true).await;
+            check("E3", "reused", 3, b);
+            // the idle sweep's effect: the kept context and its snapshots go
+            let dropped = engine.release_session_contexts(ReleaseWhich::All);
+            println!("EDITS released={dropped}");
+            // the next message pays the full read and must leave THREE rollback points
+            let b = engine.session_reuse_stats().fresh;
+            turn(&engine, &model_id, "E4-after-idle", &mut h, "User: In two sentences, what kind of data is this log?", "low", &e, 300, true).await;
+            check("E4-after-idle", "fresh", 3, b);
+            // that message edited, twice (Jules: 25 s each on 8.67.4)
+            let mut h3: Vec<Message> = h[..6].to_vec();
+            let b = engine.session_reuse_stats().restored;
+            turn(&engine, &model_id, "E4-edit-1", &mut h3, "User: In one sentence, what kind of data is this log?", "low", &e, 300, false).await;
+            check("E4-edit-1", "restored", 3, b);
+            let b = engine.session_reuse_stats().restored;
+            turn(&engine, &model_id, "E4-edit-2", &mut h3, "User: In three words, what kind of data is this log?", "low", &e, 300, false).await;
+            check("E4-edit-2", "restored", 3, b);
+            // the message before it edited: back one reply further
+            let mut h2: Vec<Message> = h[..4].to_vec();
+            let b = engine.session_reuse_stats().restored;
+            turn(&engine, &model_id, "E3-edit", &mut h2, "User: Which station logged record 000020? Name only.", "low", &e, 300, false).await;
+            check("E3-edit", "restored", 2, b);
+            // regenerate that reply
+            let b = engine.session_reuse_stats().restored;
+            turn(&engine, &model_id, "E3-edit-regenerate", &mut h2, "User: Which station logged record 000020? Name only.", "low", &e, 300, false).await;
+            check("E3-edit-regenerate", "restored", 2, b);
+            // and the original four-turn chat carries on from there
+            let b = engine.session_reuse_stats().restored;
+            turn(&engine, &model_id, "E5", &mut h, "User: What is the maintenance code? Number only.", "low", &e, 300, true).await;
+            check("E5", "restored", 3, b);
+            let b = reused(&engine);
+            turn(&engine, &model_id, "E6", &mut h, "User: And the station it belongs to? Name only.", "low", &e, 300, true).await;
+            check("E6", "reused", 3, b);
+            println!("STATS {:?}", engine.session_reuse_stats());
+            assert!(failed.is_empty(), "D22k checks FAILED: {failed:?}");
         } else if step == "pair" {
             mark("pair:start");
             let t = Instant::now();

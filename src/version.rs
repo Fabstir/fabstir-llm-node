@@ -3,10 +3,10 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.67.4-settled-history-release-2026-11-29";
+pub const VERSION: &str = "v8.67.5-full-read-rollback-points-2026-11-30";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.67.4";
+pub const VERSION_NUMBER: &str = "8.67.5";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
@@ -15,13 +15,19 @@ pub const VERSION_MAJOR: u32 = 8;
 pub const VERSION_MINOR: u32 = 67;
 
 /// Patch version number
-pub const VERSION_PATCH: u32 = 4;
+pub const VERSION_PATCH: u32 = 5;
 
 /// Build date
-pub const BUILD_DATE: &str = "2026-11-29";
+pub const BUILD_DATE: &str = "2026-11-30";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.67.5 UKH1 U13 (plan D22k): with LLAMA_SESSION_CONTEXT_REUSE on, a prefill takes a rollback snapshot at each
+    // of the last three reply starts in the range it decodes, not only the last. Before, any full read (first message,
+    // idle drop, thinking change, another chat taking the context, restart) left one snapshot, so an edit of the
+    // message just sent paid the full read again, every time. Now a full read leaves the same rollback points as
+    // three ordinary turns. With the setting off nothing changes. Nothing changes on the wire.
+    "full-read-rollback-points",
     // v8.67.4 UKH1 U11 (plan D23): on EVERY host, with no setting, a settled job's conversation leaves the node's
     // memory at settlement: its session store entries (history, vectors, settings; the id as a number, with or
     // without the SDK's trailing n) and the checkpoint publisher's buffered messages for its session. A sweep each
@@ -800,6 +806,8 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.67.5 - rollback points after a full read (Nov 30, 2026); nothing changes on the wire
+    "v8.67.5: no wire change, and no change with LLAMA_SESSION_CONTEXT_REUSE off. With reuse on, a full read of a chat now leaves a rollback snapshot at each of the last three reply starts (before: only at the reply about to be written), so an edit of either of the last two messages right after a full read restores a snapshot instead of reading the whole conversation again. Fault found in hands-on testing on 8.67.4: after an idle drop, each edit of the message just sent took the full read (25 s on a 36,000 token chat). Marker: full-read-rollback-points.",
     // v8.67.4 - a settled job's conversation leaves memory; reuse capability advert (Nov 29, 2026); nothing changes on the wire
     "v8.67.4: no wire change. On every host a settled job's conversation (session history, vectors, buffered checkpoint messages) is removed from the node's memory at settlement; before, it stayed until the process stopped and the store refused new sessions after 1,000. /v1/version gains capabilities.sessionContextReuse (true when LLAMA_SESSION_CONTEXT_REUSE is on): a client should not send context-compaction prompts to such a host. With reuse on, a prompt that carries part of the stored conversation but is not its next turn (a compaction prompt) is answered on its own and not stored; the stored history is cut only for a transcript of the plain chat shape; a reply the client holds only in part still anchors the transcript. Markers: settled-history-release, session-context-reuse-capability.",
     // v8.67.3 - session context reuse (Nov 29, 2026); nothing changes on the wire
@@ -1401,7 +1409,9 @@ mod tests {
         assert!(FEATURES.contains(&"ltx-cutout-result-check-skipped"));
         // v8.65.4
         assert!(FEATURES.contains(&"ltx-own-result-inputs-cleared"));
-        assert!(VERSION_MINOR > 65 || VERSION_PATCH == 4);
+        // v8.67.5 UKH1 U13
+        assert!(FEATURES.contains(&"full-read-rollback-points"));
+        assert!(VERSION_MINOR > 67 || VERSION_PATCH >= 5);
         // v8.67.4 UKH1 U11
         assert!(FEATURES.contains(&"settled-history-release"));
         assert!(FEATURES.contains(&"session-context-reuse-capability"));
@@ -1649,15 +1659,15 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.67.4"));
-        assert!(version.contains("2026-11-29"));
+        assert!(version.contains("8.67.5"));
+        assert!(version.contains("2026-11-30"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.67.4-settled-history-release-2026-11-29");
-        assert_eq!(VERSION_NUMBER, "8.67.4");
-        assert_eq!(BUILD_DATE, "2026-11-29");
+        assert_eq!(VERSION, "v8.67.5-full-read-rollback-points-2026-11-30");
+        assert_eq!(VERSION_NUMBER, "8.67.5");
+        assert_eq!(BUILD_DATE, "2026-11-30");
     }
 
     #[test]

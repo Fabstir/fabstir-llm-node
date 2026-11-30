@@ -142,41 +142,73 @@ pub fn plan_reuse(kept_tokens: &[i32], snapshot_positions: &[usize], prompt: &[i
     ReusePlan::Fresh
 }
 
-/// How the prompt tokens `from..len` are decoded when a turn-boundary
-/// snapshot may be taken on the way: the position to snapshot at (if any) and
-/// the token ranges to decode, in order, none of them empty.
+/// How the prompt tokens `from..len` are decoded when turn-boundary
+/// snapshots may be taken on the way: the positions to snapshot at
+/// (ascending) and the token ranges to decode, in order, none of them empty.
 ///
-/// A snapshot is taken at `boundary` only when it is not behind the reused
-/// part (`boundary >= from`) and not at position 0. With `boundary == from`
-/// the snapshot comes before anything is decoded and there is one range; a
-/// zero-token decode is an error in llama.cpp and must never be asked for.
-/// The caller takes the snapshot just before decoding the range that starts
-/// at the returned position.
+/// A snapshot is taken at a boundary only when it is not behind the reused
+/// part (`boundary >= from`), not at position 0 and before the end of the
+/// prompt. With `boundary == from` the snapshot comes before anything is
+/// decoded; a zero-token decode is an error in llama.cpp and must never be
+/// asked for. The caller takes each snapshot just before decoding the range
+/// that starts at its position.
 pub fn prefill_segments(
     from: usize,
-    boundary: Option<usize>,
+    boundaries: &[usize],
     len: usize,
-) -> (Option<usize>, Vec<std::ops::Range<usize>>) {
+) -> (Vec<usize>, Vec<std::ops::Range<usize>>) {
     if from >= len {
-        return (None, Vec::new());
+        return (Vec::new(), Vec::new());
     }
-    match boundary {
-        Some(b) if b >= from && b > 0 && b < len => {
-            let mut ranges = Vec::with_capacity(2);
-            if b > from {
-                ranges.push(from..b);
-            }
-            ranges.push(b..len);
-            (Some(b), ranges)
+    let mut usable: Vec<usize> = boundaries
+        .iter()
+        .copied()
+        .filter(|b| *b >= from && *b > 0 && *b < len)
+        .collect();
+    usable.sort_unstable();
+    usable.dedup();
+    let mut ranges = Vec::with_capacity(usable.len() + 1);
+    let mut start = from;
+    for &b in &usable {
+        if b > start {
+            ranges.push(start..b);
         }
-        _ => (None, vec![from..len]),
+        start = b;
     }
+    ranges.push(start..len);
+    (usable, ranges)
 }
 
-/// Index of the LAST occurrence of `marker` in `prompt`: the start of the
-/// turn the model is about to write.
-pub fn turn_boundary(prompt: &[i32], marker: i32) -> Option<usize> {
-    prompt.iter().rposition(|t| *t == marker)
+/// Positions, ascending, of the last `max` starts of a turn written by the
+/// role the model is about to write: the LAST occurrence of `marker`, and the
+/// earlier occurrences that are followed by the same token as it is (in
+/// ChatML the role name after the marker). Plan D22k.
+///
+/// The last one is the start of the reply about to be written; each earlier
+/// one is where an earlier reply began. A snapshot at each lets the chat go
+/// back to before that reply, so after a full read the context holds the same
+/// rollback points as after `max` ordinary turns. The role token is read from
+/// the prompt itself: a prompt whose earlier turns are marked differently
+/// yields fewer positions, never a wrong one.
+pub fn turn_boundaries(prompt: &[i32], marker: i32, max: usize) -> Vec<usize> {
+    let Some(last) = prompt.iter().rposition(|t| *t == marker) else {
+        return Vec::new();
+    };
+    if max == 0 {
+        return Vec::new();
+    }
+    let mut found = vec![last];
+    if let Some(&role) = prompt.get(last + 1) {
+        let mut i = last;
+        while found.len() < max && i > 0 {
+            i -= 1;
+            if prompt[i] == marker && prompt[i + 1] == role {
+                found.push(i);
+            }
+        }
+    }
+    found.reverse();
+    found
 }
 
 /// Add a snapshot taken at `pos`, keeping the list ascending and at most
@@ -430,52 +462,101 @@ mod tests {
 
     #[test]
     fn prefill_segments_split_at_the_boundary() {
+        assert_eq!(prefill_segments(0, &[6], 10), (vec![6], vec![0..6, 6..10]));
+        assert_eq!(prefill_segments(4, &[6], 10), (vec![6], vec![4..6, 6..10]));
+    }
+
+    #[test]
+    fn prefill_segments_split_at_every_boundary() {
+        // D22k: a full read stops at each reply start, not only the last
         assert_eq!(
-            prefill_segments(0, Some(6), 10),
-            (Some(6), vec![0..6, 6..10])
+            prefill_segments(0, &[3, 6, 8], 10),
+            (vec![3, 6, 8], vec![0..3, 3..6, 6..8, 8..10])
         );
+        // only the boundaries at or after the reused part count
         assert_eq!(
-            prefill_segments(4, Some(6), 10),
-            (Some(6), vec![4..6, 6..10])
+            prefill_segments(4, &[3, 6, 8], 10),
+            (vec![6, 8], vec![4..6, 6..8, 8..10])
+        );
+    }
+
+    #[test]
+    fn prefill_segments_take_boundaries_in_any_order_once() {
+        assert_eq!(
+            prefill_segments(0, &[8, 3, 8, 6, 3], 10),
+            (vec![3, 6, 8], vec![0..3, 3..6, 6..8, 8..10])
         );
     }
 
     #[test]
     fn prefill_segments_boundary_at_from_has_no_empty_range() {
         // snapshot first, then one decode: never a zero-token range
-        assert_eq!(prefill_segments(6, Some(6), 10), (Some(6), vec![6..10]));
+        assert_eq!(prefill_segments(6, &[6], 10), (vec![6], vec![6..10]));
+        assert_eq!(
+            prefill_segments(6, &[6, 8], 10),
+            (vec![6, 8], vec![6..8, 8..10])
+        );
     }
 
     #[test]
     fn prefill_segments_no_snapshot_behind_the_reused_part() {
-        assert_eq!(prefill_segments(7, Some(6), 10), (None, vec![7..10]));
+        assert_eq!(prefill_segments(7, &[6], 10), (vec![], vec![7..10]));
     }
 
     #[test]
     fn prefill_segments_no_snapshot_at_position_zero() {
-        assert_eq!(prefill_segments(0, Some(0), 10), (None, vec![0..10]));
+        assert_eq!(prefill_segments(0, &[0], 10), (vec![], vec![0..10]));
+        assert_eq!(
+            prefill_segments(0, &[0, 5], 10),
+            (vec![5], vec![0..5, 5..10])
+        );
+    }
+
+    #[test]
+    fn prefill_segments_no_snapshot_at_or_past_the_end() {
+        assert_eq!(prefill_segments(0, &[10], 10), (vec![], vec![0..10]));
+        assert_eq!(
+            prefill_segments(0, &[4, 10, 11], 10),
+            (vec![4], vec![0..4, 4..10])
+        );
     }
 
     #[test]
     fn prefill_segments_without_a_boundary_is_one_range() {
-        assert_eq!(prefill_segments(0, None, 10), (None, vec![0..10]));
-        assert_eq!(prefill_segments(9, None, 10), (None, vec![9..10]));
+        assert_eq!(prefill_segments(0, &[], 10), (vec![], vec![0..10]));
+        assert_eq!(prefill_segments(9, &[], 10), (vec![], vec![9..10]));
         // nothing to decode (never asked for by the engine): no range at all
-        assert_eq!(prefill_segments(10, Some(10), 10), (None, vec![]));
-        assert_eq!(prefill_segments(10, None, 10), (None, vec![]));
+        assert_eq!(prefill_segments(10, &[10], 10), (vec![], vec![]));
+        assert_eq!(prefill_segments(10, &[], 10), (vec![], vec![]));
     }
 
     #[test]
     fn prefill_segments_cover_from_to_len_exactly() {
         for len in 1..8usize {
             for from in 0..len {
-                for b in 0..len {
-                    let (snap, ranges) = prefill_segments(from, Some(b), len);
-                    let flat: Vec<usize> = ranges.iter().cloned().flatten().collect();
-                    assert_eq!(flat, (from..len).collect::<Vec<_>>(), "{from} {b} {len}");
-                    assert!(ranges.iter().all(|r| !r.is_empty()));
-                    if let Some(p) = snap {
-                        assert!(ranges.iter().any(|r| r.start == p));
+                for b1 in 0..=len {
+                    for b2 in 0..=len {
+                        let (snaps, ranges) = prefill_segments(from, &[b1, b2], len);
+                        // the ranges are from..len, in order, none empty
+                        assert_eq!(ranges.first().map(|r| r.start), Some(from));
+                        assert_eq!(ranges.last().map(|r| r.end), Some(len));
+                        for r in &ranges {
+                            assert!(r.start < r.end, "empty range {r:?}");
+                        }
+                        for pair in ranges.windows(2) {
+                            assert_eq!(pair[0].end, pair[1].start);
+                        }
+                        // every snapshot is at the start of a range, is not
+                        // behind the reused part, not at 0, not at the end
+                        for s in &snaps {
+                            assert!(ranges.iter().any(|r| r.start == *s));
+                            assert!(*s >= from && *s > 0 && *s < len);
+                        }
+                        // and every usable boundary is a snapshot
+                        for b in [b1, b2] {
+                            let usable = b >= from && b > 0 && b < len;
+                            assert_eq!(snaps.contains(&b), usable, "b={b} from={from} len={len}");
+                        }
                     }
                 }
             }
@@ -507,12 +588,121 @@ mod tests {
         );
     }
 
+    // ---- D22k: rollback points after a full read ----
+    // marker 9; role tokens: 1 = user, 2 = assistant, 3 = system
+
     #[test]
-    fn turn_boundary_is_the_last_marker() {
-        assert_eq!(turn_boundary(&[7, 1, 7, 2, 7, 3], 7), Some(4));
-        assert_eq!(turn_boundary(&[7, 1, 2], 7), Some(0));
-        assert_eq!(turn_boundary(&[1, 2, 3], 7), None);
-        assert_eq!(turn_boundary(&[], 7), None);
+    fn turn_boundaries_end_at_the_last_marker() {
+        assert_eq!(
+            turn_boundaries(&[9, 2, 5, 9, 2, 6, 9, 2], 9, 3),
+            vec![0, 3, 6]
+        );
+        assert_eq!(turn_boundaries(&[9, 1, 5], 9, 3), vec![0]);
+        assert_eq!(turn_boundaries(&[1, 2, 3], 9, 3), Vec::<usize>::new());
+        assert_eq!(turn_boundaries(&[], 9, 3), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn turn_boundaries_are_reply_starts_only() {
+        // system, user, assistant, user, assistant, user, assistant-to-write
+        let prompt = [
+            9, 3, 40, 9, 1, 50, 9, 2, 60, 9, 1, 51, 9, 2, 61, 9, 1, 52, 9, 2,
+        ];
+        // the user and system starts (0, 3, 9, 15) are never chosen
+        assert_eq!(turn_boundaries(&prompt, 9, 3), vec![6, 12, 18]);
+        assert_eq!(turn_boundaries(&prompt, 9, 8), vec![6, 12, 18]);
+    }
+
+    #[test]
+    fn turn_boundaries_keep_the_last_max_only() {
+        let prompt = [9, 2, 9, 2, 9, 2, 9, 2, 9, 2];
+        assert_eq!(turn_boundaries(&prompt, 9, 3), vec![4, 6, 8]);
+        assert_eq!(turn_boundaries(&prompt, 9, 1), vec![8]);
+        assert_eq!(turn_boundaries(&prompt, 9, 0), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn turn_boundaries_with_nothing_after_the_last_marker_is_that_marker_alone() {
+        // no role token to compare with: the old single boundary
+        assert_eq!(turn_boundaries(&[9, 2, 5, 9, 2, 6, 9], 9, 3), vec![6]);
+    }
+
+    #[test]
+    fn an_edit_right_after_a_full_read_goes_back_to_the_reply_before() {
+        // Jules's case, 30 November: the kept context was dropped (idle), the
+        // next message paid the full read, and an edit of that same message
+        // paid it again because the read left one snapshot only.
+        // three exchanges; the model is about to write the third reply
+        let prompt = vec![
+            9, 1, 50, 51, // 0: user 1
+            9, 2, 60, 61, // 4: reply 1
+            9, 1, 52, 53, // 8: user 2
+            9, 2, 62, 63, // 12: reply 2
+            9, 1, 54, 55, // 16: user 3
+            9, 2, // 20: reply 3 starts
+        ];
+        let boundaries = turn_boundaries(&prompt, 9, MAX_SNAPSHOTS);
+        let (snaps, ranges) = prefill_segments(0, &boundaries, prompt.len());
+        assert_eq!(snaps, vec![4, 12, 20]);
+        assert_eq!(ranges, vec![0..4, 4..12, 12..20, 20..22]);
+        // the context then holds the prompt and the reply
+        let mut kept = prompt.clone();
+        kept.extend([64, 65]);
+        // regenerate: the same prompt again
+        assert_eq!(
+            plan_reuse(&kept, &snaps, &prompt),
+            ReusePlan::Restore {
+                snapshot_index: 2,
+                from: 20
+            }
+        );
+        // user 3 edited: back to the start of reply 2
+        let mut edited = prompt[..18].to_vec();
+        edited.extend([99, 55, 9, 2]);
+        assert_eq!(
+            plan_reuse(&kept, &snaps, &edited),
+            ReusePlan::Restore {
+                snapshot_index: 1,
+                from: 12
+            }
+        );
+        // user 2 edited: back to the start of reply 1
+        let mut edited = prompt[..10].to_vec();
+        edited.extend([98, 9, 2]);
+        assert_eq!(
+            plan_reuse(&kept, &snaps, &edited),
+            ReusePlan::Restore {
+                snapshot_index: 0,
+                from: 4
+            }
+        );
+        // the edit's own prefill starts at the restored snapshot and adds the
+        // new reply start; the restored position is not snapshotted twice
+        let edited_boundaries: Vec<usize> = turn_boundaries(&edited, 9, MAX_SNAPSHOTS)
+            .into_iter()
+            .filter(|b| *b != 4)
+            .collect();
+        assert_eq!(
+            prefill_segments(4, &edited_boundaries, edited.len()),
+            (vec![11], vec![4..11, 11..13])
+        );
+    }
+
+    #[test]
+    fn a_continued_turn_adds_its_own_reply_start_only() {
+        // kept = prompt + reply; the next prompt extends it by one exchange
+        let kept = [9, 1, 50, 9, 2, 60, 61];
+        let next = [9, 1, 50, 9, 2, 60, 61, 9, 1, 51, 9, 2];
+        assert_eq!(
+            plan_reuse(&kept, &[3], &next),
+            ReusePlan::Continue { from: 7 }
+        );
+        let boundaries = turn_boundaries(&next, 9, MAX_SNAPSHOTS);
+        assert_eq!(boundaries, vec![3, 10]);
+        assert_eq!(
+            prefill_segments(7, &boundaries, next.len()),
+            (vec![10], vec![7..10, 10..12])
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // Copyright (c) 2025 Fabstir
 // SPDX-License-Identifier: BUSL-1.1
 use crate::inference::session_reuse::{
-    plan_reuse, prefill_segments, push_snapshot, turn_boundary, ReleaseWhich, ReuseOwner,
+    plan_reuse, prefill_segments, push_snapshot, turn_boundaries, ReleaseWhich, ReuseOwner,
     ReusePlan, ReuseStats, SnapshotBytes, MAX_SNAPSHOTS, MAX_SNAPSHOT_BYTES,
 };
 use anyhow::{anyhow, Result};
@@ -1008,21 +1008,26 @@ impl LlmEngine {
             // InsufficientSpace errors when prompt exceeded batch_size.
             let total_prompt_tokens = prompt_tokens.len();
             // U10: with an owner the prefill starts after the reused part and
-            // may stop once at the turn boundary to take a snapshot. With no
+            // stops at each of the last reply starts in its range to take a
+            // snapshot (D22k: every one of them, so a full read leaves the
+            // same rollback points as a run of ordinary turns). With no
             // owner there is one range, 0 to the end: the loop before 8.67.3.
             let (snapshot_at, prefill_ranges) = if effective_owner.is_some() {
-                let boundary = turn_marker
-                    .and_then(|marker| {
+                let boundaries: Vec<usize> = turn_marker
+                    .map(|marker| {
                         let ids: Vec<i32> = prompt_tokens.iter().map(|t| t.0).collect();
-                        turn_boundary(&ids, marker.0)
+                        turn_boundaries(&ids, marker.0, MAX_SNAPSHOTS)
                     })
-                    .filter(|b| !snapshots.iter().any(|(p, _)| p == b));
-                prefill_segments(prefill_from, boundary, total_prompt_tokens)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|b| !snapshots.iter().any(|(p, _)| p == b))
+                    .collect();
+                prefill_segments(prefill_from, &boundaries, total_prompt_tokens)
             } else {
-                (None, vec![0..total_prompt_tokens])
+                (Vec::new(), vec![0..total_prompt_tokens])
             };
             for range in prefill_ranges {
-                if snapshot_at == Some(range.start) {
+                if snapshot_at.contains(&range.start) {
                     let partial = LlamaStateSeqFlags::PARTIAL_ONLY;
                     let size = context.state_seq_get_size_ext(0, partial);
                     if size > 0 && size <= MAX_SNAPSHOT_BYTES {

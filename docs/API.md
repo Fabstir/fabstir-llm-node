@@ -303,6 +303,14 @@ From 8.67.4 `capabilities.sessionContextReuse` in `GET /v1/version` says whether
   still holds, and everything after it is the new message. The first message sent again on its own restarts the
   history. A client that sends only its new message is not affected. With the setting off nothing is cut (as before
   8.67.3, the stale turns stay and the transcript is taken as the new message).
+- **How far back is quick (v8.67.5).** Going back is quick only to a point the node has a snapshot for. It keeps
+  three: the starts of the three most recent replies in the conversation. So a regenerate of any of the last three
+  replies, or an edit of either of the last two messages, decodes at most one earlier reply and the new message.
+  Going further back, or editing the first message of a chat, reads the whole conversation again. Going back drops
+  the snapshots after the point restored, so straight after a step back there are fewer than three until the chat
+  has grown again. From 8.67.5 the three exist after a full read as well (the first turn after an idle drop, a
+  thinking change, a restart or another chat taking the context): before, a full read left one snapshot, and an
+  edit of the message just sent paid the full read again.
 - **Capability (v8.67.4).** `GET /v1/version` carries `capabilities.sessionContextReuse`: `true` exactly when the
   setting is on for the loaded engine, `false` otherwise. It is read at request time, like `imageInput`. A client
   should not send context-compaction prompts (a hidden "summarise the older messages" prompt on the chat session) to
