@@ -372,6 +372,69 @@ fn job_work_for(
     )
 }
 
+/// What an encrypted WebSocket chat turn is run with (`ApiServer::session_turn`).
+#[derive(Clone)]
+pub struct TurnInputs {
+    /// The new message, taken out of the client's prompt.
+    pub latest: String,
+    /// The stored messages put before it in the model's input.
+    pub history: Vec<crate::job_processor::Message>,
+    /// The session's context reuse owner, when reuse applies.
+    pub owner: Option<crate::inference::session_reuse::ReuseOwner>,
+    /// False only for an aside (plan D22j): the turn is not stored.
+    pub store_turn: bool,
+    /// The history is a chosen window: every message of it is rendered. False
+    /// = the prompt builder renders the last 10 of it.
+    pub windowed: bool,
+    /// Messages stored for the session when the prompt was built: after a cut
+    /// on going back, before this turn is added. `Some(0)` = the host holds
+    /// nothing for the session. `None` when there is no session, or for an
+    /// aside (it is answered without the stored conversation by design).
+    pub held: Option<usize>,
+}
+
+impl TurnInputs {
+    /// How many of the `held` messages are in the model's input: always the
+    /// most recent ones, in one unbroken run. `None` exactly when `held` is.
+    pub fn used(&self) -> Option<usize> {
+        self.held.map(|_| {
+            if self.windowed {
+                self.history.len()
+            } else {
+                self.history.len().min(crate::utils::context::LAST_TEN_RULE)
+            }
+        })
+    }
+}
+
+/// Tokens kept free for web search results when the history window is chosen
+/// (D24): the handler puts up to 8,000 characters of them in front of the
+/// message afterwards.
+pub const WEB_SEARCH_RESERVE_TOKENS: usize = 4096;
+
+/// The `usage` object of a `stream_end` frame. From 8.67.6 (plan D24) it
+/// carries `history_messages_held` and `history_messages_used` when the turn
+/// has them (`TurnInputs::held`, `TurnInputs::used`): a stored message is one
+/// user turn or one reply; the used ones are always the most recent of the
+/// held ones. Fewer used than held = the model did not see the start of the
+/// conversation.
+pub fn stream_usage_json(
+    cu: &crate::inference::ContextUsage,
+    history_view: Option<(usize, usize)>,
+) -> serde_json::Value {
+    let mut usage = serde_json::json!({
+        "prompt_tokens": cu.prompt_tokens,
+        "completion_tokens": cu.completion_tokens,
+        "total_tokens": cu.total_tokens,
+        "context_window_size": cu.context_window_size
+    });
+    if let Some((held, used)) = history_view {
+        usage["history_messages_held"] = serde_json::json!(held);
+        usage["history_messages_used"] = serde_json::json!(used);
+    }
+    usage
+}
+
 pub struct ApiServer {
     config: ApiConfig,
     addr: SocketAddr,
@@ -1113,15 +1176,9 @@ impl ApiServer {
     /// What one encrypted WebSocket chat turn hands to inference: the new
     /// user message, the history to render, and (UKH1 U10) the reuse owner.
     ///
-    /// Without an owner this is the behaviour before 8.67.3: the session's
-    /// last 20 messages, of which the prompt builder renders the last 10.
-    /// An owner is returned only when the engine has session context reuse
-    /// on, this connection holds `session_key` for the session, a job id is
-    /// known and the session has no LoRA adapter. Then the history is ALL the
-    /// stored messages from [`stable_history_start`] on (plan D22d), chosen
-    /// with exact token counts, and the caller must render every message of
-    /// it. If the counts cannot be had (no engine, model not loaded) the turn
-    /// falls back to the behaviour without an owner.
+    /// The first four fields of [`ApiServer::session_turn`], which holds the
+    /// rules (8.67.6: the whole-history window on every host; an owner only
+    /// when context reuse applies). Kept for the tests written against it.
     ///
     /// The fourth value says whether the turn is stored in the session history
     /// afterwards: false only for an aside (plan D22j).
@@ -1142,51 +1199,93 @@ impl ApiServer {
         Option<crate::inference::session_reuse::ReuseOwner>,
         bool,
     ) {
-        let Some(sid) = session_id else {
-            return (plaintext_prompt.to_string(), Vec::new(), None, true);
+        let turn = self
+            .session_turn(
+                conn_id,
+                session_id,
+                job_id,
+                session_key,
+                adapter_free,
+                requested_model,
+                plaintext_prompt,
+                reuse_alive,
+                0,
+            )
+            .await;
+        (turn.latest, turn.history, turn.owner, turn.store_turn)
+    }
+
+    /// What an encrypted WebSocket chat turn is run with (8.67.6, plan D24).
+    ///
+    /// On EVERY host with a loaded model the stored conversation is read
+    /// against the client's transcript (plans D22i, D22j) and the history is
+    /// ALL the stored messages from [`stable_history_start`] on (plan D22d),
+    /// chosen with exact token counts: `windowed` is true and the caller must
+    /// render every message of `history`. Before 8.67.6 this was done only
+    /// with session context reuse on; every other host rendered the last 10
+    /// stored messages, so a document in the first message left the model's
+    /// view after five exchanges.
+    ///
+    /// `owner` is set only when the engine has session context reuse on, this
+    /// connection holds `session_key` for the session, a job id is known and
+    /// the session has no LoRA adapter.
+    ///
+    /// If the counts cannot be had (no engine, model not loaded) the turn
+    /// falls back to the last 20 stored messages, of which the prompt builder
+    /// renders the last 10 (`windowed` false).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn session_turn(
+        &self,
+        conn_id: &str,
+        session_id: Option<&str>,
+        job_id: Option<u64>,
+        session_key: Option<&[u8; 32]>,
+        adapter_free: bool,
+        requested_model: &str,
+        plaintext_prompt: &str,
+        reuse_alive: &Arc<std::sync::atomic::AtomicBool>,
+        reserve_tokens: usize,
+    ) -> TurnInputs {
+        let plain = |held: Option<usize>| TurnInputs {
+            latest: plaintext_prompt.to_string(),
+            history: Vec::new(),
+            owner: None,
+            store_turn: true,
+            windowed: false,
+            held,
         };
-        // Reuse candidate? The job is the one the request will bill
-        // (`request_job`), so a settlement of it releases this context.
-        let reuse_job = crate::api::session_settled::request_job(job_id, Some(sid));
-        let reuse_engine = match (session_key, reuse_job, adapter_free) {
-            (Some(_), Some(_), true) => self
-                .engine
-                .read()
-                .await
-                .clone()
-                .filter(|e| e.session_reuse_enabled()),
-            _ => None,
+        let Some(sid) = session_id else {
+            return plain(None);
         };
         let (all, recent) = {
             let store = self.session_store.read().await;
             match store.get_session(sid).await {
-                Some(session) => (
-                    if reuse_engine.is_some() {
-                        Some(session.get_all_messages())
-                    } else {
-                        None
-                    },
-                    session.get_context_messages(),
-                ),
-                None => return (plaintext_prompt.to_string(), Vec::new(), None, true),
+                Some(session) => (session.get_all_messages(), session.get_context_messages()),
+                None => return plain(Some(0)),
             }
         };
+        let held_before = all.len();
         // Extraction searches for the last stored reply, which both views end with.
         let todays = |history: Vec<crate::job_processor::Message>| {
             if history.is_empty() {
-                (plaintext_prompt.to_string(), Vec::new(), None, true)
+                plain(Some(0))
             } else {
                 let latest = extract_latest_user_message(plaintext_prompt, &history);
                 info!(
                     "📝 Multi-turn: extracted latest user message ({} chars) from prompt ({} chars), {} history messages",
                     latest.len(), plaintext_prompt.len(), history.len()
                 );
-                (latest, history, None, true)
+                TurnInputs {
+                    latest,
+                    history,
+                    owner: None,
+                    store_turn: true,
+                    windowed: false,
+                    held: Some(held_before),
+                }
             }
         };
-        let (Some(engine), Some(all), Some(key), Some(job)) =
-            (reuse_engine, all, session_key, reuse_job)
-        else {
+        let Some(engine) = self.engine.read().await.clone() else {
             return todays(recent);
         };
         let model_id = self.resolve_model_id(&engine, requested_model).await;
@@ -1205,11 +1304,18 @@ impl ApiServer {
             // context, and neither it nor its reply is stored.
             Some(turn) if turn.aside => {
                 info!(
-                    "📝 Multi-turn (context reuse): an aside ({} chars), answered on its own; {} stored messages untouched",
+                    "📝 Multi-turn: an aside ({} chars), answered on its own; {} stored messages untouched",
                     turn.latest.len(),
                     all.len()
                 );
-                return (turn.latest, Vec::new(), None, false);
+                return TurnInputs {
+                    latest: turn.latest,
+                    history: Vec::new(),
+                    owner: None,
+                    store_turn: false,
+                    windowed: true,
+                    held: None,
+                };
             }
             Some(turn) => {
                 if let Some(keep) = turn.keep_history.filter(|keep| *keep < all.len()) {
@@ -1220,7 +1326,7 @@ impl ApiServer {
                         .truncate_session_history(sid, keep)
                         .await;
                     info!(
-                        "📝 Multi-turn (context reuse): the client went back; history cut from {} to {} messages ({} dropped)",
+                        "📝 Multi-turn: the client went back; history cut from {} to {} messages ({} dropped)",
                         all.len(),
                         keep,
                         dropped
@@ -1247,8 +1353,17 @@ impl ApiServer {
         let counts = match counted {
             Ok(Ok(counts)) if counts.len() == all.len() + 1 => counts,
             _ => {
-                warn!("[U10] token counts unavailable; this turn runs without context reuse");
-                return todays(recent);
+                warn!("[D24] token counts unavailable; this turn uses the last-10 rule");
+                // after a cut on going back the stored history is `all`
+                let tail = all.len().saturating_sub(20);
+                return TurnInputs {
+                    latest,
+                    history: all[tail..].to_vec(),
+                    owner: None,
+                    store_turn: true,
+                    windowed: false,
+                    held: Some(all.len()),
+                };
             }
         };
         let sized: Vec<(bool, usize)> = all
@@ -1256,22 +1371,53 @@ impl ApiServer {
             .zip(counts.iter())
             .map(|(m, tokens)| (m.role == "user", *tokens))
             .collect();
-        let start = stable_history_start(&sized, counts[all.len()], n_ctx);
+        // `reserve_tokens`: room for text the handler adds in front of the
+        // message after this choice (web search results).
+        let start = stable_history_start(
+            &sized,
+            counts[all.len()] + reserve_tokens,
+            n_ctx,
+        );
         info!(
-            "📝 Multi-turn (context reuse): latest user message {} chars, {} of {} history messages from index {}",
+            "📝 Multi-turn: latest user message {} chars, {} of {} history messages from index {}",
             latest.len(),
             all.len() - start,
             all.len(),
             start
         );
-        let owner = crate::inference::session_reuse::ReuseOwner::new(
-            conn_id,
-            sid,
-            job,
-            key,
-            reuse_alive.clone(),
-        );
-        (latest, all[start..].to_vec(), Some(owner), true)
+        // Reuse candidate? The job is the one the request will bill
+        // (`request_job`), so a settlement of it releases this context.
+        let reuse_job = crate::api::session_settled::request_job(job_id, Some(sid));
+        let owner = match (session_key, reuse_job, adapter_free) {
+            (Some(key), Some(job), true) if engine.session_reuse_enabled() => {
+                Some(crate::inference::session_reuse::ReuseOwner::new(
+                    conn_id,
+                    sid,
+                    job,
+                    key,
+                    reuse_alive.clone(),
+                ))
+            }
+            _ => None,
+        };
+        TurnInputs {
+            latest,
+            history: all[start..].to_vec(),
+            owner,
+            store_turn: true,
+            windowed: true,
+            held: Some(all.len()),
+        }
+    }
+
+    /// How many messages the session store holds for `session_id` (0 when it
+    /// has no entry). Reported in the encrypted `session_init_ack` (D24).
+    pub async fn session_history_len(&self, session_id: &str) -> usize {
+        let store = self.session_store.read().await;
+        match store.get_session(session_id).await {
+            Some(session) => session.get_all_messages().len(),
+            None => 0,
+        }
     }
 
     /// The loaded model a request for `requested` runs on (the rule
@@ -2209,6 +2355,7 @@ impl ApiServer {
         client_ip: String,
         cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
         reuse: Option<crate::inference::session_reuse::ReuseOwner>,
+        history_windowed: bool,
         session_adapter: crate::training::serve::SessionAdapter,
         proof_session_key: Option<[u8; 32]>,
     ) -> Result<
@@ -2363,10 +2510,10 @@ impl ApiServer {
         } else {
             request.prompt.clone()
         };
-        // U10 (plan D22d): with a reuse owner the caller has already chosen
-        // the history window (`session_turn_inputs`) and every message of it
-        // is rendered. Without one, the last-10 rule as before 8.67.3.
-        let full_prompt = if reuse.is_some() {
+        // Plans D22d and D24: when the caller has already chosen the history
+        // window (`session_turn`), every message of it is rendered. Otherwise
+        // the last-10 rule as before 8.67.3.
+        let full_prompt = if reuse.is_some() || history_windowed {
             build_prompt_with_history_window(
                 &request.conversation_context,
                 &prompt_with_search,
@@ -4640,6 +4787,14 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                         crate::training::serve::SessionAdapter::None => None,
                                                     };
 
+                                                    // D24 (8.67.6): how many messages this host holds for
+                                                    // the session now. 0 after a restart or for a new
+                                                    // session: the client must send whatever the model
+                                                    // needs (attached documents) with its next prompt.
+                                                    let history_messages_held = match session_id.as_deref() {
+                                                        Some(sid) => server.session_history_len(sid).await,
+                                                        None => 0,
+                                                    };
                                                     // Send session_init_ack response
                                                     let ack_state = connection_job.state();
                                                     let mut response = json!({
@@ -4651,6 +4806,7 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                         "client_address": client_address,
                                                         "other_connections": ack_state.other_connections,
                                                         "work_in_flight": ack_state.work_in_flight,
+                                                        "history_messages_held": history_messages_held,
                                                         "message": "Encrypted session initialized successfully"
                                                     });
 
@@ -5988,16 +6144,11 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                 );
 
                                                                 // Fetch session conversation history for proper multi-turn formatting (v8.22.5+)
-                                                                // U10: with session context reuse on (and a session key, a job
-                                                                // and no adapter) the whole stored history from a stable start
-                                                                // is handed over, with the session's reuse owner.
-                                                                let (
-                                                                    effective_prompt,
-                                                                    turn_history,
-                                                                    reuse_owner,
-                                                                    store_turn,
-                                                                ) = server
-                                                                    .session_turn_inputs(
+                                                                // D24 (8.67.6): on every host the whole stored history from a
+                                                                // stable start is handed over; with session context reuse on (and
+                                                                // a session key, a job and no adapter) also the reuse owner.
+                                                                let turn_inputs = server
+                                                                    .session_turn(
                                                                         connection_keys.conn_id(),
                                                                         current_session_id.as_deref(),
                                                                         job_id,
@@ -6009,8 +6160,23 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                         &model,
                                                                         &plaintext_prompt,
                                                                         &reuse_alive,
+                                                                        if web_search == Some(true) {
+                                                                            WEB_SEARCH_RESERVE_TOKENS
+                                                                        } else {
+                                                                            0
+                                                                        },
                                                                     )
                                                                     .await;
+                                                                // D24: how much of the stored conversation the model sees this turn
+                                                                let history_view = turn_inputs.held.zip(turn_inputs.used());
+                                                                let history_windowed = turn_inputs.windowed;
+                                                                let TurnInputs {
+                                                                    latest: effective_prompt,
+                                                                    history: turn_history,
+                                                                    owner: reuse_owner,
+                                                                    store_turn,
+                                                                    ..
+                                                                } = turn_inputs;
                                                                 if reuse_owner.is_some() {
                                                                     // only such a connection has anything to release at close
                                                                     reuse_guard.mark_used();
@@ -6090,6 +6256,7 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                             "ws-client".to_string(),
                                                                             cancel_flag.clone(),
                                                                             reuse_owner,
+                                                                            history_windowed,
                                                                             session_adapter.clone(),
                                                                             proof_key,
                                                                         )
@@ -6294,12 +6461,7 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                                                             if let Ok(meta) = result_rx.try_recv() {
                                                                                                                 stream_end_msg["finish_reason"] = json!(&meta.finish_reason);
                                                                                                                 if let Some(ref cu) = meta.context_usage {
-                                                                                                                    stream_end_msg["usage"] = json!({
-                                                                                                                        "prompt_tokens": cu.prompt_tokens,
-                                                                                                                        "completion_tokens": cu.completion_tokens,
-                                                                                                                        "total_tokens": cu.total_tokens,
-                                                                                                                        "context_window_size": cu.context_window_size
-                                                                                                                    });
+                                                                                                                    stream_end_msg["usage"] = stream_usage_json(cu, history_view);
                                                                                                                 }
                                                                                                             }
                                                                                                             crate::api::websocket::chat_write::send_chat_frame(&mut ws_sender, axum::extract::ws::Message::Text(stream_end_msg.to_string()), crate::api::websocket::chat_write::chat_ws_write_timeout(), &mut liveness, cancel_flag.as_deref()).await;
@@ -6862,6 +7024,7 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                     "ws-client".to_string(),
                                     cancel_flag.clone(),
                                     None,
+                                    false,
                                     session_adapter.clone(),
                                     proof_key,
                                 )

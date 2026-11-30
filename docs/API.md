@@ -289,20 +289,37 @@ From 8.67.4 `capabilities.sessionContextReuse` in `GET /v1/version` says whether
   dropped first.
 - **What a client sees.** Nothing changes on the wire. Follow-up turns start sooner. For a given prompt, `tokens_used`,
   the context usage figures (`prompt_tokens` is the whole prompt, reused or not), `finish_reason`, cancellation and
-  billing are computed exactly as without reuse. The prompt itself is longer once a chat passes 10 stored messages,
-  because of the history window below, so `prompt_tokens` is larger there than with the setting off.
+  billing are computed exactly as without reuse.
 - **History window when on.** The prompt is built from all the session's stored history that fits, not the last 10
   messages: everything is kept while it fits `n_ctx - n_ctx/8`; past that the oldest whole exchanges are dropped in steps
-  of half that budget, so the start of the prompt moves rarely (one full prefill each time it does). With the setting
-  off the last-10 rule is unchanged.
+  of half that budget, so the start of the prompt moves rarely (one full prefill each time it does). From 8.67.6 this
+  window is used on every host, whatever the setting (before, a host without it rendered the last 10 messages).
 - **Going back, when on.** The node reads a labelled transcript (`User: ...` / `Assistant: ...`, the Platformless
   UI's form) against its stored conversation, using the stored replies as anchors (each directly after an `Assistant:`
   label and before a `User:` label, in order). When the last stored reply is in the transcript the turn is an ordinary
   one, even if older messages were replaced by a summary. When it is not, but earlier stored replies are, the client
   has regenerated or edited a message or branched: the stored history is cut after the last reply the transcript
   still holds, and everything after it is the new message. The first message sent again on its own restarts the
-  history. A client that sends only its new message is not affected. With the setting off nothing is cut (as before
-  8.67.3, the stale turns stay and the transcript is taken as the new message).
+  history. A client that sends only its new message is not affected, with one exception: after a single exchange,
+  the first message sent again word for word restarts the history. From 8.67.6 every host follows the client back,
+  whatever the setting. A message that is itself a labelled transcript beginning with `User:` and holding some but
+  not the last of the stored replies is read as going back and cuts the stored history.
+- **Every host from v8.67.6.** The history window, going back and asides described here no longer depend on the
+  setting: every host with a loaded model builds an encrypted WebSocket chat's prompt from all the stored history that
+  fits, follows the client when it goes back, and answers an aside on its own. Before 8.67.6 a host without the setting
+  rendered the last 10 stored messages, so a document in the first message left the model's view after five
+  exchanges. Only the kept context itself (the quick follow-up) still needs the setting; without it each turn reads the
+  whole conversation.
+- **What the model saw (v8.67.6).** On an encrypted session `stream_end.usage` carries `history_messages_held` and `history_messages_used`.
+  A message is one stored user turn or one stored reply (an exchange is two). *Held* is what the host has stored for
+  the session when it builds the prompt: after any cut on going back, before the new turn is added; `0` means the
+  host holds nothing for this session (a new session, or the host restarted). *Used* is how many of those are in the
+  model's input: always the most recent ones, in one unbroken run, so the first `held - used` stored messages were
+  not seen. Both are absent for an aside (it is answered without the stored conversation by design) and when the
+  request names no session. The encrypted `session_init_ack` carries `history_messages_held` as well, so a client
+  knows before its first prompt. A client that attached a document earlier should send its text again, in the new
+  message, when the message that carried it is not among the used ones. Text sent before the host's last stored
+  reply is ignored, and prompt tokens are never billed.
 - **How far back is quick (v8.67.5).** Going back is quick only to a point the node has a snapshot for. It keeps
   three: the starts of the three most recent replies in the conversation. So a regenerate of any of the last three
   replies, or an edit of either of the last two messages, decodes at most one earlier reply and the new message.

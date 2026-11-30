@@ -10,6 +10,7 @@
 
 mod ukh1 {
     pub mod active_sessions;
+    pub mod history_view;
     pub mod image_input;
     pub mod llama_settings;
     pub mod proof_content;

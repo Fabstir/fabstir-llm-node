@@ -16,9 +16,9 @@ pub fn build_prompt_with_context(
     prompt: &str,
     thinking: Option<&str>,
 ) -> String {
-    // Take last 10 messages maximum
-    let recent_context = if context.len() > 10 {
-        &context[context.len() - 10..]
+    // Take the last LAST_TEN_RULE messages maximum
+    let recent_context = if context.len() > LAST_TEN_RULE {
+        &context[context.len() - LAST_TEN_RULE..]
     } else {
         context
     };
@@ -834,6 +834,9 @@ fn partial_reply_end(prompt: &str, stored: &str, from: usize) -> Option<usize> {
 /// Tokens the fixed parts of a prompt are allowed for in
 /// [`stable_history_start`]: the system message with the reasoning sentence
 /// and the generation prefix.
+/// The number of stored messages [`build_prompt_with_context`] renders.
+pub const LAST_TEN_RULE: usize = 10;
+
 pub const HISTORY_FIXED_OVERHEAD_TOKENS: usize = 128;
 /// Tokens of template markers allowed per message (`<|im_start|>role\n` and
 /// `<|im_end|>\n`).

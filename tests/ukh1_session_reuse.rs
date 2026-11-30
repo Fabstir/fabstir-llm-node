@@ -852,8 +852,9 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
     assert_eq!((latest.as_str(), window.len()), ("Hello", 0));
     assert!(o.is_some());
 
-    // no owner, and the last-20 history as before, when: no session key, a
-    // LoRA session, no job id, or an unknown session
+    // no owner when: no session key, a LoRA session, no job id, or an unknown
+    // session. The history is the whole window all the same (D24, 8.67.6;
+    // before, such a turn got the last 20 and the last 10 were rendered).
     for (sid, key, adapter_free) in [("77", None, true), ("77", Some(&key), false)] {
         let (latest, window, o, _stored) = server
             .session_turn_inputs(
@@ -868,8 +869,8 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
             )
             .await;
         assert!(o.is_none());
-        assert_eq!(window.len(), 20);
-        assert_eq!(window[0].content, "Question number 10?");
+        assert_eq!(window.len(), 30);
+        assert_eq!(window[0].content, "Question number 0?");
         assert_eq!(latest, "User: And now?");
     }
     {
@@ -930,7 +931,8 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
     );
     drop(engine);
 
-    // reuse off: exactly the behaviour before 8.67.3
+    // reuse off (D24, 8.67.6): the same whole history, with no owner. Before
+    // 8.67.6 such a host handed over the last 20 and rendered the last 10.
     let (engine, id) = self::engine(false).await;
     let server = server_with(Arc::new(engine), &id, &stored).await;
     let (latest, window, o, _stored) = server
@@ -946,8 +948,8 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
         )
         .await;
     assert!(o.is_none());
-    assert_eq!(window.len(), 20);
-    assert_eq!(window[0].content, "Question number 10?");
+    assert_eq!(window.len(), 30, "all stored history on every host");
+    assert_eq!(window[0].content, "Question number 0?");
     assert_eq!(latest, "User: And now?");
 }
 
@@ -970,6 +972,7 @@ async fn t15_streaming_request_renders_last_ten_without_an_owner_and_all_with_on
         server: &ApiServer,
         request: fabstir_llm_node::api::InferenceRequest,
         reuse: Option<ReuseOwner>,
+        windowed: bool,
     ) -> usize {
         let (mut rx, result_rx) = server
             .handle_streaming_request(
@@ -977,6 +980,7 @@ async fn t15_streaming_request_renders_last_ten_without_an_owner_and_all_with_on
                 "test".into(),
                 None,
                 reuse,
+                windowed,
                 SessionAdapter::None,
                 None,
             )
@@ -991,23 +995,29 @@ async fn t15_streaming_request_renders_last_ten_without_an_owner_and_all_with_on
             .prompt_tokens
     }
     let o = owner("conn-1", "77", 77, 1);
-    let ten_plain = prompt_tokens_of(&server, request(10), None).await;
-    let twelve_plain = prompt_tokens_of(&server, request(12), None).await;
-    let twelve_owned = prompt_tokens_of(&server, request(12), Some(o.clone())).await;
-    let ten_owned = prompt_tokens_of(&server, request(10), Some(o.clone())).await;
+    let ten_plain = prompt_tokens_of(&server, request(10), None, false).await;
+    let twelve_plain = prompt_tokens_of(&server, request(12), None, false).await;
+    // D24: a chosen window with no owner (a host without reuse) is rendered in full
+    let twelve_windowed = prompt_tokens_of(&server, request(12), None, true).await;
+    let twelve_owned = prompt_tokens_of(&server, request(12), Some(o.clone()), false).await;
+    let ten_owned = prompt_tokens_of(&server, request(10), Some(o.clone()), false).await;
     // without an owner the last-10 rule drops the two oldest of twelve (every
     // exchange costs the same tokens, so the capped twelve equals the ten)
     assert_eq!(twelve_plain, ten_plain, "last-10 rule without an owner");
     // with an owner every message passed is rendered
     assert!(twelve_owned > ten_owned, "{twelve_owned} vs {ten_owned}");
     assert_eq!(ten_owned, ten_plain, "same formatting for the same window");
+    assert_eq!(
+        twelve_windowed, twelve_owned,
+        "a chosen window is rendered in full with or without an owner"
+    );
     // and the owner reached the engine
     assert!(engine.session_reuse_stats().kept);
 }
 
 /// Plan D22i: the client's transcript says it went back (regenerate, edit).
-/// With reuse on the stored history is cut to the point the transcript still
-/// holds; with reuse off nothing is cut (the behaviour before 8.67.3).
+/// The stored history is cut to the point the transcript still holds. This
+/// test runs with reuse on; t17 shows the same on a host without it (8.67.6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the GPU and models/tiny-vicuna-1b.q4_k_m.gguf"]
 async fn t16_a_client_that_went_back_has_its_stored_history_cut_only_with_reuse_on() {
@@ -1109,7 +1119,7 @@ async fn t16_a_client_that_went_back_has_its_stored_history_cut_only_with_reuse_
 /// The other half of t16 (its own test: one llama backend per process at a time).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the GPU and models/tiny-vicuna-1b.q4_k_m.gguf"]
-async fn t17_with_reuse_off_a_client_that_went_back_cuts_nothing() {
+async fn t17_with_reuse_off_a_client_that_went_back_has_its_history_cut_too() {
     let stored = history(6);
     let key = [9u8; 32];
     let alive = Arc::new(AtomicBool::new(true));
@@ -1141,12 +1151,234 @@ async fn t17_with_reuse_off_a_client_that_went_back_cuts_nothing() {
         )
         .await;
     assert!(owner.is_none());
-    assert_eq!(window.len(), 6);
+    // D24 (8.67.6): every host follows the client back. Before, a host
+    // without reuse kept the stale turn and took the whole transcript as a
+    // new message.
+    assert_eq!(window.len(), 4);
     assert_eq!(
         stored_len(&server).await,
-        6,
-        "reuse off: the stored history is untouched"
+        4,
+        "reuse off: the stale turn is cut from the stored history too"
     );
+}
+
+/// Plan D24 (8.67.6): what the model sees of the stored conversation, as the
+/// usage report and the session init acknowledgement state it. Reuse OFF: the
+/// counts and the whole-history window do not depend on the setting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the GPU and models/tiny-vicuna-1b.q4_k_m.gguf"]
+async fn t19_every_host_reports_how_much_of_the_chat_the_model_sees() {
+    let key = [9u8; 32];
+    let alive = Arc::new(AtomicBool::new(true));
+    let transcript = "User: old\n\nAssistant: Answer number 29.\n\nUser: And now?";
+    let (engine, id) = engine(false).await;
+    let engine = Arc::new(engine);
+    let stored = history(30);
+    let server = server_with(engine.clone(), &id, &stored).await;
+
+    // everything fits: all 30 held, all 30 used, no owner
+    let turn = server
+        .session_turn(
+            "conn-1",
+            Some("77"),
+            None,
+            Some(&key),
+            true,
+            "",
+            transcript,
+            &alive,
+            0,
+        )
+        .await;
+    assert!(turn.windowed && turn.owner.is_none() && turn.store_turn);
+    assert_eq!((turn.held, turn.used()), (Some(30), Some(30)));
+    assert_eq!(turn.history.len(), 30);
+    assert_eq!(server.session_history_len("77").await, 30);
+
+    // a session the host holds nothing for (a restart, a new session)
+    let turn = server
+        .session_turn(
+            "conn-1",
+            Some("99"),
+            None,
+            Some(&key),
+            true,
+            "",
+            "Hello",
+            &alive,
+            0,
+        )
+        .await;
+    assert_eq!((turn.held, turn.used()), (Some(0), Some(0)));
+    assert_eq!(server.session_history_len("99").await, 0);
+    // no session at all: nothing is claimed
+    let turn = server
+        .session_turn(
+            "conn-1",
+            None,
+            None,
+            Some(&key),
+            true,
+            "",
+            "Hello",
+            &alive,
+            0,
+        )
+        .await;
+    assert_eq!((turn.held, turn.used()), (None, None));
+
+    // an aside: answered without the stored conversation by design, no counts
+    let aside = "Summarize the following conversation concisely. Output ONLY the summary.\n\nUser: Question number 0?\n\nAssistant: Answer number 1.";
+    let turn = server
+        .session_turn(
+            "conn-1",
+            Some("77"),
+            None,
+            Some(&key),
+            true,
+            "",
+            aside,
+            &alive,
+            0,
+        )
+        .await;
+    assert!(!turn.store_turn, "an aside is not stored");
+    assert_eq!((turn.held, turn.used()), (None, None));
+    assert!(turn.history.is_empty());
+
+    // going back: held is what is left after the cut
+    let back = "User: Question number 0?\n\nAssistant: Answer number 1.\n\nUser: Something else?";
+    let turn = server
+        .session_turn(
+            "conn-1",
+            Some("77"),
+            None,
+            Some(&key),
+            true,
+            "",
+            back,
+            &alive,
+            0,
+        )
+        .await;
+    assert_eq!((turn.held, turn.used()), (Some(2), Some(2)));
+    assert_eq!(server.session_history_len("77").await, 2);
+
+    // more than fits: the oldest are dropped in one run, and the counts say so
+    let long: Vec<Message> = (0..60)
+        .map(|i| Message {
+            role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
+            content: format!(
+                "Message {i}: the quick brown fox jumps over the lazy dog near the old stone bridge at dawn, again and again."
+            ),
+            timestamp: None,
+        })
+        .collect();
+    {
+        let mut store = server.session_store().write().await;
+        store
+            .create_session_with_id("78".to_string(), Default::default())
+            .await
+            .unwrap();
+        for m in &long {
+            store.update_session("78", m.clone()).await.unwrap();
+        }
+    }
+    let next = format!(
+        "User: x\n\nAssistant: {}\n\nUser: And now?",
+        long[59].content
+    );
+    let turn = server
+        .session_turn(
+            "conn-1",
+            Some("78"),
+            None,
+            Some(&key),
+            true,
+            "",
+            &next,
+            &alive,
+            0,
+        )
+        .await;
+    let used = turn.used().unwrap();
+    assert_eq!(turn.held, Some(60));
+    assert!(used > 0 && used < 60, "trimmed: {used} of 60");
+    assert_eq!(turn.history.len(), used);
+    assert_eq!(
+        turn.history[0].content,
+        long[60 - used].content,
+        "the used messages are the most recent ones, in one unbroken run"
+    );
+    assert_eq!(
+        turn.history[0].role, "user",
+        "the window starts at a user message"
+    );
+    // room kept for web search text shrinks the window further
+    let reserved = server
+        .session_turn(
+            "conn-1",
+            Some("78"),
+            None,
+            Some(&key),
+            true,
+            "",
+            &next,
+            &alive,
+            600,
+        )
+        .await;
+    assert!(
+        reserved.used().unwrap() < used,
+        "{} with a reserve vs {used} without",
+        reserved.used().unwrap()
+    );
+    assert_eq!(
+        server.session_history_len("78").await,
+        60,
+        "nothing is deleted by trimming"
+    );
+}
+
+/// D24: with no model loaded the counts still tell the truth about the
+/// last-10 rule the turn falls back to. Needs no model.
+#[tokio::test]
+async fn t20_without_an_engine_the_counts_state_the_last_ten_rule() {
+    let key = [9u8; 32];
+    let alive = Arc::new(AtomicBool::new(true));
+    let server = ApiServer::new_for_test();
+    {
+        let mut store = server.session_store().write().await;
+        store
+            .create_session_with_id("77".to_string(), Default::default())
+            .await
+            .unwrap();
+        for m in history(30) {
+            store.update_session("77", m).await.unwrap();
+        }
+    }
+    let transcript = "User: old\n\nAssistant: Answer number 29.\n\nUser: And now?";
+    let turn = server
+        .session_turn(
+            "conn-1",
+            Some("77"),
+            None,
+            Some(&key),
+            true,
+            "",
+            transcript,
+            &alive,
+            0,
+        )
+        .await;
+    assert!(!turn.windowed && turn.owner.is_none());
+    assert_eq!(turn.history.len(), 20, "the last 20 are handed over");
+    assert_eq!(
+        (turn.held, turn.used()),
+        (Some(30), Some(10)),
+        "and the prompt builder renders the last 10 of them"
+    );
+    assert_eq!(turn.latest, "User: And now?");
 }
 
 /// Plan D22j: a prompt that carries part of the stored conversation but is not its next turn (the UI's context

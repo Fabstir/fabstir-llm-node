@@ -3,10 +3,10 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.67.5-full-read-rollback-points-2026-11-30";
+pub const VERSION: &str = "v8.67.6-whole-history-every-host-2026-11-30";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.67.5";
+pub const VERSION_NUMBER: &str = "8.67.6";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
@@ -15,13 +15,23 @@ pub const VERSION_MAJOR: u32 = 8;
 pub const VERSION_MINOR: u32 = 67;
 
 /// Patch version number
-pub const VERSION_PATCH: u32 = 5;
+pub const VERSION_PATCH: u32 = 6;
 
 /// Build date
 pub const BUILD_DATE: &str = "2026-11-30";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.67.6 UKH1 (plan D24): on EVERY host an encrypted WebSocket chat's prompt is built from all the session's
+    // stored history that fits (the D22d window) and the client's transcript is read against the stored conversation
+    // (going back cuts the stale turns, an aside is answered on its own). Before, only a host with session context
+    // reuse did so; every other host rendered the last 10 stored messages, so a document in the first message left
+    // the model's view after five exchanges with nothing said. Context reuse itself still needs its setting.
+    "whole-history-every-host",
+    // v8.67.6 UKH1 (plan D24): the stream_end usage report carries history_messages_held and history_messages_used,
+    // and the encrypted session_init_ack carries history_messages_held, so a client can tell when the model is not
+    // seeing the whole chat (a restart, a new session, trimming) and send attached documents again.
+    "history-view-counts",
     // v8.67.5 UKH1 U13 (plan D22k): with LLAMA_SESSION_CONTEXT_REUSE on, a prefill takes a rollback snapshot at each
     // of the last three reply starts in the range it decodes, not only the last. Before, any full read (first message,
     // idle drop, thinking change, another chat taking the context, restart) left one snapshot, so an edit of the
@@ -806,6 +816,8 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.67.6 - whole history on every host; history view counts (Nov 30, 2026); additive on the wire
+    "v8.67.6: additive on the wire. stream_end.usage gains history_messages_held and history_messages_used (the stored messages the host holds for the session when the prompt is built, and how many of them, always the most recent, are in the model's input; absent for an aside and when there is no session). The encrypted session_init_ack gains history_messages_held (0 = the host holds nothing: send attached documents again). Behaviour change on hosts WITHOUT LLAMA_SESSION_CONTEXT_REUSE: an encrypted WebSocket chat's prompt now holds all stored history that fits, not the last 10 messages, so prompt_tokens grow with the chat and each turn reads the whole conversation; a transcript that goes back (regenerate, edit, branch) now cuts the stale turns from the stored history; a prompt that is not a turn of the chat (a compaction prompt) is answered on its own and not stored. A pasted, labelled transcript that begins with User: and holds some but not the last of the stored replies is read as going back and cuts the stored history (already so with reuse on). With reuse on, a session that got no reuse owner in 8.67.5 (a LoRA session, no job id or no session key) now also gets the whole history, going back and asides; other sessions on such a host behave as in 8.67.5 apart from the new fields. The proof's input hash covers the longer prompt. Web search results get 4,096 tokens of room when the window is chosen. Markers: whole-history-every-host, history-view-counts.",
     // v8.67.5 - rollback points after a full read (Nov 30, 2026); nothing changes on the wire
     "v8.67.5: no wire change, and no change with LLAMA_SESSION_CONTEXT_REUSE off. With reuse on, a full read of a chat now leaves a rollback snapshot at each of the last three reply starts (before: only at the reply about to be written), so an edit of either of the last two messages right after a full read restores a snapshot instead of reading the whole conversation again. Fault found in hands-on testing on 8.67.4: after an idle drop, each edit of the message just sent took the full read (25 s on a 36,000 token chat). Marker: full-read-rollback-points.",
     // v8.67.4 - a settled job's conversation leaves memory; reuse capability advert (Nov 29, 2026); nothing changes on the wire
@@ -1409,9 +1421,12 @@ mod tests {
         assert!(FEATURES.contains(&"ltx-cutout-result-check-skipped"));
         // v8.65.4
         assert!(FEATURES.contains(&"ltx-own-result-inputs-cleared"));
+        // v8.67.6 UKH1 D24
+        assert!(FEATURES.contains(&"whole-history-every-host"));
+        assert!(FEATURES.contains(&"history-view-counts"));
+        assert!(VERSION_MINOR > 67 || VERSION_PATCH >= 6);
         // v8.67.5 UKH1 U13
         assert!(FEATURES.contains(&"full-read-rollback-points"));
-        assert!(VERSION_MINOR > 67 || VERSION_PATCH >= 5);
         // v8.67.4 UKH1 U11
         assert!(FEATURES.contains(&"settled-history-release"));
         assert!(FEATURES.contains(&"session-context-reuse-capability"));
@@ -1659,14 +1674,14 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.67.5"));
+        assert!(version.contains("8.67.6"));
         assert!(version.contains("2026-11-30"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.67.5-full-read-rollback-points-2026-11-30");
-        assert_eq!(VERSION_NUMBER, "8.67.5");
+        assert_eq!(VERSION, "v8.67.6-whole-history-every-host-2026-11-30");
+        assert_eq!(VERSION_NUMBER, "8.67.6");
         assert_eq!(BUILD_DATE, "2026-11-30");
     }
 
