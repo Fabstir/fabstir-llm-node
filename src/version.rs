@@ -3,10 +3,10 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.67.6-whole-history-every-host-2026-11-30";
+pub const VERSION: &str = "v8.67.11-think-opener-one-frame-2026-12-01";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.67.6";
+pub const VERSION_NUMBER: &str = "8.67.11";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
@@ -15,13 +15,56 @@ pub const VERSION_MAJOR: u32 = 8;
 pub const VERSION_MINOR: u32 = 67;
 
 /// Patch version number
-pub const VERSION_PATCH: u32 = 6;
+pub const VERSION_PATCH: u32 = 11;
 
 /// Build date
-pub const BUILD_DATE: &str = "2026-11-30";
+pub const BUILD_DATE: &str = "2026-12-01";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.67.11: the think opener (8.67.10) is sent inside the first generated token's frame. In 8.67.10 it went out
+    // as a frame of its own, and the server bills one token per streamed frame, so every reply on a host with a
+    // thinking level was billed one token it never generated (found by the API check: 40-token limit, 41 billed).
+    "think-opener-one-frame",
+    // v8.67.11: a client's "seed" (unsigned integer, in the encrypted payload or the outer message) reaches the
+    // sampler for repeatable output; REST and the unencrypted request take it too. Before, every path passed none.
+    "client-seed",
+    // v8.67.10: with a thinking level set (the UK host sets xhigh) a ChatML reply opens inside the think block, as
+    // the Qwen3.8 template does; the client still receives "<think>\n" first, exactly as before. Before, the model
+    // now and then ended its turn at once (an empty reply, UK host 1 Dec 04:08).
+    "chatml-think-opener",
+    // v8.67.10: earlier assistant turns of a client-held conversation carry an empty think block when they have
+    // none, as the template renders them. The daemon's native prompt now renders byte for byte as the model's own
+    // template (test against the GGUF's template rendered with jinja2).
+    "client-held-template-exact",
+    // v8.67.10: a request with no seed draws a fresh random seed (LLAMA_DEFAULT_SEED). Before, seed 0: the same
+    // prompt always gave the same reply, so a retry or Regenerate could not differ.
+    "random-seed-by-default",
+    // v8.67.9: a prompt that is a whole ChatML conversation (an OpenAI-style client such as the orchestrator's
+    // daemon renders every turn itself) is rendered with its roles intact and on its own: no stored history in
+    // front of it, not stored, tool results as <tool_response> user turns. Before, it was flattened into one user
+    // message after the stored history, so the model saw each turn again on every request in two tool-call formats
+    // and drifted between them (OpenCode on the UK host, sessions 1742 and 1744).
+    "client-held-conversation",
+    // v8.67.9: a request with no max_tokens gets 32,768 (still clamped to the context room), the SDK's own default;
+    // 8.67.7/8.67.8 left it bounded only by the context window. null counts as absent, a whole float is read as
+    // that number, and an unreadable value gets the old 4,000, never more room.
+    "max-tokens-default-32768",
+    // v8.67.9: the unencrypted WebSocket request is logged as field names and the prompt's length only; before,
+    // the whole request, prompt included, was logged at info.
+    "ws-request-log-no-prompt",
+    // v8.67.8: max_tokens is optional on the request type itself, so REST /v1/inference and an unencrypted
+    // WebSocket prompt without it are served like the encrypted path (8.67.7) instead of failing to deserialise.
+    "max-tokens-optional",
+    // v8.67.8: a WebSocket inference request that cannot be read (a field missing or of the wrong type) is
+    // answered with an INVALID_REQUEST error frame and a stream_end. Before, it was dropped with no reply and the
+    // client waited out its own timeout (found by the SDK developer).
+    "ws-unreadable-request-error",
+    // v8.67.7: an encrypted WebSocket prompt that names no max_tokens has no reply cap of the node's own. The reply
+    // may use the context room that remains and ends with finish_reason=length at the wall. Before, the node filled
+    // in 4,000, which cut a long reasoning pass or a large tool call part-way (found with OpenCode through the
+    // orchestrator's OpenAI daemon, job 1742). A max_tokens the client sends is honoured exactly as before.
+    "max-tokens-default-context-room",
     // v8.67.6 UKH1 (plan D24): on EVERY host an encrypted WebSocket chat's prompt is built from all the session's
     // stored history that fits (the D22d window) and the client's transcript is read against the stored conversation
     // (going back cuts the stale turns, an aside is answered on its own). Before, only a host with session context
@@ -816,6 +859,16 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.67.11 - think opener in the first token's frame (Dec 1, 2026); no wire change
+    "v8.67.11: no wire change. The think opener now arrives at the front of the first streamed token's text instead of as a frame of its own; the streamed text is identical. Fixes 8.67.10 billing one extra token per reply. Also additive: an unsigned integer seed on a prompt (encrypted payload first, then the outer message; REST and the unencrypted request too) seeds the sampler; any other value is ignored",
+    // v8.67.10 - template-exact Qwen rendering; random seed by default (Dec 1, 2026); no wire change
+    "v8.67.10: no wire change. With a thinking level set, a ChatML prompt ends with <think>\\n and the engine streams that opener to the client before the first generated token (it is not counted as a token), so clients see the same text as before. Earlier assistant turns of a client-held conversation without a think block get an empty one. A request with no seed now samples with a random seed: the same prompt no longer always gives the same reply; a client that wants repeatable output sends a seed",
+    // v8.67.9 - client-held ChatML conversations rendered as sent (Dec 1, 2026); no wire change
+    "v8.67.9: no wire change. A prompt that is entirely <|im_start|>ROLE ... <|im_end|> blocks ending in an open assistant turn (roles system, user, assistant, tool, observation) is rendered as those messages on a ChatML model, without the session's stored history and without being stored; tool and observation turns become user turns wrapped in <tool_response>. Such a prompt counts only when it has a system message or an earlier assistant turn and the model's template is ChatML; a single pre-formatted user turn, any other prompt (the Platformless UI's User:/Assistant: transcript included) and any non-ChatML host are handled exactly as before. Session context reuse still applies (it matches on tokens). Web search results go in as a user turn before the open assistant turn. Consecutive tool results share one user turn. A session's history_messages_used is 0 for such a turn. Also: a request with no max_tokens gets 32,768 (was the whole remaining context in 8.67.7 and 8.67.8, and 4,000 before); null counts as absent; an unreadable max_tokens gets 4,000. The INVALID_REQUEST stream_end now carries session_id",
+    // v8.67.8 - max_tokens optional everywhere; unreadable WebSocket request answered (Nov 30, 2026); additive
+    "v8.67.8: additive. REST /v1/inference and an unencrypted WebSocket inference request no longer require max_tokens: absent means no cap of the node's own, as on the encrypted path since 8.67.7. A WebSocket inference request the node cannot read now gets {type:error, code:INVALID_REQUEST, message, session_id, id?} followed by {type:stream_end, reason:error, tokens_used:0, id?}; before, nothing was sent",
+    // v8.67.7 - no 4,000 token default (Nov 30, 2026); no wire change
+    "v8.67.7: no wire change. A prompt with no max_tokens (in the encrypted payload or the outer message) is no longer capped at 4,000 generated tokens: it may run to the end of the context window (context_size - prompt_tokens) and then ends with finish_reason=length. Clients that send max_tokens are unaffected. A client that relied on the 4,000 default to bound cost must now send its own max_tokens; generated tokens are billed as before",
     // v8.67.6 - whole history on every host; history view counts (Nov 30, 2026); additive on the wire
     "v8.67.6: additive on the wire. stream_end.usage gains history_messages_held and history_messages_used (the stored messages the host holds for the session when the prompt is built, and how many of them, always the most recent, are in the model's input; absent for an aside and when there is no session). The encrypted session_init_ack gains history_messages_held (0 = the host holds nothing: send attached documents again). Behaviour change on hosts WITHOUT LLAMA_SESSION_CONTEXT_REUSE: an encrypted WebSocket chat's prompt now holds all stored history that fits, not the last 10 messages, so prompt_tokens grow with the chat and each turn reads the whole conversation; a transcript that goes back (regenerate, edit, branch) now cuts the stale turns from the stored history; a prompt that is not a turn of the chat (a compaction prompt) is answered on its own and not stored. A pasted, labelled transcript that begins with User: and holds some but not the last of the stored replies is read as going back and cuts the stored history (already so with reuse on). With reuse on, a session that got no reuse owner in 8.67.5 (a LoRA session, no job id or no session key) now also gets the whole history, going back and asides; other sessions on such a host behave as in 8.67.5 apart from the new fields. The proof's input hash covers the longer prompt. Web search results get 4,096 tokens of room when the window is chosen. Markers: whole-history-every-host, history-view-counts.",
     // v8.67.5 - rollback points after a full read (Nov 30, 2026); nothing changes on the wire
@@ -1424,7 +1477,23 @@ mod tests {
         // v8.67.6 UKH1 D24
         assert!(FEATURES.contains(&"whole-history-every-host"));
         assert!(FEATURES.contains(&"history-view-counts"));
-        assert!(VERSION_MINOR > 67 || VERSION_PATCH >= 6);
+        // v8.67.7
+        assert!(FEATURES.contains(&"max-tokens-default-context-room"));
+        // v8.67.8
+        assert!(FEATURES.contains(&"max-tokens-optional"));
+        assert!(FEATURES.contains(&"ws-unreadable-request-error"));
+        // v8.67.9
+        assert!(FEATURES.contains(&"client-held-conversation"));
+        assert!(FEATURES.contains(&"max-tokens-default-32768"));
+        assert!(FEATURES.contains(&"ws-request-log-no-prompt"));
+        // v8.67.10
+        assert!(FEATURES.contains(&"chatml-think-opener"));
+        assert!(FEATURES.contains(&"client-held-template-exact"));
+        assert!(FEATURES.contains(&"random-seed-by-default"));
+        // v8.67.11
+        assert!(FEATURES.contains(&"think-opener-one-frame"));
+        assert!(FEATURES.contains(&"client-seed"));
+        assert!(VERSION_MINOR > 67 || VERSION_PATCH >= 11);
         // v8.67.5 UKH1 U13
         assert!(FEATURES.contains(&"full-read-rollback-points"));
         // v8.67.4 UKH1 U11
@@ -1674,15 +1743,15 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.67.6"));
-        assert!(version.contains("2026-11-30"));
+        assert!(version.contains("8.67.11"));
+        assert!(version.contains("2026-12-01"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.67.6-whole-history-every-host-2026-11-30");
-        assert_eq!(VERSION_NUMBER, "8.67.6");
-        assert_eq!(BUILD_DATE, "2026-11-30");
+        assert_eq!(VERSION, "v8.67.11-think-opener-one-frame-2026-12-01");
+        assert_eq!(VERSION_NUMBER, "8.67.11");
+        assert_eq!(BUILD_DATE, "2026-12-01");
     }
 
     #[test]

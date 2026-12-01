@@ -92,6 +92,27 @@ pub(crate) fn clamp_max_tokens_to_context(
     requested.min(room)
 }
 
+/// A generated token's text with the pending think opener put in front of it, once
+/// (8.67.11): the opener rides in the first token's frame so frames still equal tokens.
+pub fn with_opener(opener: &mut Option<&'static str>, text: String) -> String {
+    match opener.take() {
+        Some(o) => format!("{o}{text}"),
+        None => text,
+    }
+}
+
+/// The sampler seed for a request: the client's own seed when it sent one, else
+/// llama.cpp's `LLAMA_DEFAULT_SEED`, which makes it draw a fresh random seed. Before
+/// 8.67.10 a request with no seed used 0, so the same prompt always produced the same
+/// reply: a retry or a Regenerate could not get a different answer, and a malformed tool
+/// call at a given step came back identically every time.
+pub fn sampler_seed(seed: Option<u64>) -> u32 {
+    match seed {
+        Some(s) => s as u32,
+        None => u32::MAX, // LLAMA_DEFAULT_SEED (0xFFFFFFFF): random
+    }
+}
+
 /// v8.21.2: Normalize `<thought>` → `<think>` for consistent thinking tags.
 /// GLM-4 emits `<thought>` (special token) but `</think>` (text), creating a mismatch.
 fn normalize_thought_token(token: &str) -> &str {
@@ -1067,6 +1088,13 @@ impl LlmEngine {
             // Generate tokens
             let mut output = String::new();
             let mut token_info_list: Vec<TokenInfo> = Vec::new();
+            // 8.67.10: the prompt opened the model's think block (the Qwen template does);
+            // the client receives that opener at the front of the first generated token's
+            // text, as when the model wrote it. 8.67.11: in the SAME frame, never a frame of
+            // its own: the server bills one token per streamed frame, and an extra frame
+            // billed every reply one token it never generated.
+            let mut think_opener = crate::utils::context::prompt_opens_think_block(&request.prompt)
+                .then_some(crate::utils::context::THINK_OPENER);
             let mut n_cur = prompt_tokens.len();
             let max_tokens =
                 clamp_max_tokens_to_context(request.max_tokens, prompt_tokens.len(), context_size);
@@ -1127,8 +1155,7 @@ impl LlmEngine {
                 samplers.push(LlamaSampler::min_p(request.min_p, 1));
             }
             if request.temperature > 0.0 {
-                let seed = request.seed.unwrap_or(0) as u32;
-                samplers.push(LlamaSampler::dist(seed));
+                samplers.push(LlamaSampler::dist(sampler_seed(request.seed)));
             } else {
                 samplers.push(LlamaSampler::greedy());
             }
@@ -1184,7 +1211,10 @@ impl LlmEngine {
                         utf8_token_ids.push(new_token_id.0 as i32);
                         let flush = flush_utf8_buffer(&mut utf8_buf, false);
                         if !flush.text.is_empty() {
-                            let text = normalize_thought_token(&flush.text).to_string();
+                            let text = with_opener(
+                                &mut think_opener,
+                                normalize_thought_token(&flush.text).to_string(),
+                            );
                             output.push_str(&text);
 
                             // v8.22.3: Reset sampler after thinking block
@@ -1260,7 +1290,10 @@ impl LlmEngine {
             if !utf8_buf.is_empty() {
                 let flush = flush_utf8_buffer(&mut utf8_buf, true);
                 if !flush.text.is_empty() {
-                    let text = normalize_thought_token(&flush.text).to_string();
+                    let text = with_opener(
+                        &mut think_opener,
+                        normalize_thought_token(&flush.text).to_string(),
+                    );
                     output.push_str(&text);
                     let last_id = utf8_token_ids.last().copied().unwrap_or(0);
                     let token_info = TokenInfo {

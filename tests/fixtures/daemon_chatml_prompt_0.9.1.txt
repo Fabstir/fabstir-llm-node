@@ -1,0 +1,27 @@
+<|im_start|>system
+You are opencode, a coding agent.
+
+# Tools
+- write: Write a file to the local filesystem. [filePath, content]
+- bash: Run a shell command [command]
+
+IMPORTANT: To perform actions, you MUST output a <tool_call> tag containing a single JSON object.
+Format: <tool_call>{"name": "ToolName", "arguments": {"param": "value"}}</tool_call>
+Example: <tool_call>{"name": "Bash", "arguments": {"command": "npm install"}}</tool_call>
+<|im_end|>
+<|im_start|>user
+Create todo.py, then run the tests.
+<|im_end|>
+<|im_start|>assistant
+<tool_call>{"name":"write","arguments":{"filePath":"todo.py","content":"print(\"hi\")\n"}}</tool_call>
+<|im_end|>
+<|im_start|>observation
+Wrote file successfully.
+<|im_end|>
+<|im_start|>assistant
+<tool_call>{"name":"bash","arguments":{"command":"python3 -m pytest -q"}}</tool_call>
+<|im_end|>
+<|im_start|>observation
+2 passed in 0.01s
+<|im_end|>
+<|im_start|>assistant

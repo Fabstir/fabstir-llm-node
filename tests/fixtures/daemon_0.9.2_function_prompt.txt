@@ -1,0 +1,72 @@
+<|im_start|>system
+# Tools
+
+You have access to the following functions:
+
+<tools>
+{"type": "function", "function": {"name": "write", "description": "Write a file to the local filesystem.", "parameters": {"type": "object", "properties": {"filePath": {"type": "string", "description": "Absolute path"}, "content": {"type": "string"}}, "required": ["filePath", "content"]}}}
+{"type": "function", "function": {"name": "bash", "description": "Run a shell command", "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "timeout": {"type": "number"}}, "required": ["command"]}}}
+</tools>
+
+If you choose to call a function ONLY reply in the following format with NO suffix:
+
+<tool_call>
+<function=example_function_name>
+<parameter=example_parameter_1>
+value_1
+</parameter>
+<parameter=example_parameter_2>
+This is the value for the second parameter
+that can span
+multiple lines
+</parameter>
+</function>
+</tool_call>
+
+<IMPORTANT>
+Reminder:
+- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags
+- Required parameters MUST be specified
+- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after
+- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
+</IMPORTANT>
+
+You are opencode, a coding agent.
+<|im_end|>
+<|im_start|>user
+Create todo.py, then run the tests.
+<|im_end|>
+<|im_start|>assistant
+<tool_call>
+<function=write>
+<parameter=filePath>
+todo.py
+</parameter>
+<parameter=content>
+print("hi")
+
+</parameter>
+</function>
+</tool_call>
+<|im_end|>
+<|im_start|>observation
+Wrote file successfully.
+<|im_end|>
+<|im_start|>assistant
+Now the tests.
+
+<tool_call>
+<function=bash>
+<parameter=command>
+python3 -m pytest -q
+</parameter>
+<parameter=timeout>
+120
+</parameter>
+</function>
+</tool_call>
+<|im_end|>
+<|im_start|>observation
+2 passed in 0.01s
+<|im_end|>
+<|im_start|>assistant

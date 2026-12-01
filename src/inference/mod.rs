@@ -16,6 +16,7 @@ pub use engine::{
     EngineMetrics, InferenceHandle, InferenceRequest, InferenceResult, LlmEngine, Model,
     ModelCapabilities, ModelCapability, ModelConfig, TokenInfo, TokenStream,
 };
+pub use engine::{sampler_seed, with_opener};
 
 // Create alias for all uses (tests expect this name)
 pub use cache::{

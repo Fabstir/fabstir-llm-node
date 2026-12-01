@@ -372,6 +372,33 @@ fn job_work_for(
     )
 }
 
+/// The session's context reuse owner for a turn, when reuse applies: the engine has it
+/// on, this connection holds the session key, a job is known (the one the request will
+/// bill, so its settlement releases the context) and the session has no LoRA adapter.
+/// One rule for both kinds of turn (chat transcript, and from 8.67.9 a client-held
+/// conversation); reuse matches on tokens, so neither needs more.
+fn reuse_owner(
+    reuse_enabled: bool,
+    conn_id: &str,
+    sid: &str,
+    job_id: Option<u64>,
+    session_key: Option<&[u8; 32]>,
+    adapter_free: bool,
+    reuse_alive: &Arc<std::sync::atomic::AtomicBool>,
+) -> Option<crate::inference::session_reuse::ReuseOwner> {
+    if !reuse_enabled || !adapter_free {
+        return None;
+    }
+    let job = crate::api::session_settled::request_job(job_id, Some(sid))?;
+    Some(crate::inference::session_reuse::ReuseOwner::new(
+        conn_id,
+        sid,
+        job,
+        session_key?,
+        reuse_alive.clone(),
+    ))
+}
+
 /// What an encrypted WebSocket chat turn is run with (`ApiServer::session_turn`).
 #[derive(Clone)]
 pub struct TurnInputs {
@@ -1265,6 +1292,41 @@ impl ApiServer {
             }
         };
         let held_before = all.len();
+        // 8.67.9: a client that sends the whole conversation itself (the OpenAI
+        // daemon) gets it rendered alone: nothing stored is put in front of it,
+        // and it is not stored, since the client holds the conversation. Before,
+        // the stored history went in front, the client's own copy of it followed,
+        // and the model saw every turn again on every request. Context reuse still
+        // applies: it matches on tokens, and each request extends the one before.
+        if crate::utils::context::client_held_conversation(plaintext_prompt).is_some() {
+            info!(
+                "📝 Client sent its whole conversation ({} chars): rendered on its own, stored history not used",
+                plaintext_prompt.len()
+            );
+            let reuse_enabled = self
+                .engine
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|engine| engine.session_reuse_enabled());
+            let owner = reuse_owner(
+                reuse_enabled,
+                conn_id,
+                sid,
+                job_id,
+                session_key,
+                adapter_free,
+                reuse_alive,
+            );
+            return TurnInputs {
+                latest: plaintext_prompt.to_string(),
+                history: Vec::new(),
+                owner,
+                store_turn: false,
+                windowed: true,
+                held: Some(held_before),
+            };
+        }
         // Extraction searches for the last stored reply, which both views end with.
         let todays = |history: Vec<crate::job_processor::Message>| {
             if history.is_empty() {
@@ -1387,19 +1449,15 @@ impl ApiServer {
         );
         // Reuse candidate? The job is the one the request will bill
         // (`request_job`), so a settlement of it releases this context.
-        let reuse_job = crate::api::session_settled::request_job(job_id, Some(sid));
-        let owner = match (session_key, reuse_job, adapter_free) {
-            (Some(key), Some(job), true) if engine.session_reuse_enabled() => {
-                Some(crate::inference::session_reuse::ReuseOwner::new(
-                    conn_id,
-                    sid,
-                    job,
-                    key,
-                    reuse_alive.clone(),
-                ))
-            }
-            _ => None,
-        };
+        let owner = reuse_owner(
+            engine.session_reuse_enabled(),
+            conn_id,
+            sid,
+            job_id,
+            session_key,
+            adapter_free,
+            reuse_alive,
+        );
         TurnInputs {
             latest,
             history: all[start..].to_vec(),
@@ -2185,11 +2243,8 @@ impl ApiServer {
         }
 
         // Build prompt with search context (if any) and conversation context
-        let prompt_with_search = if !search_context.is_empty() {
-            format!("{}{}", search_context, request.prompt)
-        } else {
-            request.prompt.clone()
-        };
+        let prompt_with_search =
+            crate::utils::context::prompt_with_search_results(&request.prompt, &search_context);
         let full_prompt = build_prompt_with_context(
             &request.conversation_context,
             &prompt_with_search,
@@ -2240,7 +2295,7 @@ impl ApiServer {
             frequency_penalty: freq_pen,
             presence_penalty: pres_pen,
             min_p: 0.0,
-            seed: None,
+            seed: request.seed,
             stop_sequences: vec![],
             stream: false,
             cancel_flag: None,
@@ -2505,11 +2560,8 @@ impl ApiServer {
         }
 
         // Build prompt with search context (if any) and conversation context
-        let prompt_with_search = if !search_context.is_empty() {
-            format!("{}{}", search_context, request.prompt)
-        } else {
-            request.prompt.clone()
-        };
+        let prompt_with_search =
+            crate::utils::context::prompt_with_search_results(&request.prompt, &search_context);
         // Plans D22d and D24: when the caller has already chosen the history
         // window (`session_turn`), every message of it is rendered. Otherwise
         // the last-10 rule as before 8.67.3.
@@ -2581,7 +2633,7 @@ impl ApiServer {
             frequency_penalty: freq_pen,
             presence_penalty: pres_pen,
             min_p: 0.0,
-            seed: None,
+            seed: request.seed,
             stop_sequences: vec![],
             stream: true, // Enable streaming!
             cancel_flag,
@@ -6042,17 +6094,8 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                     .to_string();
 
                                                                 // Extract max_tokens (priority: decrypted > outer message > default)
-                                                                let max_tokens = decrypted_json
-                                                                    .get("max_tokens")
-                                                                    .and_then(|v| v.as_u64())
-                                                                    .or_else(|| {
-                                                                        json_msg
-                                                                            .get("max_tokens")
-                                                                            .and_then(|v| {
-                                                                                v.as_u64()
-                                                                            })
-                                                                    })
-                                                                    .unwrap_or(4000); // Increased default to 4000
+                                                                let max_tokens =
+                                                                    crate::api::handlers::resolve_max_tokens(&decrypted_json, &json_msg);
 
                                                                 // Extract temperature (priority: decrypted > outer message > default)
                                                                 let temperature = decrypted_json
@@ -6194,6 +6237,7 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                     "session_id": current_session_id,
                                                                     "max_tokens": max_tokens,
                                                                     "temperature": temperature,
+                                                                    "seed": crate::api::handlers::resolve_seed(&decrypted_json, &json_msg),
                                                                     "stream": stream,
                                                                     "web_search": web_search,
                                                                     "max_searches": max_searches,
@@ -6837,7 +6881,7 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                     "prompt": json_msg["prompt"].as_str().unwrap_or(""),
                                     "job_id": job_id,
                                     "session_id": session_id.clone(),
-                                    "max_tokens": json_msg["max_tokens"].as_u64().unwrap_or(4000),
+                                    "max_tokens": crate::api::handlers::resolve_max_tokens(&serde_json::Value::Null, &json_msg),
                                     "temperature": json_msg["temperature"].as_f64().unwrap_or(0.7),
                                     "stream": json_msg["stream"].as_bool().unwrap_or(true),
                                     "thinking": json_msg["thinking"].as_str()
@@ -6977,15 +7021,56 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                             }
                         };
 
-                        // Debug: Log the entire request
+                        // Field names and sizes only: the request carries the user's text (before
+                        // 8.67.9 the whole request, prompt included, was logged at info).
                         info!(
-                            "🔍 WebSocket inference request received: {:?}",
+                            "🔍 WebSocket inference request received: fields {:?}, prompt {} chars",
                             request_value
+                                .as_object()
+                                .map(|o| o.keys().cloned().collect::<Vec<_>>())
+                                .unwrap_or_default(),
+                            request_value
+                                .get("prompt")
+                                .and_then(|v| v.as_str())
+                                .map(|p| p.chars().count())
+                                .unwrap_or(0)
                         );
 
-                        if let Ok(request) =
-                            serde_json::from_value::<InferenceRequest>(request_value)
-                        {
+                        let parsed = serde_json::from_value::<InferenceRequest>(request_value);
+                        if let Err(e) = &parsed {
+                            // Never dropped in silence (before 8.67.8 the client got no reply and
+                            // waited out its timeout). The detail goes to the client only: a serde
+                            // message can quote a value, so it stays out of the log.
+                            warn!("WebSocket inference request refused: a field is missing or has the wrong type");
+                            let (frame, ended) = crate::api::handlers::unreadable_request_frames(
+                                session_id.as_deref(),
+                                json_msg.get("id"),
+                                &e.to_string(),
+                            );
+                            let timeout =
+                                crate::api::websocket::chat_write::chat_ws_write_timeout();
+                            if !crate::api::websocket::chat_write::send_chat_frame(
+                                &mut ws_sender,
+                                axum::extract::ws::Message::Text(frame.to_string()),
+                                timeout,
+                                &mut liveness,
+                                None,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            let _ = crate::api::websocket::chat_write::send_chat_frame(
+                                &mut ws_sender,
+                                axum::extract::ws::Message::Text(ended.to_string()),
+                                timeout,
+                                &mut liveness,
+                                None,
+                            )
+                            .await;
+                            continue;
+                        }
+                        if let Ok(request) = parsed {
                             // Update tracked job_id if not already set (never on a vault host, FT1 D7)
                             if let Some(req_job_id) = request.job_id {
                                 if job_id.is_none() && !server.serves_vault_money() {

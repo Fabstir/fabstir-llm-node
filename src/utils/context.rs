@@ -40,6 +40,145 @@ pub fn build_prompt_with_history_window(
     build_prompt_from_window(window, prompt, thinking)
 }
 
+/// How the Qwen ChatML template opens the model's reply when thinking is on: the
+/// generation prompt ends inside an opened think block (8.67.10).
+pub const THINK_OPENER: &str = "<think>\n";
+
+/// The think block the template puts in an earlier assistant turn with no reasoning.
+pub const EMPTY_THINK_BLOCK: &str = "<think>\n\n</think>\n\n";
+
+/// True when a ChatML prompt ends inside the think block it opened for the model, so the
+/// engine sends that opener to the client first: clients then receive exactly the text
+/// they received when the model wrote `<think>` itself (8.67.10).
+pub fn prompt_opens_think_block(prompt: &str) -> bool {
+    prompt.ends_with("<|im_start|>assistant\n<think>\n")
+}
+
+/// A prompt that is already a whole ChatML conversation, split into its messages.
+///
+/// An OpenAI-style client (the orchestrator's OpenAI daemon, 8.67.9) renders the
+/// complete conversation itself and sends it on every request: system block, user
+/// turns, the assistant's earlier tool calls and the tool results. Such a prompt must
+/// reach the model with its roles intact and on its own. Before 8.67.9 the node
+/// stripped the markers, put the whole text in ONE user message and, in a session,
+/// put its own stored history in front, which the client had already included. The
+/// model then saw every earlier turn several times, in two different tool-call
+/// formats, and drifted between them.
+///
+/// Strict on purpose: `Some` only when the WHOLE prompt is `<|im_start|>ROLE\n
+/// CONTENT<|im_end|>` blocks (whitespace between them allowed) ending with an open
+/// `<|im_start|>assistant\n` and nothing after it, with at least one user message and
+/// only the roles system, user, assistant, tool and observation. Anything else (the
+/// Platformless UI's `User:`/`Assistant:` transcript, a message that merely quotes a
+/// marker) is `None` and keeps the behaviour before.
+///
+/// A tool result (role `tool`, or `observation` as the daemon writes it) becomes a
+/// user message wrapped in `<tool_response>` tags, the way the Qwen ChatML templates
+/// present one to the model; consecutive results share one such turn. The closing open
+/// assistant turn is dropped: the formatter adds the generation prompt itself.
+pub fn parse_chatml_conversation(prompt: &str) -> Option<Vec<(String, String)>> {
+    const START: &str = "<|im_start|>";
+    const END: &str = "<|im_end|>";
+    let mut rest = prompt.trim_start();
+    let mut messages = Vec::new();
+    loop {
+        rest = rest.strip_prefix(START)?;
+        let newline = rest.find('\n')?;
+        let role = &rest[..newline];
+        rest = &rest[newline + 1..];
+        if role == "assistant" && !rest.contains(START) && !rest.contains(END) {
+            // the open generation prompt: it must be the very end
+            if !rest.trim().is_empty() {
+                return None;
+            }
+            break;
+        }
+        let end = rest.find(END)?;
+        let content = &rest[..end];
+        if content.contains(START) {
+            return None;
+        }
+        let content = content.strip_suffix('\n').unwrap_or(content);
+        match role {
+            "system" | "user" => messages.push((role.to_string(), content.to_string())),
+            // the template gives every earlier assistant turn a think block, empty when
+            // the client sent no reasoning (8.67.10)
+            "assistant" if content.starts_with("<think>") => {
+                messages.push((role.to_string(), content.to_string()))
+            }
+            "assistant" => messages.push((
+                role.to_string(),
+                format!("{}{}", EMPTY_THINK_BLOCK, content.trim_start()),
+            )),
+            "tool" | "observation" => {
+                let response = format!("<tool_response>\n{}\n</tool_response>", content);
+                // consecutive results share one user turn, as the Qwen templates lay them out
+                match messages.last_mut() {
+                    Some((last_role, last))
+                        if last_role == "user" && last.starts_with("<tool_response>") =>
+                    {
+                        last.push('\n');
+                        last.push_str(&response);
+                    }
+                    _ => messages.push(("user".to_string(), response)),
+                }
+            }
+            _ => return None,
+        }
+        rest = rest[end + END.len()..].trim_start();
+    }
+    if messages.iter().any(|(role, _)| role == "user") {
+        Some(messages)
+    } else {
+        None
+    }
+}
+
+/// The conversation a client holds and sends whole, when this node should render it as
+/// sent (8.67.9): the loaded model's template is ChatML (`MODEL_CHAT_TEMPLATE`), the
+/// prompt parses with [`parse_chatml_conversation`], and it shows that it carries the
+/// conversation, with a system message or an earlier assistant turn. A single
+/// pre-formatted user turn is `None`: such a client relies on the session's stored
+/// history, as before. One helper, so the session turn (which drops the stored history)
+/// and the renderer (which keeps the roles) always agree.
+pub fn client_held_conversation(prompt: &str) -> Option<Vec<(String, String)>> {
+    let template_name =
+        std::env::var("MODEL_CHAT_TEMPLATE").unwrap_or_else(|_| "harmony".to_string());
+    if ChatTemplate::from_str(&template_name) != Some(ChatTemplate::ChatML) {
+        return None;
+    }
+    let messages = parse_chatml_conversation(prompt)?;
+    if messages
+        .iter()
+        .any(|(role, _)| role == "system" || role == "assistant")
+    {
+        Some(messages)
+    } else {
+        None
+    }
+}
+
+/// Web search results for a turn, placed for the prompt the client sent: inside a
+/// client-held conversation they become a user turn just before the open assistant
+/// turn, so the conversation still parses (8.67.9); otherwise they go in front of
+/// the prompt, as before.
+pub fn prompt_with_search_results(prompt: &str, search_context: &str) -> String {
+    if search_context.is_empty() {
+        return prompt.to_string();
+    }
+    if client_held_conversation(prompt).is_some() {
+        if let Some(pos) = prompt.rfind("<|im_start|>assistant") {
+            return format!(
+                "{}<|im_start|>user\n{}<|im_end|>\n{}",
+                &prompt[..pos],
+                search_context.trim(),
+                &prompt[pos..]
+            );
+        }
+    }
+    format!("{}{}", search_context, prompt)
+}
+
 fn build_prompt_from_window(
     recent_context: &[Message],
     prompt: &str,
@@ -50,6 +189,18 @@ fn build_prompt_from_window(
         std::env::var("MODEL_CHAT_TEMPLATE").unwrap_or_else(|_| "harmony".to_string());
 
     let template = ChatTemplate::from_str(&template_name).unwrap_or(ChatTemplate::Harmony); // Default to Harmony for GPT-OSS-20B
+
+    // 8.67.9: a whole ChatML conversation from the client (the OpenAI daemon) is
+    // rendered as the messages it holds, roles intact, and on its own.
+    if recent_context.is_empty() {
+        if let Some(messages) = client_held_conversation(prompt) {
+            tracing::debug!(
+                "🔧 Client sent a whole ChatML conversation ({} messages): rendered with its roles",
+                messages.len()
+            );
+            return format_messages_for_template(template, messages, thinking);
+        }
+    }
 
     // Build message list for template, stripping any pre-existing chat markers
     // This prevents double-formatting when SDK/client pre-formats messages
@@ -78,6 +229,16 @@ fn build_prompt_from_window(
     }
     messages.push(("user".to_string(), cleaned_prompt));
 
+    format_messages_for_template(template, messages, thinking)
+}
+
+/// Thinking injection and template formatting for a finished message list (the tail
+/// of [`build_prompt_from_window`], shared with the whole-conversation path, 8.67.9).
+fn format_messages_for_template(
+    template: ChatTemplate,
+    mut messages: Vec<(String, String)>,
+    thinking: Option<&str>,
+) -> String {
     // Inject thinking directive if specified (v8.17.0+)
     // Returns Some(level) when Harmony post-processing is needed
     // v8.22.3: Removed GLM-4 auto-/think injection — causes degenerate meta-reasoning
@@ -118,9 +279,9 @@ fn build_prompt_from_window(
     apply_chatml_thinking_prefill(&template, effective_mode.as_deref(), &mut formatted);
 
     tracing::debug!(
-        "🎨 Formatted prompt using {} template (context: {} messages, {} chars)",
+        "🎨 Formatted prompt using {} template ({} messages, {} chars)",
         template.as_str(),
-        recent_context.len(),
+        messages.len(),
         formatted.len()
     );
 
@@ -249,8 +410,17 @@ pub(crate) fn apply_chatml_thinking_prefill(
     effective_mode: Option<&str>,
     formatted: &mut String,
 ) {
-    if matches!(template, ChatTemplate::ChatML) && effective_mode == Some("disabled") {
-        formatted.push_str("<think>\n\n</think>\n\n");
+    if !matches!(template, ChatTemplate::ChatML) {
+        return;
+    }
+    match effective_mode {
+        Some("disabled") => formatted.push_str("<think>\n\n</think>\n\n"),
+        // 8.67.10: a host or caller that sets a thinking level gets the reply opened inside
+        // the think block, as the Qwen3.8 template does. Before, the reply started bare and
+        // the model now and then ended its turn at once, an empty reply (UK host, 1 Dec).
+        // With no level set nothing changes, so hosts that never opted in see no difference.
+        Some(_) => formatted.push_str(THINK_OPENER),
+        None => {}
     }
 }
 
