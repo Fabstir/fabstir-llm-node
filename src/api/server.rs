@@ -418,11 +418,33 @@ pub struct TurnInputs {
     /// nothing for the session. `None` when there is no session, or for an
     /// aside (it is answered without the stored conversation by design).
     pub held: Option<usize>,
+    /// HC1 (plan D7): the summary of the stored messages before the window,
+    /// put in front of the first user turn of the prompt. `None` = none.
+    pub summary: Option<String>,
+    /// HC1: how many stored messages `summary` stands for (0 without one).
+    pub summarised: usize,
+    /// HC1 (plan D11): a summary this turn needs and nobody has written yet.
+    /// The caller writes it ([`ApiServer::write_history_summary`]) and hands
+    /// the result to [`TurnInputs::with_written_summary`]; a caller that
+    /// does not simply runs the turn without one.
+    pub pending_summary: Option<crate::api::history_compaction::PendingSummary>,
 }
 
 impl TurnInputs {
     /// How many of the `held` messages are in the model's input: always the
     /// most recent ones, in one unbroken run. `None` exactly when `held` is.
+    /// The turn after its pending summary was written (`Some`) or could not
+    /// be (`None`): the window is the same either way.
+    pub fn with_written_summary(mut self, written: Option<String>) -> Self {
+        if let Some(pending) = self.pending_summary.take() {
+            if written.is_some() {
+                self.summarised = pending.to;
+                self.summary = written;
+            }
+        }
+        self
+    }
+
     pub fn used(&self) -> Option<usize> {
         self.held.map(|_| {
             if self.windowed {
@@ -499,6 +521,8 @@ pub struct ApiServer {
     active_sessions_token: Option<String>,
     /// D21: images per chat message (`MAX_IMAGES_PER_MESSAGE`, default 8).
     max_images_per_message: usize,
+    /// HC1: `SESSION_HISTORY_COMPACTION` and its time limit.
+    history_compaction: crate::api::history_compaction::CompactionSettings,
     node_private_key: Option<[u8; 32]>,
     embedding_model_manager: Arc<RwLock<Option<Arc<crate::embeddings::EmbeddingModelManager>>>>,
     vision_model_manager: Arc<RwLock<Option<Arc<crate::vision::VisionModelManager>>>>,
@@ -646,6 +670,7 @@ impl ApiServer {
             session_key_store: Arc::new(SessionKeyStore::new()),
             active_sessions_token: None,
             max_images_per_message: crate::api::image_input::DEFAULT_MAX_IMAGES_PER_MESSAGE,
+            history_compaction: Default::default(),
             node_private_key: None,
             embedding_model_manager: Arc::new(RwLock::new(None)),
             vision_model_manager: Arc::new(RwLock::new(None)),
@@ -840,6 +865,8 @@ impl ApiServer {
             max_images_per_message: crate::api::image_input::max_images_per_message_from_env(
                 std::env::var("MAX_IMAGES_PER_MESSAGE").ok(),
             ),
+            // HC1: a value that is neither true nor false stops the node here
+            history_compaction: crate::api::history_compaction::CompactionSettings::from_env()?,
             active_sessions_token: active_sessions_token_from_env(
                 std::env::var("ACTIVE_SESSIONS_TOKEN").ok(),
             ),
@@ -1048,6 +1075,7 @@ impl ApiServer {
             session_key_store: self.session_key_store.clone(),
             active_sessions_token: self.active_sessions_token.clone(),
             max_images_per_message: self.max_images_per_message,
+            history_compaction: self.history_compaction,
             node_private_key: self.node_private_key,
             embedding_model_manager: self.embedding_model_manager.clone(),
             vision_model_manager: self.vision_model_manager.clone(),
@@ -1273,6 +1301,48 @@ impl ApiServer {
         reuse_alive: &Arc<std::sync::atomic::AtomicBool>,
         reserve_tokens: usize,
     ) -> TurnInputs {
+        self.session_turn_planned(
+            conn_id,
+            session_id,
+            job_id,
+            session_key,
+            adapter_free,
+            requested_model,
+            plaintext_prompt,
+            reuse_alive,
+            reserve_tokens,
+            None,
+        )
+        .await
+    }
+
+    /// [`session_turn`](Self::session_turn) with the client's per-prompt
+    /// history compaction switch (HC1, 8.68.0, plan D1 to D4 and D10).
+    ///
+    /// With `SESSION_HISTORY_COMPACTION` off, or `history_compaction:
+    /// Some(false)`, or a window under 8,192 tokens, this is 8.67.12's turn.
+    /// Otherwise room for a summary is kept free when the window is chosen,
+    /// and when stored messages are out of the window the turn carries the
+    /// stored summary of them, or a `pending_summary` for the caller to
+    /// write. Nothing slow happens here: the summary is never written in
+    /// this call, so the caller can tell the client first.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn session_turn_planned(
+        &self,
+        conn_id: &str,
+        session_id: Option<&str>,
+        job_id: Option<u64>,
+        session_key: Option<&[u8; 32]>,
+        adapter_free: bool,
+        requested_model: &str,
+        plaintext_prompt: &str,
+        reuse_alive: &Arc<std::sync::atomic::AtomicBool>,
+        reserve_tokens: usize,
+        history_compaction: Option<bool>,
+    ) -> TurnInputs {
+        // HC1 (plan D6): the summary's time limit runs from here, so a wait
+        // for the token counts behind another session's reply counts too
+        let turn_started = std::time::Instant::now();
         let plain = |held: Option<usize>| TurnInputs {
             latest: plaintext_prompt.to_string(),
             history: Vec::new(),
@@ -1280,14 +1350,24 @@ impl ApiServer {
             store_turn: true,
             windowed: false,
             held,
+            summary: None,
+            summarised: 0,
+            pending_summary: None,
         };
         let Some(sid) = session_id else {
             return plain(None);
         };
-        let (all, recent) = {
+        // HC1 (plan D2): the epoch and the summary come from the SAME
+        // snapshot as the messages, so a summary is only ever planned from,
+        // and stored against, the conversation this turn actually read.
+        let (all, recent, mut summary_state) = {
             let store = self.session_store.read().await;
             match store.get_session(sid).await {
-                Some(session) => (session.get_all_messages(), session.get_context_messages()),
+                Some(session) => (
+                    session.get_all_messages(),
+                    session.get_context_messages(),
+                    Some((session.history_epoch, session.history_summary.clone())),
+                ),
                 None => return plain(Some(0)),
             }
         };
@@ -1325,6 +1405,9 @@ impl ApiServer {
                 store_turn: false,
                 windowed: true,
                 held: Some(held_before),
+                summary: None,
+                summarised: 0,
+                pending_summary: None,
             };
         }
         // Extraction searches for the last stored reply, which both views end with.
@@ -1344,6 +1427,9 @@ impl ApiServer {
                     store_turn: true,
                     windowed: false,
                     held: Some(held_before),
+                    summary: None,
+                    summarised: 0,
+                    pending_summary: None,
                 }
             }
         };
@@ -1377,16 +1463,23 @@ impl ApiServer {
                     store_turn: false,
                     windowed: true,
                     held: None,
+                    summary: None,
+                    summarised: 0,
+                    pending_summary: None,
                 };
             }
             Some(turn) => {
                 if let Some(keep) = turn.keep_history.filter(|keep| *keep < all.len()) {
-                    let dropped = self
+                    let epoch_read = summary_state.as_ref().map_or(0, |(epoch, _)| *epoch);
+                    let (dropped, state_after) = self
                         .session_store
                         .read()
                         .await
-                        .truncate_session_history(sid, keep)
+                        .truncate_session_history_checked(sid, keep, epoch_read)
                         .await;
+                    // the state after this turn's own cut, or none when
+                    // somebody else removed messages meanwhile
+                    summary_state = state_after;
                     info!(
                         "📝 Multi-turn: the client went back; history cut from {} to {} messages ({} dropped)",
                         all.len(),
@@ -1404,6 +1497,7 @@ impl ApiServer {
         // behind a running generation, as the request itself would.
         let counted = {
             let engine = engine.clone();
+            let model_id = model_id.clone();
             let mut texts: Vec<String> = all.iter().map(|m| m.content.clone()).collect();
             texts.push(latest.clone());
             tokio::task::spawn_blocking(move || {
@@ -1425,6 +1519,9 @@ impl ApiServer {
                     store_turn: true,
                     windowed: false,
                     held: Some(all.len()),
+                    summary: None,
+                    summarised: 0,
+                    pending_summary: None,
                 };
             }
         };
@@ -1434,18 +1531,80 @@ impl ApiServer {
             .map(|(m, tokens)| (m.role == "user", *tokens))
             .collect();
         // `reserve_tokens`: room for text the handler adds in front of the
-        // message after this choice (web search results).
-        let start = stable_history_start(
-            &sized,
-            counts[all.len()] + reserve_tokens,
-            n_ctx,
-        );
+        // message after this choice (web search results). HC1 (plan D4): with
+        // compaction on for the turn, room for the summary as well, the same
+        // on every such turn so the start still only moves forward as the
+        // chat grows.
+        use crate::api::history_compaction as hc;
+        let compaction =
+            hc::compaction_applies(self.history_compaction.enabled, history_compaction, n_ctx);
+        let summary_reserve = if compaction {
+            hc::summary_reserve(n_ctx)
+        } else {
+            0
+        };
+        let latest_tokens = counts[all.len()] + reserve_tokens;
+        let start = stable_history_start(&sized, latest_tokens + summary_reserve, n_ctx);
+        // HC1 (plan D3): the summary of what is out of the window
+        let mut render_from = start;
+        let mut summary = None;
+        let mut summarised = 0;
+        let mut pending_summary = None;
+        if compaction {
+            if let Some((epoch, stored)) = summary_state {
+                let stored = stored.filter(|s| s.covers <= all.len());
+                match hc::plan_summary(stored.as_ref(), start) {
+                    hc::SummaryPlan::Without { render_from: from } => render_from = from,
+                    hc::SummaryPlan::Use {
+                        render_from: covers,
+                        text,
+                    } => {
+                        // a window begins at a user message (or is empty)
+                        render_from = (covers..all.len())
+                            .find(|i| all[*i].role == "user")
+                            .unwrap_or(all.len());
+                        summarised = covers;
+                        summary = Some(text);
+                    }
+                    hc::SummaryPlan::Write { from, to, previous }
+                        if hc::turn_can_fit(latest_tokens, summary_reserve, n_ctx) =>
+                    {
+                        pending_summary = Some(hc::PendingSummary {
+                            session_id: sid.to_string(),
+                            epoch,
+                            base: stored.as_ref().and_then(|s| s.base()),
+                            to,
+                            model_id: model_id.clone(),
+                            job: hc::SummaryJob {
+                                previous,
+                                messages: all[from..to].to_vec(),
+                                counts: counts[from..to].to_vec(),
+                                n_ctx,
+                                deadline: turn_started
+                                    .checked_add(Duration::from_secs(
+                                        self.history_compaction.max_secs,
+                                    ))
+                                    .unwrap_or(turn_started),
+                            },
+                        });
+                    }
+                    // the turn cannot run anyway: nothing is written for it
+                    hc::SummaryPlan::Write { .. } => {}
+                }
+            }
+        }
         info!(
-            "📝 Multi-turn: latest user message {} chars, {} of {} history messages from index {}",
+            "📝 Multi-turn: latest user message {} chars, {} of {} history messages from index {}, {} summarised{}",
             latest.len(),
-            all.len() - start,
+            all.len() - render_from,
             all.len(),
-            start
+            render_from,
+            summarised,
+            if pending_summary.is_some() {
+                ", a summary to write"
+            } else {
+                ""
+            }
         );
         // Reuse candidate? The job is the one the request will bill
         // (`request_job`), so a settlement of it releases this context.
@@ -1460,12 +1619,98 @@ impl ApiServer {
         );
         TurnInputs {
             latest,
-            history: all[start..].to_vec(),
+            history: all[render_from..].to_vec(),
             owner,
             store_turn: true,
             windowed: true,
             held: Some(all.len()),
+            summary,
+            summarised,
+            pending_summary,
         }
+    }
+
+    /// HC1 (plan D5, D6, D8): write the summary a turn is waiting for and
+    /// store it, or store the failure so it is not tried again until the
+    /// window moves on. `Some(text)` when it was written.
+    ///
+    /// Not billed, not proven, not published: the request goes to the engine
+    /// directly, never through `handle_streaming_request`, where tokens are
+    /// tracked and the prompt and reply are bound to the job's proof. Slow
+    /// (up to `SESSION_HISTORY_COMPACTION_MAX_SECS` from the start of the
+    /// turn); it never fails the turn.
+    pub async fn write_history_summary(
+        &self,
+        pending: crate::api::history_compaction::PendingSummary,
+    ) -> Option<String> {
+        use crate::api::history_compaction as hc;
+        let engine = self.engine.read().await.clone()?;
+        let summariser = crate::api::history_summariser::EngineSummariser::new(
+            engine,
+            pending.model_id.clone(),
+            pending.job.deadline,
+        );
+        let began = std::time::Instant::now();
+        let messages = pending.job.messages.len();
+        let (record, text) = match hc::write_summary(&summariser, &pending.job).await {
+            Ok(text) => {
+                info!(
+                    "[HC1] summary written: {} messages up to index {}, {} chars, {} ms",
+                    messages,
+                    pending.to,
+                    text.len(),
+                    began.elapsed().as_millis()
+                );
+                (
+                    hc::HistorySummary::written(pending.to, text.clone()),
+                    Some(text),
+                )
+            }
+            Err(e) => {
+                warn!(
+                    "[HC1] summary not written: {} messages up to index {}, {} ms: {}",
+                    messages,
+                    pending.to,
+                    began.elapsed().as_millis(),
+                    e
+                );
+                (
+                    hc::HistorySummary::failed(pending.base.clone(), pending.to),
+                    None,
+                )
+            }
+        };
+        let stored = self
+            .session_store
+            .read()
+            .await
+            .set_history_summary(&pending.session_id, pending.epoch, record)
+            .await;
+        if !stored {
+            info!("[HC1] summary not stored: the session's messages changed while it was written");
+        }
+        text
+    }
+
+    /// HC1 (plan D9): whether this host summarises long chats
+    /// (`SESSION_HISTORY_COMPACTION`). Advertised as
+    /// `capabilities.sessionHistoryCompaction` in `/v1/version`.
+    pub fn history_compaction_capability(&self) -> bool {
+        self.history_compaction.enabled
+    }
+
+    /// HC1 (8.68.1): the summary's time limit in seconds
+    /// (`SESSION_HISTORY_COMPACTION_MAX_SECS`), sent on the progress frame.
+    pub fn history_compaction_limit_secs(&self) -> u64 {
+        self.history_compaction.max_secs
+    }
+
+    #[doc(hidden)]
+    pub fn set_history_compaction_for_test(
+        &mut self,
+        settings: crate::api::history_compaction::CompactionSettings,
+    ) {
+        self.history_compaction = settings;
     }
 
     /// How many messages the session store holds for `session_id` (0 when it
@@ -3173,6 +3418,9 @@ pub fn version_body(server: &ApiServer) -> serde_json::Value {
     v["capabilities"] = serde_json::json!({
         "imageInput": server.image_input_capability(),
         "sessionContextReuse": server.session_context_reuse_capability(),
+        // HC1 (8.68.0): true when the host summarises a long chat's oldest
+        // messages instead of only dropping them.
+        "sessionHistoryCompaction": server.history_compaction_capability(),
     });
     v
 }
@@ -6190,8 +6438,11 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                 // D24 (8.67.6): on every host the whole stored history from a
                                                                 // stable start is handed over; with session context reuse on (and
                                                                 // a session key, a job and no adapter) also the reuse owner.
+                                                                // HC1 (8.68.0, plan D10): the client's per-prompt switch;
+                                                                // `false` = no summary for this turn, else the host's default.
+                                                                let history_compaction = crate::api::history_compaction::resolve_switch(&decrypted_json, &json_msg);
                                                                 let turn_inputs = server
-                                                                    .session_turn(
+                                                                    .session_turn_planned(
                                                                         connection_keys.conn_id(),
                                                                         current_session_id.as_deref(),
                                                                         job_id,
@@ -6208,8 +6459,30 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                         } else {
                                                                             0
                                                                         },
+                                                                        history_compaction,
                                                                     )
                                                                     .await;
+                                                                // HC1 (plan D11): a summary this turn needs is written here, not
+                                                                // in the planning call, so the client is told first: the work can
+                                                                // take up to SESSION_HISTORY_COMPACTION_MAX_SECS. It is not billed
+                                                                // (plan D8) and never fails the turn.
+                                                                let turn_inputs = match turn_inputs.pending_summary.clone() {
+                                                                    Some(pending) => {
+                                                                        let frame = crate::api::history_compaction::compaction_frame(current_session_id.as_deref(), json_msg.get("id"), server.history_compaction_limit_secs());
+                                                                        let client_there = crate::api::websocket::chat_write::send_chat_frame(&mut ws_sender, axum::extract::ws::Message::Text(frame.to_string()), crate::api::websocket::chat_write::chat_ws_write_timeout(), &mut liveness, None).await;
+                                                                        // a client that is gone gets no summary written for it
+                                                                        let written = if client_there {
+                                                                            server.write_history_summary(pending).await
+                                                                        } else {
+                                                                            None
+                                                                        };
+                                                                        liveness.touch();
+                                                                        turn_inputs.with_written_summary(written)
+                                                                    }
+                                                                    None => turn_inputs,
+                                                                };
+                                                                let history_summarised = turn_inputs.summarised;
+                                                                let turn_summary = turn_inputs.summary.clone();
                                                                 // D24: how much of the stored conversation the model sees this turn
                                                                 let history_view = turn_inputs.held.zip(turn_inputs.used());
                                                                 let history_windowed = turn_inputs.windowed;
@@ -6231,9 +6504,10 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                     // only such a connection has anything to release at close
                                                                     reuse_guard.mark_used();
                                                                 }
+                                                                // HC1 (plan D7): the summary rides in front of the window
                                                                 let conversation_context_json =
                                                                     serde_json::to_value(
-                                                                        &turn_history,
+                                                                        crate::api::history_compaction::context_with_summary(&turn_history, turn_summary.as_deref()),
                                                                     )
                                                                     .unwrap_or(json!([]));
 
@@ -6513,6 +6787,7 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                                                                 stream_end_msg["finish_reason"] = json!(&meta.finish_reason);
                                                                                                                 if let Some(ref cu) = meta.context_usage {
                                                                                                                     stream_end_msg["usage"] = stream_usage_json(cu, history_view);
+                                                                                                                    crate::api::history_compaction::add_summarised(&mut stream_end_msg["usage"], history_view, history_summarised);
                                                                                                                 }
                                                                                                             }
                                                                                                             crate::api::websocket::chat_write::send_chat_frame(&mut ws_sender, axum::extract::ws::Message::Text(stream_end_msg.to_string()), crate::api::websocket::chat_write::chat_ws_write_timeout(), &mut liveness, cancel_flag.as_deref()).await;

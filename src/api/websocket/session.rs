@@ -104,12 +104,28 @@ impl SessionChainInfo {
     }
 }
 
+/// HC1: the next history epoch. Unique in the process, never 0.
+fn next_history_epoch() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone)]
 pub struct WebSocketSession {
     pub id: String,
     pub chain_id: u64,
     pub config: SessionConfig,
     pub conversation_history: Vec<Message>,
+    /// HC1 (plan D2): the summary standing for `conversation_history[0..covers)`
+    /// in the model's input once those messages no longer fit the window. The
+    /// messages themselves stay. In memory only; leaves with the session.
+    pub history_summary: Option<crate::api::history_compaction::HistorySummary>,
+    /// HC1 (plan D2): a value no other session instance in this process has,
+    /// replaced whenever stored messages are removed. A summary is written
+    /// back only if this still equals what its turn read, so one written
+    /// while messages were cut, or for a session since rebuilt under the same
+    /// id, is never stored.
+    pub history_epoch: u64,
     pub created_at: Instant,
     pub last_activity: Instant,
     pub total_memory_used: usize,
@@ -158,6 +174,8 @@ impl WebSocketSession {
             chain_id,
             config,
             conversation_history: Vec::new(),
+            history_summary: None,
+            history_epoch: next_history_epoch(),
             created_at: Instant::now(),
             last_activity: Instant::now(),
             total_memory_used: 0,
@@ -287,6 +305,12 @@ impl WebSocketSession {
         }
         let dropped = self.conversation_history.len() - keep;
         self.conversation_history.truncate(keep);
+        // HC1: the messages a summary covers must all still be there
+        self.history_epoch = next_history_epoch();
+        self.history_summary = self
+            .history_summary
+            .take()
+            .and_then(|summary| summary.after_cut(keep));
         self.total_memory_used = self
             .conversation_history
             .iter()
@@ -298,6 +322,8 @@ impl WebSocketSession {
 
     pub fn clear(&mut self) {
         self.conversation_history.clear();
+        self.history_summary = None;
+        self.history_epoch = next_history_epoch();
         self.total_memory_used = 0;
         self.last_activity = Instant::now();
 

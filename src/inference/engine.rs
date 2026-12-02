@@ -92,6 +92,17 @@ pub(crate) fn clamp_max_tokens_to_context(
     requested.min(room)
 }
 
+/// The text every deadline error carries (HC1, plan D6).
+pub const DEADLINE_ERROR: &str = "deadline reached";
+
+/// An error once `deadline` has passed; `None` never fails.
+fn past_deadline(deadline: Option<Instant>) -> Result<()> {
+    match deadline {
+        Some(deadline) if Instant::now() >= deadline => Err(anyhow!(DEADLINE_ERROR)),
+        _ => Ok(()),
+    }
+}
+
 /// A generated token's text with the pending think opener put in front of it, once
 /// (8.67.11): the opener rides in the first token's frame so frames still equal tokens.
 pub fn with_opener(opener: &mut Option<&'static str>, text: String) -> String {
@@ -731,9 +742,41 @@ impl LlmEngine {
     /// token count is the WHOLE prompt whether or not part of it was reused.
     pub async fn run_inference_for_session(
         &self,
+        request: InferenceRequest,
+        adapter_path: Option<std::path::PathBuf>,
+        owner: Option<ReuseOwner>,
+    ) -> Result<InferenceResult> {
+        self.run_inference_inner(request, adapter_path, owner, None)
+            .await
+    }
+
+    /// One request that must end by `deadline` (HC1, plan D6: the request
+    /// that writes a chat's history summary, the only caller). No owner and
+    /// no adapter. Unlike the cancel flag, which is read between generated
+    /// tokens only, the deadline is also checked while waiting for the models
+    /// mutex and before each batch of the prompt read, so the call is bounded
+    /// whatever the engine is busy with. Past the deadline it returns an
+    /// error whose text holds [`DEADLINE_ERROR`], and nothing is kept.
+    ///
+    /// BLOCKING while it waits and runs: call it from a blocking thread.
+    pub async fn run_inference_until(
+        &self,
+        request: InferenceRequest,
+        deadline: Instant,
+    ) -> Result<InferenceResult> {
+        self.run_inference_inner(request, None, None, Some(deadline))
+            .await
+    }
+
+    /// The one inference path. `deadline` is `None` for every request except
+    /// [`run_inference_until`]'s, and with `None` this is the code before
+    /// 8.68.0 unchanged.
+    async fn run_inference_inner(
+        &self,
         mut request: InferenceRequest,
         adapter_path: Option<std::path::PathBuf>,
         owner: Option<ReuseOwner>,
+        deadline: Option<Instant>,
     ) -> Result<InferenceResult> {
         let start_time = Instant::now();
         let effective_owner = if self.tuning.session_context_reuse && adapter_path.is_none() {
@@ -760,7 +803,10 @@ impl LlmEngine {
             total_prompt_tokens,
             context_size,
         ) = {
-            let mut models = self.models.lock().unwrap();
+            let mut models = match deadline {
+                None => self.models.lock().unwrap(),
+                Some(deadline) => self.lock_models_until(deadline)?,
+            };
             let has_real_model = models.contains_key(&request.model_id);
 
             if !has_real_model {
@@ -1088,6 +1134,7 @@ impl LlmEngine {
                 }
                 let mut processed = range.start;
                 while processed < range.end {
+                    past_deadline(deadline)?;
                     batch.clear();
                     let chunk_end = (processed + self.config.batch_size).min(range.end);
                     for i in processed..chunk_end {
@@ -1186,6 +1233,7 @@ impl LlmEngine {
             let mut sampler_reset_done = false;
 
             while n_cur < prompt_tokens.len() + max_tokens {
+                past_deadline(deadline)?;
                 // Check cancellation flag between tokens
                 if let Some(ref flag) = request.cancel_flag {
                     if flag.load(Ordering::Acquire) {
@@ -1653,6 +1701,50 @@ impl LlmEngine {
     /// running generation is not idle.
     pub fn try_release_idle_session_contexts(&self, max_idle: Duration) -> usize {
         self.try_release_session_contexts_if(|_, idle| idle >= max_idle)
+    }
+
+    /// The models mutex, or an error at `deadline` (HC1, plan D6). The mutex
+    /// is not fair: behind a queue of ordinary requests this can lose every
+    /// time until the deadline, which then counts as a failure to write the
+    /// summary. A poisoned mutex is an error here, never a panic.
+    fn lock_models_until(
+        &self,
+        deadline: Instant,
+    ) -> Result<std::sync::MutexGuard<'_, HashMap<String, RealLlamaModel>>> {
+        loop {
+            past_deadline(Some(deadline))?;
+            match self.models.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(anyhow!("the models mutex is poisoned"));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    /// [`count_tokens_many`](Self::count_tokens_many) that gives up at
+    /// `deadline` instead of waiting behind a running generation for as long
+    /// as it takes (HC1, plan D6). BLOCKING until then.
+    pub fn count_tokens_many_until(
+        &self,
+        model_id: &str,
+        texts: &[&str],
+        deadline: Instant,
+    ) -> Result<Vec<usize>> {
+        let models = self.lock_models_until(deadline)?;
+        let model = models
+            .get(model_id)
+            .ok_or_else(|| anyhow!("Model {} is not loaded in memory", model_id))?;
+        Ok(texts
+            .iter()
+            .map(|text| {
+                let sanitized = sanitize_prompt_for_tokenizer(text);
+                tokenize_like_0_1_154(&model.model, &sanitized, false).len()
+            })
+            .collect())
     }
 
     /// Exact token counts of `texts` with the loaded model's tokenizer,

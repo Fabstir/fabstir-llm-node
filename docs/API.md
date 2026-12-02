@@ -274,6 +274,58 @@ GET /v1/version
 | `capabilities` | Object | Runtime host capabilities (v8.67.2+). A field absent here (older node) means unknown, not false |
 | `capabilities.imageInput` | Boolean | `true` only when this host has a vision path configured (a VLM sidecar client, `VLM_ENDPOINT` non-blank). It is a host property, not a model property: a text-only model can read images through the host's sidecar. When `false`, a chat message carrying images is refused with `IMAGE_INPUT_UNAVAILABLE` (see [Image input](#image-input-v8672)) |
 | `capabilities.sessionContextReuse` | Boolean | v8.67.4+. `true` exactly when this host has `LLAMA_SESSION_CONTEXT_REUSE` on (see [Session context reuse](#session-context-reuse-v8673)). A client must not send context-compaction prompts to such a host: the node keeps the conversation inside the context itself. `false` when the setting is off or no model engine is loaded |
+| `capabilities.sessionHistoryCompaction` | Boolean | v8.68.0+. `true` exactly when this host has `SESSION_HISTORY_COMPACTION` on (see [History compaction](#history-compaction-v8680)): once a chat no longer fits the model's window, the model's input starts with a summary of the oldest messages, written by the host. `false` when the setting is off. A client's own compaction stays off on every host that lists `session-conversation-history`, whatever this says |
+
+#### History compaction (v8.68.0+)
+
+A host setting, off by default: `SESSION_HISTORY_COMPACTION=true` (unset, empty or `false` leaves the node as it was in
+8.67.12; any other value stops the node at start). Every node from 8.68.0 lists the feature
+`session-history-compaction` in `GET /v1/version`; whether a host has it on is
+`capabilities.sessionHistoryCompaction`. It applies to encrypted WebSocket chats, the ones the host keeps the
+conversation for.
+
+- **What it does.** A host keeps a chat's whole stored conversation in the model's input while it fits (the window
+  rule of 8.67.6: nothing leaves until the prompt passes seven eighths of the context, then the oldest messages leave
+  in steps of half that). Without this setting the messages that leave are simply gone from the model's view. With it,
+  the host writes a summary of them and the model's input becomes: the summary, then the recent messages word for
+  word. The summary sits inside the first user turn of the prompt, between two label lines.
+- **When.** Once per step of the window, inside the turn that causes it: about every half window of new conversation
+  (57,000 tokens on a 131,072 token host). Between steps the same summary is used and nothing is written. At the
+  next step the old summary and the messages that left since are summarised together.
+- **Cost.** The summary's tokens are not billed, are not part of the job's proof and are not published in
+  checkpoints. `prompt_tokens` in the usage report includes the summary, as it includes all history; prompt tokens
+  are never billed. Room for the summary (context / 64 tokens, between 256 and 2,048, plus 64) is kept free when the
+  window is chosen, so a chat reaches its first step that much sooner.
+- **The wait.** The turn that writes a summary starts later: the host reads the messages that left and writes the
+  summary before it reads the turn's own prompt. Before it starts it sends
+  `{"type":"history_compaction","state":"started","limit_secs":90,"session_id":"...","id":...}` (plain JSON, no
+  content), so a client can say so. There is no "done" frame: the first token is the sign. The work has a time limit,
+  `SESSION_HISTORY_COMPACTION_MAX_SECS` (default 90, between 10 and 600), counted from the moment the host starts
+  preparing the turn, so before the frame is sent. From 8.68.1 the frame carries that limit as `limit_secs`: the
+  summary is written or abandoned within `limit_secs` of the frame arriving, and the host then reads the turn's own
+  prompt. A client's first-token wait from the frame should be `limit_secs` plus its usual allowance for a turn's
+  read. On 8.68.0 the field is absent.
+- **If it cannot be written** (the time limit, an engine error, an empty reply), the turn runs without a summary,
+  exactly as in 8.67.12, and the host does not try again until the window moves on. A failed summary never fails a
+  turn.
+- **What a client is told.** `stream_end.usage.history_messages_summarised`: how many stored messages the summary in
+  this turn's input stands for. Present whenever `history_messages_held` is. `0` means no summary was used (the
+  setting is off, it was switched off for the prompt, nothing has left the window yet, or it could not be written).
+  `summarised + used <= held`; when a summary is in use the first `summarised` stored messages are summarised and the
+  last `used` are word for word, and the three add up.
+- **Attached documents.** A summary says what a document was and its key points; it does not keep its text. A
+  client should go on sending a document again when the message that carried it is not among the *used* ones.
+- **Going back.** The stored messages are kept; the summary is only how the model sees the old ones. When the client
+  goes back to before the summarised part, the summary is dropped; if the shorter conversation fits the window the
+  model sees the real messages again.
+- **Per-prompt switch.** A prompt may carry `history_compaction` (boolean; read from the encrypted payload first,
+  then from the outer message). `false`: no summary for this turn and no room kept for one, as on a host with the
+  setting off. `true` or absent: the host's setting. It cannot turn compaction on where the host has it off. The
+  host keeps no per-chat state for it: a client that has it off for a chat sends `false` on each prompt of that chat.
+- **Not covered.** A client that sends the whole conversation itself (8.67.9), an aside, the REST route and the
+  unencrypted WebSocket request: none of them uses the host's stored conversation.
+- **Restart.** The summary lives in memory with the conversation, leaves with it when the job settles, and is lost
+  with it at a restart (`history_messages_held: 0` in the next acknowledgement).
 
 #### Session context reuse (v8.67.3+)
 

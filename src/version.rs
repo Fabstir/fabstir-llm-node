@@ -3,25 +3,33 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.67.12-full-range-seed-2026-12-01";
+pub const VERSION: &str = "v8.68.1-compaction-limit-on-frame-2026-12-02";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.67.12";
+pub const VERSION_NUMBER: &str = "8.68.1";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
 
 /// Minor version number
-pub const VERSION_MINOR: u32 = 67;
+pub const VERSION_MINOR: u32 = 68;
 
 /// Patch version number
-pub const VERSION_PATCH: u32 = 12;
+pub const VERSION_PATCH: u32 = 1;
 
 /// Build date
-pub const BUILD_DATE: &str = "2026-12-01";
+pub const BUILD_DATE: &str = "2026-12-02";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.68.1: the history_compaction "started" frame carries limit_secs (SESSION_HISTORY_COMPACTION_MAX_SECS), so a
+    // client can size its first-token wait from the host's own limit (asked for by the SDK developer, sdk-core 1.39.44).
+    "compaction-limit-on-frame",
+    // v8.68.0 (HC1): this version can summarise a long chat on the host. With SESSION_HISTORY_COMPACTION=true the
+    // oldest messages that no longer fit the model's window are replaced in the model's input by a summary the
+    // host writes (not billed), followed by the recent messages word for word. The marker says the node knows the
+    // feature; whether a host has it on is capabilities.sessionHistoryCompaction in /v1/version.
+    "session-history-compaction",
     // v8.67.12: every unsigned 64-bit client seed is repeatable. Below 0xFFFFFFFF as before; at or above it mixed to
     // 32 bits, never to llama.cpp's "random" value. In 8.67.11 the low 32 bits were kept (found by the SDK review).
     "full-range-seed",
@@ -866,6 +874,10 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.68.1 - the summary's time limit on the progress frame (Dec 2, 2026); additive
+    "v8.68.1: additive on the wire. The {type:history_compaction, state:started} frame gains limit_secs, the host's SESSION_HISTORY_COMPACTION_MAX_SECS: the summary is written or abandoned within that many seconds of the frame arriving (the limit runs from before the frame), then the host reads the turn's own prompt. Nothing else changes. Marker: compaction-limit-on-frame.",
+    // v8.68.0 - summarising a long chat on the host (Dec 2, 2026); additive on the wire, off unless the host sets it
+    "v8.68.0: additive on the wire, and no change at all on a host without the new setting. New optional settings SESSION_HISTORY_COMPACTION (true = on; unset, empty or false = off = 8.67.12) and SESSION_HISTORY_COMPACTION_MAX_SECS (default 90, minimum 10). With it on, when an encrypted WebSocket chat's stored conversation no longer fits the model's window, the model's input starts with a summary of the messages that left, written by the host, then the recent messages word for word; before, the oldest messages left with nothing in their place. The summary's tokens are not billed, not part of a proof and not published; the stored messages are kept, and going back to before the summarised part gives the model the real messages again. A summary is written once per step of the window (about half the window of new conversation), inside the turn that causes it, within the time limit; if it cannot be written the turn runs as in 8.67.12. /v1/version gains capabilities.sessionHistoryCompaction. stream_end.usage gains history_messages_summarised (stored messages the summary in this turn's input stands for; 0 = none; present whenever history_messages_held is; summarised + used <= held). Before the host starts writing a summary it sends {type:history_compaction, state:started, session_id, id?}; the first token can follow up to the time limit later. A prompt may carry history_compaction:false (encrypted payload first, then the outer message) to have no summary for that turn; true or absent = the host's setting; it cannot turn it on where the host has it off. Marker: session-history-compaction.",
     // v8.67.12 - full-range client seeds (Dec 1, 2026); no wire change
     "v8.67.12: no wire change. A client seed of 4294967295 or more now gives a repeatable reply (it became random, or repeated a smaller seed's reply, in 8.67.11). Seeds below that behave exactly as in 8.67.11. A seeded request no longer uses session context reuse, so it repeats exactly; unseeded requests are unchanged",
     // v8.67.11 - think opener in the first token's frame (Dec 1, 2026); no wire change
@@ -1506,6 +1518,10 @@ mod tests {
         assert!(FEATURES.contains(&"full-range-seed"));
         assert!(FEATURES.contains(&"seeded-no-reuse"));
         assert!(VERSION_MINOR > 67 || VERSION_PATCH >= 12);
+        // v8.68.0
+        assert!(FEATURES.contains(&"session-history-compaction"));
+        // v8.68.1
+        assert!(FEATURES.contains(&"compaction-limit-on-frame"));
         // v8.67.5 UKH1 U13
         assert!(FEATURES.contains(&"full-read-rollback-points"));
         // v8.67.4 UKH1 U11
@@ -1755,15 +1771,15 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.67.12"));
-        assert!(version.contains("2026-12-01"));
+        assert!(version.contains("8.68.1"));
+        assert!(version.contains("2026-12-02"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.67.12-full-range-seed-2026-12-01");
-        assert_eq!(VERSION_NUMBER, "8.67.12");
-        assert_eq!(BUILD_DATE, "2026-12-01");
+        assert_eq!(VERSION, "v8.68.1-compaction-limit-on-frame-2026-12-02");
+        assert_eq!(VERSION_NUMBER, "8.68.1");
+        assert_eq!(BUILD_DATE, "2026-12-02");
     }
 
     #[test]

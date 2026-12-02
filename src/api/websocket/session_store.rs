@@ -310,6 +310,76 @@ impl SessionStore {
         }
     }
 
+    /// HC1 (plan D2): store the summary a turn has written, or its recorded
+    /// failure. Refused (false) when the session is gone, when messages have
+    /// been removed since the turn read it (`epoch_read` no longer current),
+    /// or when it would cover more messages than are stored: a summary
+    /// written during a cut must never land on different messages.
+    pub async fn set_history_summary(
+        &self,
+        session_id: &str,
+        epoch_read: u64,
+        summary: crate::api::history_compaction::HistorySummary,
+    ) -> bool {
+        let mut sessions = self.sessions.write().await;
+        match sessions.get_mut(session_id) {
+            Some(session)
+                if session.history_epoch == epoch_read
+                    && summary.covers <= session.conversation_history.len() =>
+            {
+                session.history_summary = Some(summary);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// [`truncate_session_history`](Self::truncate_session_history) for a
+    /// turn that also plans a summary (HC1, plan D2). The cut is made
+    /// whatever the epoch, as before. The second value is the session's epoch
+    /// and summary AFTER the cut, taken under the same lock, but only when
+    /// the epoch BEFORE the cut was `epoch_read`: `None` means somebody else
+    /// removed messages since the turn read the conversation, so what the
+    /// turn holds is not what is stored and it must not plan a summary.
+    pub async fn truncate_session_history_checked(
+        &self,
+        session_id: &str,
+        keep: usize,
+        epoch_read: u64,
+    ) -> (
+        usize,
+        Option<(u64, Option<crate::api::history_compaction::HistorySummary>)>,
+    ) {
+        let mut sessions = self.sessions.write().await;
+        match sessions.get_mut(session_id) {
+            Some(session) => {
+                let unchanged = session.history_epoch == epoch_read;
+                let dropped = session.truncate_history(keep);
+                if dropped > 0 {
+                    if let Some(persistence) = &self.persistence {
+                        let _ = persistence.save_session(session).await;
+                    }
+                }
+                let state =
+                    unchanged.then(|| (session.history_epoch, session.history_summary.clone()));
+                (dropped, state)
+            }
+            None => (0, None),
+        }
+    }
+
+    /// HC1: a session's history epoch and what it holds about its summary,
+    /// read together (after any cut the turn itself made).
+    pub async fn history_summary_state(
+        &self,
+        session_id: &str,
+    ) -> Option<(u64, Option<crate::api::history_compaction::HistorySummary>)> {
+        let sessions = self.sessions.read().await;
+        sessions
+            .get(session_id)
+            .map(|session| (session.history_epoch, session.history_summary.clone()))
+    }
+
     pub async fn clear_session(&mut self, session_id: &str) -> Result<()> {
         let mut sessions = self.sessions.write().await;
         if let Some(session) = sessions.get_mut(session_id) {

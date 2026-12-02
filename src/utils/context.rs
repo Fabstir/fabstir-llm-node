@@ -23,7 +23,7 @@ pub fn build_prompt_with_context(
         context
     };
 
-    build_prompt_from_window(recent_context, prompt, thinking)
+    build_prompt_from_window(recent_context, prompt, thinking, None)
 }
 
 /// Build the prompt from an ALREADY CHOSEN history window (UKH1 U10, plan
@@ -37,7 +37,14 @@ pub fn build_prompt_with_history_window(
     prompt: &str,
     thinking: Option<&str>,
 ) -> String {
-    build_prompt_from_window(window, prompt, thinking)
+    // HC1 (plan D7): a leading message of the reserved role is the summary
+    // of the stored messages before the window, put there by the server.
+    match window.split_first() {
+        Some((first, rest)) if first.role == HISTORY_SUMMARY_ROLE => {
+            build_prompt_from_window(rest, prompt, thinking, Some(&first.content))
+        }
+        _ => build_prompt_from_window(window, prompt, thinking, None),
+    }
 }
 
 /// How the Qwen ChatML template opens the model's reply when thinking is on: the
@@ -183,6 +190,7 @@ fn build_prompt_from_window(
     recent_context: &[Message],
     prompt: &str,
     thinking: Option<&str>,
+    history_summary: Option<&str>,
 ) -> String {
     // Get template from environment variable
     let template_name =
@@ -192,7 +200,7 @@ fn build_prompt_from_window(
 
     // 8.67.9: a whole ChatML conversation from the client (the OpenAI daemon) is
     // rendered as the messages it holds, roles intact, and on its own.
-    if recent_context.is_empty() {
+    if recent_context.is_empty() && history_summary.is_none() {
         if let Some(messages) = client_held_conversation(prompt) {
             tracing::debug!(
                 "🔧 Client sent a whole ChatML conversation ({} messages): rendered with its roles",
@@ -228,6 +236,14 @@ fn build_prompt_from_window(
         );
     }
     messages.push(("user".to_string(), cleaned_prompt));
+
+    // HC1 (plan D7): the summary goes in front of the first user turn, inside
+    // it. There always is one: the new message is a user turn.
+    if let Some(summary) = history_summary {
+        if let Some((_, content)) = messages.iter_mut().find(|(role, _)| role == "user") {
+            *content = merge_history_summary(&strip_chat_template_markers(summary), content);
+        }
+    }
 
     format_messages_for_template(template, messages, thinking)
 }
@@ -474,6 +490,29 @@ fn inject_qwen_reasoning(messages: &mut Vec<(String, String)>, thinking_mode: &s
         Some(system) => system.1 = format!("{}\n\n{}", instructions, system.1),
         None => messages.insert(0, ("system".to_string(), instructions.to_string())),
     }
+}
+
+/// The role of the leading context message that carries a history summary
+/// (HC1, plan D7). Only [`build_prompt_with_history_window`] gives it a
+/// meaning, and only as the FIRST message: the server puts it there itself,
+/// from its own store.
+pub const HISTORY_SUMMARY_ROLE: &str = "history_summary";
+
+/// A user message with the summary of the earlier conversation in front of
+/// it, inside the same turn (HC1, plan D7), so every template keeps its
+/// user / assistant alternation.
+pub fn merge_history_summary(summary: &str, user_text: &str) -> String {
+    format!(
+        "[Summary of the earlier part of this conversation. The full text no longer fits in the context, so the host summarised it.]\n{}\n[End of summary. The conversation continues below.]\n\n{}",
+        summary.trim(),
+        user_text
+    )
+}
+
+/// [`strip_chat_template_markers`] for the rest of the crate (HC1: the
+/// summariser's transcript and its reply).
+pub(crate) fn strip_markers(content: &str) -> String {
+    strip_chat_template_markers(content)
 }
 
 /// Strip chat template markers from content to prevent double-formatting

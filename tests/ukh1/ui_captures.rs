@@ -206,6 +206,16 @@ fn the_prompt_of_each_captured_turn_begins_the_prompt_of_the_next() {
         }
         let prompt = build_prompt_with_history_window(&history, &user, Some("high"));
         if let Some((before, reply)) = &previous {
+            // 8.67.10: with a thinking level set the prompt ends inside the
+            // think block it opened, and the reply as stored begins with that
+            // same opener (the engine sends it in front of the first token):
+            // it is in the prefix once, not twice.
+            let opener = fabstir_llm_node::utils::context::THINK_OPENER;
+            let reply = if before.ends_with(opener) {
+                reply.strip_prefix(opener).unwrap_or(reply)
+            } else {
+                reply
+            };
             assert!(
                 prompt.starts_with(&format!("{before}{reply}")),
                 "turn {} does not begin with the turn before it and its reply",
