@@ -32,6 +32,19 @@ pub fn resolve_seed(payload: &serde_json::Value, outer: &serde_json::Value) -> O
         .or_else(|| outer.get("seed").and_then(|v| v.as_u64()))
 }
 
+/// A turn's context reuse, unless the request carries a seed (8.67.12): reuse restores a
+/// cached state and decodes only the new tokens, which gives slightly different numbers
+/// from a full prefill, so a seeded request would not repeat its reply. Seeds ask for
+/// repeatability, so such a request is computed from scratch; the session's kept context
+/// is left as it was, as for an aside.
+pub fn reuse_unless_seeded<T>(owner: Option<T>, seed: Option<u64>) -> Option<T> {
+    if seed.is_some() {
+        None
+    } else {
+        owner
+    }
+}
+
 /// The two frames sent when a WebSocket inference request cannot be read (a field is
 /// missing or has the wrong type): the error, then the stream's end, both carrying the
 /// client's message id when it sent one. Before 8.67.8 such a request was dropped with

@@ -448,3 +448,25 @@ fn the_think_opener_rides_in_the_first_tokens_frame_once() {
     let mut none: Option<&'static str> = None;
     assert_eq!(with_opener(&mut none, "x".into()), "x");
 }
+
+#[test]
+fn every_client_seed_is_repeatable_and_none_becomes_random() {
+    use fabstir_llm_node::inference::sampler_seed;
+    // unchanged from 8.67.11 below the sentinel
+    assert_eq!(sampler_seed(Some(0)), 0);
+    assert_eq!(sampler_seed(Some(4_294_967_294)), 4_294_967_294);
+    // the sentinel itself and above: never random, repeatable, not a small seed's result
+    for s in [
+        4_294_967_295u64,
+        1 << 32,
+        (1 << 32) + 1,
+        u64::MAX,
+        9_007_199_254_740_991,
+    ] {
+        let got = sampler_seed(Some(s));
+        assert_ne!(got, u32::MAX, "seed {s} must not become random");
+        assert_eq!(got, sampler_seed(Some(s)), "seed {s} must repeat");
+    }
+    assert_ne!(sampler_seed(Some(1 << 32)), sampler_seed(Some(0)));
+    assert_ne!(sampler_seed(Some((1 << 32) + 1)), sampler_seed(Some(1)));
+}

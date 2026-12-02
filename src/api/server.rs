@@ -6220,6 +6220,13 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                     store_turn,
                                                                     ..
                                                                 } = turn_inputs;
+                                                                // 8.67.12: a request with a seed is computed from scratch: a reused
+                                                                // cache gives slightly different numbers, so the same seed would not
+                                                                // repeat its reply (seen with orchestrator 0.9.4 on the UK host).
+                                                                let reuse_owner = crate::api::handlers::reuse_unless_seeded(
+                                                                    reuse_owner,
+                                                                    crate::api::handlers::resolve_seed(&decrypted_json, &json_msg),
+                                                                );
                                                                 if reuse_owner.is_some() {
                                                                     // only such a connection has anything to release at close
                                                                     reuse_guard.mark_used();

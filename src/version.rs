@@ -3,10 +3,10 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.67.11-think-opener-one-frame-2026-12-01";
+pub const VERSION: &str = "v8.67.12-full-range-seed-2026-12-01";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.67.11";
+pub const VERSION_NUMBER: &str = "8.67.12";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
@@ -15,13 +15,20 @@ pub const VERSION_MAJOR: u32 = 8;
 pub const VERSION_MINOR: u32 = 67;
 
 /// Patch version number
-pub const VERSION_PATCH: u32 = 11;
+pub const VERSION_PATCH: u32 = 12;
 
 /// Build date
 pub const BUILD_DATE: &str = "2026-12-01";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.67.12: every unsigned 64-bit client seed is repeatable. Below 0xFFFFFFFF as before; at or above it mixed to
+    // 32 bits, never to llama.cpp's "random" value. In 8.67.11 the low 32 bits were kept (found by the SDK review).
+    "full-range-seed",
+    // v8.67.12: a request with a seed skips session context reuse and is computed from scratch, so the same seed
+    // and prompt repeat their reply; a reused cache gives slightly different numbers (seed 1234 three times after
+    // one unrelated request: three different replies).
+    "seeded-no-reuse",
     // v8.67.11: the think opener (8.67.10) is sent inside the first generated token's frame. In 8.67.10 it went out
     // as a frame of its own, and the server bills one token per streamed frame, so every reply on a host with a
     // thinking level was billed one token it never generated (found by the API check: 40-token limit, 41 billed).
@@ -859,6 +866,8 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.67.12 - full-range client seeds (Dec 1, 2026); no wire change
+    "v8.67.12: no wire change. A client seed of 4294967295 or more now gives a repeatable reply (it became random, or repeated a smaller seed's reply, in 8.67.11). Seeds below that behave exactly as in 8.67.11. A seeded request no longer uses session context reuse, so it repeats exactly; unseeded requests are unchanged",
     // v8.67.11 - think opener in the first token's frame (Dec 1, 2026); no wire change
     "v8.67.11: no wire change. The think opener now arrives at the front of the first streamed token's text instead of as a frame of its own; the streamed text is identical. Fixes 8.67.10 billing one extra token per reply. Also additive: an unsigned integer seed on a prompt (encrypted payload first, then the outer message; REST and the unencrypted request too) seeds the sampler; any other value is ignored",
     // v8.67.10 - template-exact Qwen rendering; random seed by default (Dec 1, 2026); no wire change
@@ -1493,7 +1502,10 @@ mod tests {
         // v8.67.11
         assert!(FEATURES.contains(&"think-opener-one-frame"));
         assert!(FEATURES.contains(&"client-seed"));
-        assert!(VERSION_MINOR > 67 || VERSION_PATCH >= 11);
+        // v8.67.12
+        assert!(FEATURES.contains(&"full-range-seed"));
+        assert!(FEATURES.contains(&"seeded-no-reuse"));
+        assert!(VERSION_MINOR > 67 || VERSION_PATCH >= 12);
         // v8.67.5 UKH1 U13
         assert!(FEATURES.contains(&"full-read-rollback-points"));
         // v8.67.4 UKH1 U11
@@ -1743,14 +1755,14 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.67.11"));
+        assert!(version.contains("8.67.12"));
         assert!(version.contains("2026-12-01"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.67.11-think-opener-one-frame-2026-12-01");
-        assert_eq!(VERSION_NUMBER, "8.67.11");
+        assert_eq!(VERSION, "v8.67.12-full-range-seed-2026-12-01");
+        assert_eq!(VERSION_NUMBER, "8.67.12");
         assert_eq!(BUILD_DATE, "2026-12-01");
     }
 

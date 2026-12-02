@@ -169,3 +169,11 @@ fn the_request_type_carries_an_optional_seed() {
         serde_json::from_value(json!({"model": "m", "prompt": "p"})).unwrap();
     assert_eq!(without.seed, None);
 }
+
+#[test]
+fn a_seeded_request_does_not_use_context_reuse() {
+    use fabstir_llm_node::api::handlers::reuse_unless_seeded;
+    assert_eq!(reuse_unless_seeded(Some("owner"), Some(1234)), None);
+    assert_eq!(reuse_unless_seeded(Some("owner"), None), Some("owner"));
+    assert_eq!(reuse_unless_seeded::<&str>(None, Some(1)), None);
+}

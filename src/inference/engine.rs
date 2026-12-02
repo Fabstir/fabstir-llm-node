@@ -106,11 +106,34 @@ pub fn with_opener(opener: &mut Option<&'static str>, text: String) -> String {
 /// 8.67.10 a request with no seed used 0, so the same prompt always produced the same
 /// reply: a retry or a Regenerate could not get a different answer, and a malformed tool
 /// call at a given step came back identically every time.
+///
+/// llama.cpp takes a 32-bit seed and reads 0xFFFFFFFF as "random". A client seed below
+/// that is used as it is (as in 8.67.11). From 8.67.12 a seed at or above it is mixed
+/// down to 32 bits (splitmix64) and never to 0xFFFFFFFF, so it stays repeatable and does
+/// not collide with the small seeds clients usually send; in 8.67.11 the low 32 bits were
+/// kept, so 0xFFFFFFFF itself became random and 2^32 + n repeated seed n.
 pub fn sampler_seed(seed: Option<u64>) -> u32 {
+    const RANDOM: u32 = u32::MAX; // LLAMA_DEFAULT_SEED
     match seed {
-        Some(s) => s as u32,
-        None => u32::MAX, // LLAMA_DEFAULT_SEED (0xFFFFFFFF): random
+        None => RANDOM,
+        Some(s) if s < u64::from(RANDOM) => s as u32,
+        Some(s) => {
+            let mixed = splitmix64(s) as u32;
+            if mixed == RANDOM {
+                RANDOM - 1
+            } else {
+                mixed
+            }
+        }
     }
+}
+
+/// The splitmix64 finaliser: a fixed, well-mixed 64-bit permutation.
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 /// v8.21.2: Normalize `<thought>` → `<think>` for consistent thinking tags.
