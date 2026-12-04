@@ -59,6 +59,7 @@ fn request(model_id: &str, prompt: String, max_tokens: usize) -> InferenceReques
         cancel_flag: None,
         token_sender: None,
         result_sender: None,
+        images: Vec::new(),
     }
 }
 
@@ -257,6 +258,7 @@ async fn flash_next_gate() {
             rope_freq_scale: 1.0,
             chat_template: Some(ChatTemplate::ChatML),
             encrypted: false,
+            mmproj: None,
         })
         .await
         .expect("model loads");

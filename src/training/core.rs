@@ -357,9 +357,10 @@ fn validate_against_template(
     let fail = |detail: String| Err(TrainReject::new(VALIDATION_FAILED, None, detail));
     if job.template_id != template.template_id {
         // Round-8 F-R8-2: these four are raw wire strings echoed at accept
-        // step 3, BEFORE the A.3 gates, so no funding has been verified. With
-        // no `max_message_size` set, `{:?}` on a 64 MiB String roughly doubles
-        // it — the amplifier `redact.rs`'s own docstring describes.
+        // step 3, BEFORE the A.3 gates, so no funding has been verified. A
+        // message may be up to WS_MAX_MESSAGE_BYTES (128 MiB by default since
+        // 8.69.0), and `{:?}` on a String that size roughly doubles it — the
+        // amplifier `redact.rs`'s own docstring describes.
         return fail(format!(
             "unknown templateId {:?}",
             crate::training::redact::echo(&job.template_id)

@@ -257,6 +257,7 @@ fn turn(pending: bool) -> TurnInputs {
                 deadline: std::time::Instant::now(),
             },
         }),
+        native: None,
     }
 }
 
@@ -299,7 +300,8 @@ fn the_encrypted_chat_path_plans_tells_writes_and_reports() {
         prod.find(needle).unwrap()
     };
     let switch = one("lethistory_compaction=crate::api::history_compaction::resolve_switch(&decrypted_json,&json_msg);");
-    let plan = one("WEB_SEARCH_RESERVE_TOKENS}else{0},history_compaction,).await;");
+    // NV3 (8.69.0): the planner also takes the turn's native images
+    let plan = one("WEB_SEARCH_RESERVE_TOKENS}else{0},history_compaction,native_new,).await");
     let frame = one("letframe=crate::api::history_compaction::compaction_frame(current_session_id.as_deref(),json_msg.get(\"id\"),server.history_compaction_limit_secs());");
     let write = one("server.write_history_summary(pending).await");
     let context = one("crate::api::history_compaction::context_with_summary(&turn_history,turn_summary.as_deref()),");

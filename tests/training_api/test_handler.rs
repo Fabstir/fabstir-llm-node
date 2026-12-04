@@ -286,8 +286,10 @@ async fn a3_reject_reason_flows_to_the_error_detail() {
 ///
 /// `serde` renders `Unexpected::Str` with NO truncation, so any wire member of
 /// the wrong JSON type came straight back. Measured at 200,066 bytes from a
-/// 200 KB input, and the socket sets no `max_message_size`, so the ceiling was
-/// tungstenite's 64 MiB default; the node then multiplied it through the
+/// 200 KB input, and the socket set no `max_message_size`, so the ceiling was
+/// tungstenite's 64 MiB default (since 8.69.0 `/v1/ws` sets it explicitly,
+/// WS_MAX_MESSAGE_BYTES, 128 MiB by default: a larger ceiling, which is why
+/// the bound on the echo matters more); the node then multiplied it through the
 /// format, the json, the encrypt and two hex encodes.
 ///
 /// This is the FIRST gate a malformed `train` hits: before both chain reads,

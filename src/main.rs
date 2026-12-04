@@ -384,6 +384,9 @@ async fn node_main() -> Result<()> {
     };
 
     let mut llm_engine = LlmEngine::new(engine_config).await?;
+    // NV2 (plan D1): the projector settings, kept for the MODEL_PATH load below.
+    let vision_settings = llama_tuning.vision.clone();
+    let mmproj_threads = llama_tuning.n_threads.unwrap_or(4);
     llm_engine.set_tuning(llama_tuning);
     println!("✅ Inference engine initialized");
 
@@ -644,6 +647,15 @@ async fn node_main() -> Result<()> {
         None => (model_path_buf, false),
     };
 
+    // NV5: a configured projector belongs to the MODEL_PATH model; when that
+    // model will not be loaded the projector would go unused, so refuse
+    if let Some(refusal) = fabstir_llm_node::api::native_turn::projector_unused_refusal(
+        vision_settings.mmproj_path.is_some(),
+        !disable_llm && load_path.exists(),
+    ) {
+        return Err(anyhow::anyhow!(refusal));
+    }
+
     if disable_llm {
         println!(
             "🚫 DISABLE_LLM set — skipping LLM model load (sidecar-only node; \
@@ -651,6 +663,25 @@ async fn node_main() -> Result<()> {
         );
     } else if load_path.exists() {
         println!("📦 Loading model: {}", load_path.display());
+        // NV2 (plan D1): the projector belongs to this model only. Its hash
+        // is checked first; a mismatch refuses the start.
+        let mmproj = match (&vision_settings.mmproj_path, &vision_settings.mmproj_sha256) {
+            (Some(path), Some(sha)) => {
+                fabstir_llm_node::inference::llama_settings::verify_mmproj_sha256(path, sha)?;
+                println!("🖼️  Vision projector hash verified: {}", path.display());
+                fabstir_llm_node::inference::MmprojConfig::from_settings(
+                    &vision_settings,
+                    mmproj_threads,
+                )
+            }
+            (Some(_), None) => {
+                return Err(anyhow::anyhow!(
+                    "LLAMA_MMPROJ_PATH is set without LLAMA_MMPROJ_SHA256; refusing to start"
+                ));
+            }
+            (None, _) => None,
+        };
+        let vision_required = mmproj.is_some();
         let model_config = ModelConfig {
             model_path: load_path,
             model_type: "llama".to_string(),
@@ -660,6 +691,7 @@ async fn node_main() -> Result<()> {
             rope_freq_scale: 1.0,
             chat_template: None, // Use model's default chat template
             encrypted,           // true iff the weights came from the attested decrypt above
+            mmproj,
         };
 
         // Pass semantic_model_id if validation was performed
@@ -689,6 +721,13 @@ async fn node_main() -> Result<()> {
                     a.release();
                     eprintln!("   Attested model failed to load: plaintext released, exiting.");
                     exit_refused().await;
+                }
+                if vision_required {
+                    // NV2 (plan D1): a host told to read images that cannot
+                    // is a misconfiguration, not a degraded mode.
+                    return Err(anyhow::anyhow!(
+                        "the model or its vision projector failed to load: {e}"
+                    ));
                 }
                 eprintln!("   The node will start but inference won't work.");
             }

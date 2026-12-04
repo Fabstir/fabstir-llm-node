@@ -14,6 +14,8 @@ pub const IMAGE_INPUT_UNAVAILABLE: &str = "IMAGE_INPUT_UNAVAILABLE";
 pub const IMAGE_INPUT_FAILED: &str = "IMAGE_INPUT_FAILED";
 /// More images on one message than `MAX_IMAGES_PER_MESSAGE` allows.
 pub const IMAGE_INPUT_TOO_MANY: &str = "IMAGE_INPUT_TOO_MANY";
+/// NV1: the host is busy reading other images; try again in a moment.
+pub const IMAGE_INPUT_BUSY: &str = "IMAGE_INPUT_BUSY";
 
 /// Images per message when `MAX_IMAGES_PER_MESSAGE` is unset (or not a whole
 /// number of at least 1).
@@ -38,6 +40,27 @@ pub enum ImageRefusal {
     Failed { unread: usize, images: usize },
     /// More than `max` images on one message.
     TooMany { images: usize, max: usize },
+    /// NV1 (D16): the message's images total `bytes` decoded, over `max`.
+    TooLargeTotal { bytes: usize, max: usize },
+    /// NV1 (D7): the chat already holds its budget of images.
+    SessionFull,
+    /// NV1 (D7): the host holds its budget of images for all chats.
+    HostFull,
+    /// NV1 (D13): this host reads images only on encrypted sessions.
+    NeedsEncryption { images: usize },
+    /// NV1 (D13): not in a session with a LoRA adapter.
+    NotForAdapter { images: usize },
+    /// NV1 (D1): the requested model cannot read images on this host.
+    NotForModel { images: usize },
+    /// NV1 (D3): no decode slot came free in time (other chats' images are
+    /// being read).
+    Busy,
+}
+
+/// Bytes as decimal megabytes with one decimal place (the SDK's 10 MB is
+/// 10,000,000 bytes).
+fn decimal_mb(bytes: usize) -> String {
+    format!("{:.1}", bytes as f64 / 1_000_000.0)
 }
 
 impl ImageRefusal {
@@ -45,7 +68,14 @@ impl ImageRefusal {
         match self {
             ImageRefusal::Unavailable { .. } => IMAGE_INPUT_UNAVAILABLE,
             ImageRefusal::Failed { .. } => IMAGE_INPUT_FAILED,
-            ImageRefusal::TooMany { .. } => IMAGE_INPUT_TOO_MANY,
+            ImageRefusal::TooMany { .. }
+            | ImageRefusal::TooLargeTotal { .. }
+            | ImageRefusal::SessionFull
+            | ImageRefusal::HostFull => IMAGE_INPUT_TOO_MANY,
+            ImageRefusal::NeedsEncryption { .. }
+            | ImageRefusal::NotForAdapter { .. }
+            | ImageRefusal::NotForModel { .. } => IMAGE_INPUT_UNAVAILABLE,
+            ImageRefusal::Busy => IMAGE_INPUT_BUSY,
         }
     }
 
@@ -66,6 +96,35 @@ impl ImageRefusal {
                 "This host reads at most {max} image(s) per message and {images} were attached. \
                  Nothing was billed. Send them over several messages."
             ),
+            ImageRefusal::TooLargeTotal { bytes, max } => format!(
+                "The images on this message total {} MB and this host reads at most {} MB of \
+                 images per message. Nothing was billed. Send fewer or smaller images.",
+                decimal_mb(*bytes),
+                decimal_mb(*max)
+            ),
+            ImageRefusal::SessionFull => "This chat already holds as many images as this host \
+                 keeps for one chat. Nothing was billed. Start a new chat to send more images."
+                .to_string(),
+            ImageRefusal::HostFull => "This host is holding its limit of images for all chats \
+                 right now. Nothing was billed. Try again later."
+                .to_string(),
+            ImageRefusal::NeedsEncryption { images } => format!(
+                "This host reads images ({images} attached) only on encrypted sessions. Nothing \
+                 was billed. Resend over an encrypted session, or without the images."
+            ),
+            ImageRefusal::NotForAdapter { images } => format!(
+                "This host does not read images ({images} attached) in a session with a LoRA \
+                 adapter. Nothing was billed. Resend without the images, or in a session \
+                 without an adapter."
+            ),
+            ImageRefusal::NotForModel { images } => format!(
+                "The requested model cannot read images ({images} attached) on this host. \
+                 Nothing was billed. Resend without the images, or choose the model this host \
+                 reads images with."
+            ),
+            ImageRefusal::Busy => "This host is busy reading other images. Nothing was billed. \
+                 Try again in a moment."
+                .to_string(),
         }
     }
 
@@ -195,4 +254,23 @@ pub fn refusal_before_sidecar(images: &[Value], max: usize) -> Option<ImageRefus
         .filter(|e| readable_image(e).is_none())
         .count();
     refusal_after_read(unread, images.len())
+}
+
+/// The refusal for an image the native intake could not take in (NV1, D3,
+/// D16). `images` is the number carried on the message. A total over the
+/// message cap is the size form of `IMAGE_INPUT_TOO_MANY`; anything else
+/// refuses the whole message as unreadable (fail closed). The intake stops at
+/// the first unreadable image, so `unread` is 1 (at least one).
+pub fn refusal_from_intake(
+    err: crate::api::native_vision::IntakeError,
+    images: usize,
+) -> ImageRefusal {
+    use crate::api::native_vision::IntakeError;
+    match err {
+        IntakeError::MessageTooLarge { bytes, max } => ImageRefusal::TooLargeTotal { bytes, max },
+        IntakeError::NotBase64
+        | IntakeError::UnsupportedFormat
+        | IntakeError::TooLarge { .. }
+        | IntakeError::Decode => ImageRefusal::Failed { unread: 1, images },
+    }
 }

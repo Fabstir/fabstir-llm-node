@@ -40,6 +40,7 @@ async fn reply(model: &str, template: ChatTemplate, gpu_layers: usize, question:
             rope_freq_scale: 1.0,
             chat_template: Some(template.clone()),
             encrypted: false,
+            mmproj: None,
         })
         .await
         .expect("model loads with 0.1.161");
@@ -62,6 +63,7 @@ async fn reply(model: &str, template: ChatTemplate, gpu_layers: usize, question:
             cancel_flag: None,
             token_sender: None,
             result_sender: None,
+            images: Vec::new(),
         })
         .await
         .expect("inference");

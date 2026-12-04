@@ -1,8 +1,17 @@
 // Copyright (c) 2025 Fabstir
 // SPDX-License-Identifier: BUSL-1.1
+use crate::api::native_vision::{
+    media_marker, part_adds_bos, split_at_markers, PreparedImage, PromptPart,
+};
 use crate::inference::session_reuse::{
-    plan_reuse, prefill_segments, push_snapshot, turn_boundaries, ReleaseWhich, ReuseOwner,
-    ReusePlan, ReuseStats, SnapshotBytes, MAX_SNAPSHOTS, MAX_SNAPSHOT_BYTES,
+    prefill_segments, push_snapshot, ReleaseWhich, ReuseOwner, ReusePlan, ReuseStats,
+    SnapshotBytes, MAX_SNAPSHOTS, MAX_SNAPSHOT_BYTES,
+};
+use crate::inference::vision_prompt::{
+    check_marker_count, check_prompt_fits, cut_position, decode_steps, group_from_chunks,
+    kept_context_is_consistent, plan_reuse_keys, pos_max_after_cut, snapshot_boundaries, ChunkInfo,
+    DecodeStep, GroupChunks, ImageGroup, ImageSize, LayoutPart, PositionMap, PromptKey,
+    PromptLayout,
 };
 use anyhow::{anyhow, Result};
 use futures::FutureExt;
@@ -13,6 +22,10 @@ use llama_cpp_2::{
     llama_backend::LlamaBackend,
     llama_batch::LlamaBatch,
     model::{params::LlamaModelParams, LlamaModel},
+    mtmd::{
+        MtmdBitmap, MtmdContext, MtmdContextParams, MtmdInputChunkType, MtmdInputChunks,
+        MtmdInputText,
+    },
     sampling::LlamaSampler,
     token::LlamaToken,
 };
@@ -20,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, RwLock};
@@ -101,6 +114,17 @@ fn past_deadline(deadline: Option<Instant>) -> Result<()> {
         Some(deadline) if Instant::now() >= deadline => Err(anyhow!(DEADLINE_ERROR)),
         _ => Ok(()),
     }
+}
+
+/// NV2 (plan D4): the cancel flag, read between the parts of a prompt with
+/// images. A cancel there ends the request as a cancel between generated
+/// tokens does (finish reason `cancelled`, no tokens), not as an error; the
+/// prompt is half read, so nothing is generated and the context is not kept.
+fn cancelled_between_parts(request: &InferenceRequest) -> bool {
+    request
+        .cancel_flag
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
 }
 
 /// A generated token's text with the pending think opener put in front of it, once
@@ -288,16 +312,22 @@ impl Drop for LiveContext {
     }
 }
 
-/// Token ids of a kept context, zeroised when dropped. (A request's own
-/// working copies of its prompt tokens are freed like the prompt text itself,
-/// not zeroised.)
-struct WipedTokens(Vec<LlamaToken>);
+/// The keys of a kept context (token ids, and image keys after NV2),
+/// zeroised when dropped. (A request's own working copies of its prompt keys
+/// are freed like the prompt text itself, not zeroised.)
+struct WipedKeys(Vec<PromptKey>);
 
-impl Drop for WipedTokens {
+impl Drop for WipedKeys {
     fn drop(&mut self) {
         use zeroize::Zeroize;
-        for t in self.0.iter_mut() {
-            t.0.zeroize();
+        for k in self.0.iter_mut() {
+            match k {
+                PromptKey::Text(t) => t.zeroize(),
+                PromptKey::Image(key, i) => {
+                    key.zeroize();
+                    i.zeroize();
+                }
+            }
         }
     }
 }
@@ -307,9 +337,16 @@ impl Drop for WipedTokens {
 /// token list and the snapshot bytes zeroise themselves, on every drop path.
 struct KeptContext {
     context: LiveContext,
-    /// Exactly the tokens the context has decoded, in order.
-    tokens: WipedTokens,
-    /// Turn-boundary snapshots (position, recurrent-state bytes), ascending.
+    /// Exactly the keys the context has decoded, in order (one per KV cell;
+    /// for a text-only chat, the token ids).
+    keys: WipedKeys,
+    /// The position of each key (NV2, plan D6): the identity for a text-only
+    /// chat.
+    map: PositionMap,
+    /// The image groups among the keys (none for a text-only chat).
+    groups: Vec<ImageGroup>,
+    /// Turn-boundary snapshots (KEY INDEX, recurrent-state bytes), ascending.
+    /// A cut at a snapshot goes to that key's POSITION in `map`.
     snapshots: Vec<(usize, SnapshotBytes)>,
     owner: ReuseOwner,
     n_ctx: usize,
@@ -340,15 +377,174 @@ fn new_static_context(
     Ok(unsafe { std::mem::transmute::<LlamaContext<'_>, LlamaContext<'static>>(context) })
 }
 
+/// Monotonic counter of the drops recorded below (test of the drop order,
+/// plan NV2 g06).
+static DROP_TICK: AtomicU64 = AtomicU64::new(0);
+static VISION_DROPPED_AT: AtomicU64 = AtomicU64::new(0);
+static MODEL_DROPPED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// The ticks at which a projector and a model were last dropped (0 = never).
+/// For the drop-order test only: a projector freed after its model would
+/// read freed memory.
+#[doc(hidden)]
+pub fn drop_order_ticks() -> (u64, u64) {
+    (
+        VISION_DROPPED_AT.load(Ordering::SeqCst),
+        MODEL_DROPPED_AT.load(Ordering::SeqCst),
+    )
+}
+
+fn note_drop(at: &AtomicU64) {
+    let tick = DROP_TICK.fetch_add(1, Ordering::SeqCst) + 1;
+    at.store(tick, Ordering::SeqCst);
+}
+
+/// The projector of a loaded model (NV2, plan D1, D2).
+struct VisionContext(MtmdContext);
+
+impl Drop for VisionContext {
+    fn drop(&mut self) {
+        // the MtmdContext is freed right after this, before any later field
+        note_drop(&VISION_DROPPED_AT);
+    }
+}
+
+/// Declared right before `model` in [`RealLlamaModel`]: its drop marks the
+/// moment the model is about to be freed.
+struct ModelDropMarker;
+
+impl Drop for ModelDropMarker {
+    fn drop(&mut self) {
+        note_drop(&MODEL_DROPPED_AT);
+    }
+}
+
 // Wrapper around the real LLama model
 struct RealLlamaModel {
     /// U10: the kept session context. FIRST field on purpose: Rust drops
     /// fields in declaration order, and the context must be freed before the
     /// backend and the model.
     kept: Option<KeptContext>,
+    /// NV2 (plan D2): the projector. AFTER `kept` and BEFORE `backend` and
+    /// `model` on purpose: `MtmdContext` holds a raw pointer into the model
+    /// (Rust does not stop it outliving it), so it must be freed after any
+    /// kept context and before the model it points into.
+    vision: Option<VisionContext>,
     backend: LlamaBackend,
+    _model_drop_marker: ModelDropMarker,
     model: LlamaModel,
     context_size: usize,
+}
+
+/// Turn a projector's tokenised chunks into plain data.
+fn chunk_infos(chunks: &MtmdInputChunks) -> Vec<ChunkInfo> {
+    (0..chunks.len())
+        .map(|i| match chunks.get(i) {
+            None => ChunkInfo::Other,
+            Some(c) => match c.chunk_type() {
+                MtmdInputChunkType::Text => ChunkInfo::Text(
+                    c.text_tokens()
+                        .map(|t| t.iter().map(|x| x.0).collect())
+                        .unwrap_or_default(),
+                ),
+                MtmdInputChunkType::Image => ChunkInfo::Image {
+                    n_tokens: c.n_tokens(),
+                    n_pos: c.n_positions().max(0) as usize,
+                },
+                _ => ChunkInfo::Other,
+            },
+        })
+        .collect()
+}
+
+/// One image as chunks (plan D4): the media marker alone tokenised with this
+/// one bitmap (`add_special: false`, so llama.cpp never adds BOS here and
+/// never merges two images), shape-checked: text, image, text.
+fn tokenize_image(
+    vision: &MtmdContext,
+    image: &PreparedImage,
+) -> Result<(MtmdInputChunks, GroupChunks)> {
+    let bitmap = MtmdBitmap::from_image_data(image.nx, image.ny, &image.rgb)
+        .map_err(|e| anyhow!("image bitmap could not be made: {e:?}"))?;
+    let chunks = vision
+        .tokenize(
+            MtmdInputText {
+                text: media_marker().to_string(),
+                add_special: false,
+                parse_special: true,
+            },
+            &[&bitmap],
+        )
+        .map_err(|e| anyhow!("image could not be tokenised: {e:?}"))?;
+    drop(bitmap);
+    let group = group_from_chunks(&chunk_infos(&chunks))?;
+    Ok((chunks, group))
+}
+
+/// A prompt with images as keys, positions and groups, plus each image's
+/// chunks in order (plan D4). Text parts are tokenised exactly as a text
+/// prompt is (`tokenize_like_0_1_154`), BOS only on a first text part.
+fn build_prompt_with_images(
+    model: &RealLlamaModel,
+    prompt: &str,
+    images: &[Arc<PreparedImage>],
+) -> Result<(PromptLayout, Vec<MtmdInputChunks>)> {
+    let parts = split_at_markers(prompt, media_marker());
+    let mut layout_parts = Vec::with_capacity(parts.len());
+    let mut image_chunks = Vec::with_capacity(images.len());
+    for (i, part) in parts.iter().enumerate() {
+        match part {
+            PromptPart::Text(text) => {
+                let ids = tokenize_like_0_1_154(&model.model, text, part_adds_bos(i, part))
+                    .iter()
+                    .map(|t| t.0)
+                    .collect();
+                layout_parts.push(LayoutPart::Text(ids));
+            }
+            PromptPart::Image(k) => {
+                let image = images
+                    .get(*k)
+                    .ok_or_else(|| anyhow!("image marker {k} has no image"))?;
+                let vision = model
+                    .vision
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("image input is not available for this model"))?;
+                let (chunks, group) = tokenize_image(&vision.0, image)?;
+                image_chunks.push(chunks);
+                layout_parts.push(LayoutPart::Image {
+                    key: *image.key,
+                    chunks: group,
+                });
+            }
+        }
+    }
+    let layout = PromptLayout::build(&layout_parts)?;
+    if layout.groups.len() != image_chunks.len() {
+        return Err(anyhow!("image groups and chunks disagree"));
+    }
+    Ok((layout, image_chunks))
+}
+
+/// Test hooks of the engine (plan NV2 g01, g04, g07). Off unless a test turns
+/// them on; never read on the text path except one relaxed atomic load.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct EngineTestProbe {
+    /// Send a text-only prompt through the image path (g01).
+    pub force_split: AtomicBool,
+    /// Record the first token's logits and each image evaluation (g04, g07).
+    pub capture: AtomicBool,
+    pub data: std::sync::Mutex<EngineProbeData>,
+}
+
+#[doc(hidden)]
+#[derive(Debug, Default, Clone)]
+pub struct EngineProbeData {
+    /// Logits of the first generated token of the last request.
+    pub first_logits: Option<Vec<f32>>,
+    /// For each image evaluated: the cells `eval_chunks` decoded and the
+    /// positions it advanced.
+    pub group_evals: Vec<ImageSize>,
 }
 
 #[derive(Debug, Clone)]
@@ -403,9 +599,39 @@ pub struct ModelConfig {
     /// verify-then-load TOCTOU warning below; the non-TEE fail-closed refusal is
     /// enforced upstream at decrypt time, so reaching here implies TEE was enabled.
     pub encrypted: bool,
+    /// NV2 (plan D1): the vision projector loaded with this model. `None`
+    /// everywhere except the `MODEL_PATH` model of a host that sets
+    /// `LLAMA_MMPROJ_PATH`.
+    pub mmproj: Option<MmprojConfig>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// The projector settings for [`ModelConfig::mmproj`] (plan D1, D14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MmprojConfig {
+    pub path: PathBuf,
+    pub gpu: bool,
+    pub image_min_tokens: u32,
+    pub image_max_tokens: u32,
+    pub n_threads: i32,
+}
+
+impl MmprojConfig {
+    /// From the parsed settings; `None` when no projector is configured.
+    pub fn from_settings(
+        v: &crate::inference::llama_settings::VisionSettings,
+        n_threads: i32,
+    ) -> Option<Self> {
+        v.mmproj_path.as_ref().map(|path| MmprojConfig {
+            path: path.clone(),
+            gpu: v.gpu,
+            image_min_tokens: v.image_min_tokens,
+            image_max_tokens: v.image_max_tokens,
+            n_threads,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct InferenceRequest {
     pub model_id: String,
     pub prompt: String,
@@ -433,6 +659,35 @@ pub struct InferenceRequest {
     /// Result sender — sends the complete InferenceResult after generation (for streaming metadata)
     #[serde(skip)]
     pub result_sender: Option<tokio::sync::oneshot::Sender<InferenceResult>>,
+    /// NV2 (plan D12): the images of the prompt, one per media marker, in
+    /// order. Empty = a text prompt, read exactly as before NV2. Never
+    /// serialised; `Debug` prints only the count.
+    #[serde(skip)]
+    pub images: Vec<Arc<PreparedImage>>,
+}
+
+impl std::fmt::Debug for InferenceRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InferenceRequest")
+            .field("model_id", &self.model_id)
+            .field("prompt", &self.prompt)
+            .field("max_tokens", &self.max_tokens)
+            .field("temperature", &self.temperature)
+            .field("top_p", &self.top_p)
+            .field("top_k", &self.top_k)
+            .field("repeat_penalty", &self.repeat_penalty)
+            .field("frequency_penalty", &self.frequency_penalty)
+            .field("presence_penalty", &self.presence_penalty)
+            .field("min_p", &self.min_p)
+            .field("seed", &self.seed)
+            .field("stop_sequences", &self.stop_sequences)
+            .field("stream", &self.stream)
+            .field("cancel_flag", &self.cancel_flag)
+            .field("token_sender", &self.token_sender)
+            .field("result_sender", &self.result_sender)
+            .field("images", &self.images.len())
+            .finish()
+    }
 }
 
 impl Clone for InferenceRequest {
@@ -454,6 +709,7 @@ impl Clone for InferenceRequest {
             cancel_flag: self.cancel_flag.clone(),
             token_sender: self.token_sender.clone(),
             result_sender: None, // oneshot::Sender is not cloneable
+            images: self.images.clone(),
         }
     }
 }
@@ -543,6 +799,11 @@ pub struct LlmEngine {
     context_sizes: Arc<std::sync::RwLock<HashMap<String, usize>>>,
     /// U10: set at an orderly stop. From then on no request keeps its context.
     reuse_stopping: Arc<std::sync::atomic::AtomicBool>,
+    /// NV2: the loaded models that have a projector, readable without the
+    /// models mutex.
+    vision_models: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
+    /// NV2 test hooks.
+    probe: Arc<EngineTestProbe>,
 }
 
 impl LlmEngine {
@@ -571,6 +832,8 @@ impl LlmEngine {
             reuse_stats: Arc::new(std::sync::Mutex::new(ReuseStats::default())),
             context_sizes: Arc::new(std::sync::RwLock::new(HashMap::new())),
             reuse_stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            vision_models: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
+            probe: Arc::new(EngineTestProbe::default()),
         })
     }
 
@@ -650,9 +913,48 @@ impl LlmEngine {
         drop(model_params);
         drop(cpu_override);
 
+        // NV2 (plan D1): the projector, right after its model. A projector
+        // that fails to load or cannot read images fails the load.
+        let vision = match config.mmproj.as_ref() {
+            None => None,
+            Some(mm) => {
+                let started = Instant::now();
+                let params = MtmdContextParams {
+                    use_gpu: mm.gpu,
+                    print_timings: false,
+                    n_threads: mm.n_threads,
+                    media_marker: std::ffi::CString::new(media_marker())
+                        .map_err(|_| anyhow!("the media marker has a NUL byte"))?,
+                    image_min_tokens: mm.image_min_tokens as i32,
+                    image_max_tokens: mm.image_max_tokens as i32,
+                };
+                let path = mm
+                    .path
+                    .to_str()
+                    .ok_or_else(|| anyhow!("the projector path is not UTF-8"))?;
+                let ctx = MtmdContext::init_from_file(path, &model, &params)
+                    .map_err(|e| anyhow!("Failed to load the vision projector {path}: {e:?}"))?;
+                if !ctx.support_vision() {
+                    drop(ctx);
+                    return Err(anyhow!("the projector {path} does not support image input"));
+                }
+                tracing::info!(
+                    "🖼️  vision projector loaded: gpu={}, image_tokens={}..{}, load_ms={}",
+                    mm.gpu,
+                    mm.image_min_tokens,
+                    mm.image_max_tokens,
+                    started.elapsed().as_millis()
+                );
+                Some(VisionContext(ctx))
+            }
+        };
+        let has_vision = vision.is_some();
+
         let real_model = RealLlamaModel {
             kept: None,
+            vision,
             backend,
+            _model_drop_marker: ModelDropMarker,
             model,
             context_size: config.context_size,
         };
@@ -666,6 +968,12 @@ impl LlmEngine {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(model_id.clone(), config.context_size);
+        if has_vision {
+            self.vision_models
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(model_id.clone());
+        }
 
         // Update status to ready
         if let Some(model) = self.model_info.write().await.get_mut(&model_id) {
@@ -790,6 +1098,16 @@ impl LlmEngine {
             return Err(anyhow!("Model not found: {}", request.model_id));
         }
 
+        // NV2 (plan D4, D12): one image per marker, and images only for a
+        // model with a projector, both before any engine work.
+        check_marker_count(&request.prompt, media_marker(), request.images.len())?;
+        if !request.images.is_empty() && !self.image_input_model(&request.model_id) {
+            return Err(anyhow!(
+                "image input is not available for model {}",
+                request.model_id
+            ));
+        }
+
         // Update metrics
         *self.inference_count.write().await += 1;
 
@@ -817,7 +1135,7 @@ impl LlmEngine {
             }
 
             // Create necessary data before borrowing the model
-            let (prompt_tokens, context_size, eos_token, stop_token_ids, turn_marker) = {
+            let (layout, image_chunks, context_size, eos_token, stop_token_ids, turn_marker) = {
                 let model = models
                     .get_mut(&request.model_id)
                     .ok_or_else(|| anyhow!("Model not found in storage"))?;
@@ -834,8 +1152,18 @@ impl LlmEngine {
                     );
                 }
 
-                // Tokenize the sanitized prompt
-                let tokens_list = tokenize_like_0_1_154(&model.model, &sanitized_prompt, true);
+                // Tokenize the sanitized prompt. NV2: a prompt with images
+                // is split at its markers (plan D4); a prompt without one is
+                // tokenised whole, exactly as before.
+                let split =
+                    !request.images.is_empty() || self.probe.force_split.load(Ordering::Relaxed);
+                let (layout, image_chunks) = if split {
+                    build_prompt_with_images(model, &sanitized_prompt, &request.images)?
+                } else {
+                    let tokens_list = tokenize_like_0_1_154(&model.model, &sanitized_prompt, true);
+                    let ids: Vec<i32> = tokens_list.iter().map(|t| t.0).collect();
+                    (PromptLayout::text_only(&ids), Vec::new())
+                };
 
                 let eos = model.model.vocab().eos();
 
@@ -889,19 +1217,29 @@ impl LlmEngine {
                     None
                 };
 
-                (tokens_list, model.context_size, eos, stop_ids, turn_marker)
+                (
+                    layout,
+                    image_chunks,
+                    model.context_size,
+                    eos,
+                    stop_ids,
+                    turn_marker,
+                )
             };
+            // NV2 (plan D5): cells, not positions, fill the context.
+            let prompt_cells = layout.cells();
+            if !layout.groups.is_empty() {
+                tracing::info!(
+                    "🖼️  prompt with images: images={}, cells={}, image_cells={}, end_position={}",
+                    layout.image_count(),
+                    prompt_cells,
+                    layout.image_cells(),
+                    layout.map.end()
+                );
+            }
 
             // Check for context overflow before creating context
-            if prompt_tokens.len() >= context_size {
-                let overflow = prompt_tokens.len() - context_size;
-                return Err(anyhow!(
-                    "Prompt ({} tokens) exceeds context window ({} tokens) by {} tokens",
-                    prompt_tokens.len(),
-                    context_size,
-                    overflow
-                ));
-            }
+            check_prompt_fits(&layout, context_size)?;
 
             // U10: take the kept context OUT of its slot and decide what it
             // is good for. From here to the store at the end it lives in
@@ -923,14 +1261,36 @@ impl LlmEngine {
                     // with no owner: displaced
                     self.bump_stats(|s| s.evicted += 1);
                     drop(kept);
-                } else if kept.context.kv_cache_seq_pos_max(0) != kept.tokens.0.len() as i32 - 1 {
+                } else if !kept_context_is_consistent(
+                    kept.context.kv_cache_seq_pos_max(0),
+                    &kept.map,
+                ) {
                     // the context does not hold what was recorded: no reuse
                     drop(kept);
                 } else {
-                    let kept_ids: Vec<i32> = kept.tokens.0.iter().map(|t| t.0).collect();
-                    let prompt_ids: Vec<i32> = prompt_tokens.iter().map(|t| t.0).collect();
+                    // snapshot points are key indices (NV2: a cut goes to
+                    // the key's position in the kept map)
                     let positions: Vec<usize> = kept.snapshots.iter().map(|(p, _)| *p).collect();
-                    match plan_reuse(&kept_ids, &positions, &prompt_ids) {
+                    let plan = plan_reuse_keys(
+                        &kept.keys.0,
+                        &kept.groups,
+                        &positions,
+                        &layout.keys,
+                        &layout.groups,
+                    );
+                    // the prompt must place the reused part where the kept
+                    // context has it (always so for text)
+                    let plan = match plan {
+                        ReusePlan::Continue { from }
+                        | ReusePlan::Restore { from, .. }
+                        | ReusePlan::Truncate { from }
+                            if layout.map.pos(from) != kept.map.pos(from) =>
+                        {
+                            ReusePlan::Fresh
+                        }
+                        other => other,
+                    };
+                    match plan {
                         ReusePlan::Fresh => drop(kept),
                         ReusePlan::Continue { from } => {
                             prefill_from = from;
@@ -950,12 +1310,11 @@ impl LlmEngine {
                                     LlamaStateSeqFlags::PARTIAL_ONLY,
                                 )
                             };
+                            let cut_at = cut_position(&kept.map, from);
                             let cut = restored
-                                && kept
-                                    .context
-                                    .kv_cache_seq_rm(0, Some(from as u32), None)
-                                    .is_ok()
-                                && kept.context.kv_cache_seq_pos_max(0) == from as i32 - 1;
+                                && kept.context.kv_cache_seq_rm(0, Some(cut_at), None).is_ok()
+                                && kept.context.kv_cache_seq_pos_max(0)
+                                    == pos_max_after_cut(&kept.map, from);
                             if cut {
                                 // (the token list is rebuilt from the prompt
                                 // when the context is stored again)
@@ -970,11 +1329,10 @@ impl LlmEngine {
                         ReusePlan::Truncate { from } => {
                             // A plain attention model can be cut back
                             // directly; a recurrent one refuses.
-                            let cut = kept
-                                .context
-                                .kv_cache_seq_rm(0, Some(from as u32), None)
-                                .is_ok()
-                                && kept.context.kv_cache_seq_pos_max(0) == from as i32 - 1;
+                            let cut_at = cut_position(&kept.map, from);
+                            let cut = kept.context.kv_cache_seq_rm(0, Some(cut_at), None).is_ok()
+                                && kept.context.kv_cache_seq_pos_max(0)
+                                    == pos_max_after_cut(&kept.map, from);
                             if cut {
                                 // (the token list is rebuilt from the prompt
                                 // when the context is stored again)
@@ -1096,7 +1454,7 @@ impl LlmEngine {
             // Process prompt tokens in chunks of batch_size (v8.15.4+)
             // Previously all tokens were added to a single batch, causing
             // InsufficientSpace errors when prompt exceeded batch_size.
-            let total_prompt_tokens = prompt_tokens.len();
+            let total_prompt_tokens = prompt_cells;
             // U10: with an owner the prefill starts after the reused part and
             // stops at each of the last reply starts in its range to take a
             // snapshot (D22k: every one of them, so a full read leaves the
@@ -1105,8 +1463,7 @@ impl LlmEngine {
             let (snapshot_at, prefill_ranges) = if effective_owner.is_some() {
                 let boundaries: Vec<usize> = turn_marker
                     .map(|marker| {
-                        let ids: Vec<i32> = prompt_tokens.iter().map(|t| t.0).collect();
-                        turn_boundaries(&ids, marker.0, MAX_SNAPSHOTS)
+                        snapshot_boundaries(&layout.keys, marker.0, &layout.groups, MAX_SNAPSHOTS)
                     })
                     .unwrap_or_default()
                     .into_iter()
@@ -1116,7 +1473,9 @@ impl LlmEngine {
             } else {
                 (Vec::new(), vec![0..total_prompt_tokens])
             };
-            for range in prefill_ranges {
+            // NV5: a cancel read between an image prompt's parts
+            let mut prompt_cancelled = false;
+            'prefill: for range in prefill_ranges {
                 if snapshot_at.contains(&range.start) {
                     let partial = LlamaStateSeqFlags::PARTIAL_ONLY;
                     let size = context.state_seq_get_size_ext(0, partial);
@@ -1132,26 +1491,94 @@ impl LlmEngine {
                         }
                     }
                 }
-                let mut processed = range.start;
-                while processed < range.end {
-                    past_deadline(deadline)?;
-                    batch.clear();
-                    let chunk_end = (processed + self.config.batch_size).min(range.end);
-                    for i in processed..chunk_end {
-                        let is_last = i == total_prompt_tokens - 1;
-                        batch
-                            .add(prompt_tokens[i], i as i32, &[0], is_last)
-                            .map_err(|e| anyhow!("Failed to add token to batch: {:?}", e))?;
+                // NV2 (plan D4): text in batches of at most n_batch, as
+                // before (with no image this is the loop before NV2, chunk
+                // for chunk), at the map's positions; each image whole
+                // through eval_chunks at its group's start position.
+                for step in decode_steps(range, &layout.groups, self.config.batch_size)? {
+                    match step {
+                        DecodeStep::Text(chunk) => {
+                            past_deadline(deadline)?;
+                            if !layout.groups.is_empty() && cancelled_between_parts(&request) {
+                                prompt_cancelled = true;
+                                break 'prefill;
+                            }
+                            batch.clear();
+                            for i in chunk.clone() {
+                                let is_last = i == total_prompt_tokens - 1;
+                                let token = layout
+                                    .text_token(i)
+                                    .ok_or_else(|| anyhow!("key {i} is not text"))?;
+                                batch
+                                    .add(LlamaToken::new(token), layout.map.pos(i), &[0], is_last)
+                                    .map_err(|e| {
+                                        anyhow!("Failed to add token to batch: {:?}", e)
+                                    })?;
+                            }
+                            context.decode(&mut batch).map_err(|e| {
+                                anyhow!(
+                                    "Decode failed at chunk {}/{}: {:?}",
+                                    chunk.start,
+                                    total_prompt_tokens,
+                                    e
+                                )
+                            })?;
+                        }
+                        DecodeStep::Group(gi) => {
+                            past_deadline(deadline)?;
+                            if cancelled_between_parts(&request) {
+                                prompt_cancelled = true;
+                                break 'prefill;
+                            }
+                            let group = &layout.groups[gi];
+                            let chunks = image_chunks
+                                .get(group.image)
+                                .ok_or_else(|| anyhow!("image {} has no chunks", group.image))?;
+                            let vision = model
+                                .vision
+                                .as_mut()
+                                .ok_or_else(|| anyhow!("image input is not available"))?;
+                            let n_past = layout.map.pos(group.first);
+                            let started = Instant::now();
+                            let new_past = chunks
+                                .eval_chunks(
+                                    &mut vision.0,
+                                    &mut context.context,
+                                    n_past,
+                                    0,
+                                    self.config.batch_size as i32,
+                                    false,
+                                )
+                                .map_err(|e| anyhow!("image evaluation failed: {e:?}"))?;
+                            let want = layout.map.pos(group.last) + 1;
+                            if new_past != want {
+                                return Err(anyhow!(
+                                    "image evaluation ended at position {new_past}, expected {want}"
+                                ));
+                            }
+                            if self.probe.capture.load(Ordering::Relaxed) {
+                                if let Ok(mut d) = self.probe.data.lock() {
+                                    d.group_evals.push(ImageSize {
+                                        n_tokens: chunks.total_tokens(),
+                                        n_pos: (new_past - n_past) as usize,
+                                    });
+                                }
+                            }
+                            tracing::info!(
+                                "🖼️  image evaluated: cells={}, positions={}, ms={}",
+                                group.last + 1 - group.first,
+                                new_past - n_past,
+                                started.elapsed().as_millis()
+                            );
+                        }
                     }
-                    context.decode(&mut batch).map_err(|e| {
-                        anyhow!(
-                            "Decode failed at chunk {}/{}: {:?}",
-                            processed,
-                            total_prompt_tokens,
-                            e
-                        )
-                    })?;
-                    processed = chunk_end;
+                }
+            }
+            if prompt_cancelled {
+                tracing::info!("🛑 Inference cancelled while reading the prompt");
+            } else if self.probe.capture.load(Ordering::Relaxed) {
+                if let Ok(mut d) = self.probe.data.lock() {
+                    d.first_logits = Some(context.get_logits().to_vec());
                 }
             }
 
@@ -1165,21 +1592,29 @@ impl LlmEngine {
             // billed every reply one token it never generated.
             let mut think_opener = crate::utils::context::prompt_opens_think_block(&request.prompt)
                 .then_some(crate::utils::context::THINK_OPENER);
-            let mut n_cur = prompt_tokens.len();
+            // NV2 (plan D5): `n_cur` counts CELLS (the limit and the counts);
+            // a generated token's POSITION is `n_cur + gen_pos_offset`, which
+            // is `n_cur` itself for a text prompt.
+            let mut n_cur = prompt_cells;
+            let gen_pos_offset = layout.map.end() - prompt_cells as i32;
             let max_tokens =
-                clamp_max_tokens_to_context(request.max_tokens, prompt_tokens.len(), context_size);
+                clamp_max_tokens_to_context(request.max_tokens, prompt_cells, context_size);
             if max_tokens < request.max_tokens {
                 tracing::warn!(
                     "✂️  max_tokens clamped {} -> {} to fit the context window ({} prompt tokens of {}); generation will end with finish_reason=length rather than failing mid-stream",
                     request.max_tokens,
                     max_tokens,
-                    prompt_tokens.len(),
+                    prompt_cells,
                     context_size
                 );
             }
             let mut consecutive_invalid_utf8: u32 = 0; // Track consecutive invalid UTF-8 bytes
             const MAX_CONSECUTIVE_INVALID: u32 = 10; // Break if stuck generating invalid bytes
-            let mut stop_reason = "loop_condition"; // v8.4.18: Track why we stopped
+            let mut stop_reason = if prompt_cancelled {
+                "cancelled"
+            } else {
+                "loop_condition" // v8.4.18: Track why we stopped
+            };
             let mut utf8_buf: Vec<u8> = Vec::new();
             let mut utf8_token_ids: Vec<i32> = Vec::new();
             // U10: every generated token that was decoded into the context
@@ -1189,10 +1624,10 @@ impl LlmEngine {
             let (_, _, _, penalty_last_n) = get_penalty_defaults();
             tracing::info!(
                 "🚀 Starting generation: prompt_tokens={}, max_tokens={}, context_size={}, limit={}, penalties(repeat={}, freq={}, pres={}, last_n={})",
-                prompt_tokens.len(),
+                prompt_cells,
                 max_tokens,
                 context_size,
-                prompt_tokens.len() + max_tokens,
+                prompt_cells + max_tokens,
                 request.repeat_penalty,
                 request.frequency_penalty,
                 request.presence_penalty,
@@ -1232,7 +1667,7 @@ impl LlmEngine {
             let mut sampler = LlamaSampler::chain_simple(samplers);
             let mut sampler_reset_done = false;
 
-            while n_cur < prompt_tokens.len() + max_tokens {
+            while n_cur < prompt_cells + max_tokens && !prompt_cancelled {
                 past_deadline(deadline)?;
                 // Check cancellation flag between tokens
                 if let Some(ref flag) = request.cancel_flag {
@@ -1240,7 +1675,7 @@ impl LlmEngine {
                         stop_reason = "cancelled";
                         tracing::info!(
                             "🛑 Inference cancelled after {} tokens",
-                            n_cur - prompt_tokens.len()
+                            n_cur - prompt_cells
                         );
                         break;
                     }
@@ -1248,7 +1683,7 @@ impl LlmEngine {
 
                 let new_token_id = sampler.sample(&context, -1);
 
-                let tokens_so_far = n_cur - prompt_tokens.len();
+                let tokens_so_far = n_cur - prompt_cells;
                 let is_special =
                     new_token_id == eos_token || stop_token_ids.contains(&new_token_id);
 
@@ -1296,7 +1731,7 @@ impl LlmEngine {
                                 sampler_reset_done = true;
                                 tracing::info!(
                                     "🔄 Sampler reset after thinking block (token {})",
-                                    n_cur.saturating_sub(prompt_tokens.len())
+                                    n_cur.saturating_sub(prompt_cells)
                                 );
                             }
 
@@ -1347,7 +1782,7 @@ impl LlmEngine {
                 // This prevents infinite loops on invalid UTF-8 tokens
                 batch.clear();
                 batch
-                    .add(new_token_id, n_cur as i32, &[0], true)
+                    .add(new_token_id, n_cur as i32 + gen_pos_offset, &[0], true)
                     .map_err(|e| anyhow!("Failed to add token: {:?}", e))?;
                 context
                     .decode(&mut batch)
@@ -1386,7 +1821,7 @@ impl LlmEngine {
                 }
             }
 
-            let tokens_generated = n_cur - prompt_tokens.len();
+            let tokens_generated = n_cur - prompt_cells;
             let generation_time = start_time.elapsed();
 
             tracing::info!(
@@ -1394,7 +1829,7 @@ impl LlmEngine {
                 tokens_generated,
                 output.len(),
                 n_cur,
-                prompt_tokens.len() + max_tokens,
+                prompt_cells + max_tokens,
                 stop_reason
             );
 
@@ -1403,7 +1838,8 @@ impl LlmEngine {
             // tokens it has decoded. Otherwise it drops (wiped) with this
             // block. A cancelled reply leaves the context consistent with the
             // recorded tokens, so it is kept too.
-            if let Some(owner) = effective_owner {
+            // NV5: a prompt cancelled part-read is never kept (dropped here)
+            if let Some(owner) = effective_owner.filter(|_| !prompt_cancelled) {
                 let snapshot_count = snapshots.len();
                 let snapshot_bytes: usize = snapshots.iter().map(|(_, b)| b.len()).sum();
                 let keep = owner.alive.load(Ordering::Acquire)
@@ -1428,11 +1864,18 @@ impl LlmEngine {
                     keep
                 );
                 if keep {
-                    let mut tokens = prompt_tokens.clone();
-                    tokens.extend(decoded_reply.iter().copied());
+                    let PromptLayout {
+                        mut keys,
+                        mut map,
+                        groups,
+                    } = layout;
+                    keys.extend(decoded_reply.iter().map(|t| PromptKey::Text(t.0)));
+                    map.push_running(decoded_reply.len());
                     let kept = KeptContext {
                         context,
-                        tokens: WipedTokens(tokens),
+                        keys: WipedKeys(keys),
+                        map,
+                        groups,
                         snapshots,
                         owner,
                         n_ctx: context_size,
@@ -1479,6 +1922,10 @@ impl LlmEngine {
             },
             token_info: token_info_list,
             was_cancelled: stop_reason == "cancelled",
+            // NV5: `prompt_tokens` counts context CELLS, image cells
+            // included. It is a usage report only: nothing is billed from
+            // it, and nothing may be (prompt input, images too, is never
+            // billed; only generated tokens are).
             context_usage: Some(ContextUsage {
                 prompt_tokens: total_prompt_tokens,
                 completion_tokens: tokens_generated,
@@ -1591,15 +2038,135 @@ impl LlmEngine {
                     self.bump_stats(|s| s.released += 1);
                     self.note_slot(None);
                 }
+                // NV2 (plan D2): then the projector, before the model it
+                // points into.
+                drop(model.vision.take());
                 drop(model);
             }
         }
+        self.vision_models
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(model_id);
         self.context_sizes
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(model_id);
         self.model_info.write().await.remove(model_id);
         Ok(())
+    }
+
+    // === NV2: native image input (plan D1, D5) ===
+
+    /// Whether `model_id` is loaded with a projector. Never takes the models
+    /// mutex.
+    pub fn image_input_model(&self, model_id: &str) -> bool {
+        self.vision_models
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(model_id)
+    }
+
+    /// Whether any loaded model has a projector.
+    pub fn image_input_any(&self) -> bool {
+        !self
+            .vision_models
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    /// The size of each image as the model will read it (plan D5): the
+    /// marker alone tokenised with the image (CPU preprocessing, no GPU),
+    /// under the models mutex. BLOCKING: waits for the mutex behind a running
+    /// generation for as long as it takes, as the text path's token count
+    /// does; call it from `spawn_blocking`.
+    pub fn measure_images(
+        &self,
+        model_id: &str,
+        images: &[Arc<PreparedImage>],
+    ) -> Result<Vec<ImageSize>> {
+        let models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        Self::measure_images_locked(&models, model_id, images, None)
+    }
+
+    /// [`measure_images`](Self::measure_images) that gives up at `deadline`.
+    pub fn measure_images_until(
+        &self,
+        model_id: &str,
+        images: &[Arc<PreparedImage>],
+        deadline: Instant,
+    ) -> Result<Vec<ImageSize>> {
+        let models = self.lock_models_until(deadline)?;
+        Self::measure_images_locked(&models, model_id, images, Some(deadline))
+    }
+
+    fn measure_images_locked(
+        models: &HashMap<String, RealLlamaModel>,
+        model_id: &str,
+        images: &[Arc<PreparedImage>],
+        deadline: Option<Instant>,
+    ) -> Result<Vec<ImageSize>> {
+        let model = models
+            .get(model_id)
+            .ok_or_else(|| anyhow!("Model {model_id} is not loaded in memory"))?;
+        let vision = model
+            .vision
+            .as_ref()
+            .ok_or_else(|| anyhow!("image input is not available for model {model_id}"))?;
+        let mut sizes = Vec::with_capacity(images.len());
+        for image in images {
+            past_deadline(deadline)?;
+            let (chunks, group) = tokenize_image(&vision.0, image)?;
+            let size = ImageSize {
+                n_tokens: chunks.total_tokens(),
+                n_pos: chunks.total_positions().max(0) as usize,
+            };
+            if size != group.size() {
+                return Err(anyhow!("image chunk totals disagree with the chunks"));
+            }
+            sizes.push(size);
+        }
+        Ok(sizes)
+    }
+
+    /// Test hook: hold the models mutex for `hold` (as a long generation
+    /// does). BLOCKING: call it from a thread of its own.
+    #[doc(hidden)]
+    pub fn hold_models_for_test(&self, hold: Duration) {
+        let _models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        std::thread::sleep(hold);
+    }
+
+    /// Test hooks (plan NV2 g01, g04, g07).
+    #[doc(hidden)]
+    pub fn test_probe(&self) -> &EngineTestProbe {
+        &self.probe
+    }
+
+    /// The keys a prompt is read as, through the image path (`split`) or
+    /// the text path. For the tests that compare the two (g01).
+    #[doc(hidden)]
+    pub fn prompt_keys_for_test(
+        &self,
+        model_id: &str,
+        prompt: &str,
+        images: &[Arc<PreparedImage>],
+        split: bool,
+    ) -> Result<Vec<PromptKey>> {
+        let models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        let model = models
+            .get(model_id)
+            .ok_or_else(|| anyhow!("Model {} is not loaded in memory", model_id))?;
+        let sanitized = sanitize_prompt_for_tokenizer(prompt);
+        if split {
+            Ok(build_prompt_with_images(model, &sanitized, images)?.0.keys)
+        } else {
+            Ok(tokenize_like_0_1_154(&model.model, &sanitized, true)
+                .iter()
+                .map(|t| PromptKey::Text(t.0))
+                .collect())
+        }
     }
 
     // === UKH1 U10: session context reuse (plan D22) ===
@@ -1613,7 +2180,7 @@ impl LlmEngine {
     fn note_slot(&self, kept: Option<&KeptContext>) {
         self.bump_stats(|s| {
             s.kept = kept.is_some();
-            s.kept_tokens = kept.map_or(0, |k| k.tokens.0.len());
+            s.kept_tokens = kept.map_or(0, |k| k.keys.0.len());
             s.snapshots = kept.map_or(0, |k| k.snapshots.len());
             s.snapshot_bytes = kept.map_or(0, |k| k.snapshot_bytes());
         });
@@ -1857,6 +2424,7 @@ impl LlmEngine {
             cancel_flag: None,
             token_sender: None,
             result_sender: None,
+            images: Vec::new(),
         }
     }
 
@@ -2277,6 +2845,7 @@ mod tests {
             cancel_flag: None,
             token_sender: None,
             result_sender: None,
+            images: Vec::new(),
         };
         assert_eq!(req.frequency_penalty, 0.1);
         assert_eq!(req.presence_penalty, 0.2);

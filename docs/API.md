@@ -272,7 +272,7 @@ GET /v1/version
 | `breaking_changes` | Array<String> | Notable changes from previous version |
 | `contentChecks` | Object | LTX content checks: mode, pinned bundle hash and breaker state (dynamic) |
 | `capabilities` | Object | Runtime host capabilities (v8.67.2+). A field absent here (older node) means unknown, not false |
-| `capabilities.imageInput` | Boolean | `true` only when this host has a vision path configured (a VLM sidecar client, `VLM_ENDPOINT` non-blank). It is a host property, not a model property: a text-only model can read images through the host's sidecar. When `false`, a chat message carrying images is refused with `IMAGE_INPUT_UNAVAILABLE` (see [Image input](#image-input-v8672)) |
+| `capabilities.imageInput` | Boolean | `true` only when this host has a vision path configured: a VLM sidecar client (`VLM_ENDPOINT` non-blank), or (v8.69.0+) a vision projector loaded with a model (`LLAMA_MMPROJ_PATH`, see [Native image input](#native-image-input-v8690)). It is a host property, not a model property: a text-only model can read images through the host's sidecar. When `false`, a chat message carrying images is refused with `IMAGE_INPUT_UNAVAILABLE` (see [Image input](#image-input-v8672)) |
 | `capabilities.sessionContextReuse` | Boolean | v8.67.4+. `true` exactly when this host has `LLAMA_SESSION_CONTEXT_REUSE` on (see [Session context reuse](#session-context-reuse-v8673)). A client must not send context-compaction prompts to such a host: the node keeps the conversation inside the context itself. `false` when the setting is off or no model engine is loaded |
 | `capabilities.sessionHistoryCompaction` | Boolean | v8.68.0+. `true` exactly when this host has `SESSION_HISTORY_COMPACTION` on (see [History compaction](#history-compaction-v8680)): once a chat no longer fits the model's window, the model's input starts with a summary of the oldest messages, written by the host. `false` when the setting is off. A client's own compaction stays off on every host that lists `session-conversation-history`, whatever this says |
 
@@ -326,6 +326,58 @@ conversation for.
   unencrypted WebSocket request: none of them uses the host's stored conversation.
 - **Restart.** The summary lives in memory with the conversation, leaves with it when the job settles, and is lost
   with it at a restart (`history_messages_held: 0` in the next acknowledgement).
+
+#### Native image input (v8.69.0+)
+
+A host setting, off by default: `LLAMA_MMPROJ_PATH` (with `LLAMA_MMPROJ_SHA256`, required; the node hashes the file at
+start and refuses to start on a mismatch). With it, the model at `MODEL_PATH` reads images attached to a chat message
+through its own vision projector: no VLM sidecar and no text description in between. `capabilities.imageInput` is
+`true`; every node from 8.69.0 lists the feature marker `native-image-input`. A host without the setting behaves as
+before (the VLM sidecar if `VLM_ENDPOINT` is set, else `IMAGE_INPUT_UNAVAILABLE`).
+
+- **Encrypted WebSocket chats only.** Images travel as today, `images: [{data, format}]` (base64) inside the encrypted
+  payload. The bytes decide the format (PNG, JPEG, WebP, GIF first frame); `format` is ignored. An image is decoded in
+  memory, never written to disk, and downscaled to what the model uses (`LLAMA_IMAGE_MAX_TOKENS` x 1,024 pixels).
+- **Later turns.** The images stay with their message while it is in the model's window (sent once; a follow-up can
+  ask about them). A regenerate of an image message (same text, no `images`) keeps its images (`images_carried`); an
+  edit does not; new images replace them. Past the chat's budget (`LLAMA_IMAGE_SESSION_MAX_BYTES`, default 128 MiB)
+  the host releases images of messages already out of the window, which then show the model
+  `[An image was attached here; the host no longer holds it.]`. Images leave memory with the session (cut, clear,
+  settlement). An aside reads its images and keeps none; a client-held conversation gets the new message's images only.
+- **Limits and refusals** (an `error` frame then `stream_end` with `tokens_used: 0`; nothing billed):
+
+| Case | Code |
+|---|---|
+| Images on the plaintext WebSocket of such a host | `IMAGE_INPUT_UNAVAILABLE` ("only on encrypted sessions") |
+| Images for another model than the one with the projector | `IMAGE_INPUT_UNAVAILABLE` |
+| Images in a session with a LoRA adapter | `IMAGE_INPUT_UNAVAILABLE` |
+| More than `MAX_IMAGES_PER_MESSAGE` (default 8) | `IMAGE_INPUT_TOO_MANY` |
+| More than `LLAMA_IMAGE_MESSAGE_MAX_BYTES` (default 40 MB, decimal) of decoded images on one message | `IMAGE_INPUT_TOO_MANY` (size form) |
+| An image that cannot be read | `IMAGE_INPUT_FAILED` (the whole message) |
+| The chat holds its budget of images (in-window images are never released) | `IMAGE_INPUT_TOO_MANY` (start a new chat) |
+| The host holds its budget (`LLAMA_IMAGE_HOST_MAX_BYTES`, default 1 GiB) | `IMAGE_INPUT_TOO_MANY` (try later) |
+| The host is busy reading other chats' images (no decode slot within 60 s; two images are decoded at once host-wide) | `IMAGE_INPUT_BUSY` ("This host is busy reading other images. Nothing was billed. Try again in a moment.") |
+
+  The checks run in that order: projector for the model, adapter, count, the message total, decoding.
+  `IMAGE_INPUT_BUSY` is new in this release; a client that does not know it shows it as any other error (the SDK
+  passes unknown codes through). A message whose images wait for the model behind another chat's reply is not
+  refused: it waits, as a text message does.
+- **Start-up.** A malformed `LLAMA_IMAGE_*` or `LLAMA_MMPROJ_*` setting (or `WS_MAX_MESSAGE_BYTES`) refuses the start
+  on every host, with or without a projector. So does `LLAMA_MMPROJ_PATH` when the node will not load the model at
+  `MODEL_PATH` (`DISABLE_LLM` set, or no file there): a configured projector is never silently unused.
+- **Transport.** From 8.69.0, on every host, `/v1/ws` accepts messages and frames up to `WS_MAX_MESSAGE_BYTES`
+  (default 128 MiB; before, 64 MiB per message and 16 MiB per frame, which closed the connection on about 6 MB of
+  images sent as base64 inside hex). A larger message still closes the connection.
+- **Billing.** Images are prompt input and are not billed; only generated reply tokens are, as before.
+  `stream_end.usage` of a turn whose prompt holds images gains `image_tokens` (context cells the images take, never
+  billed) and `images_carried` (images taken over by a regenerate); both absent otherwise. `vlm_tokens` never appears.
+- **Proof commitment.** A prompt with images commits (the same keyed HMAC as any prompt) the bytes:
+  `"fabstir-prompt-images-v1"`, the byte length of the text as u64 big-endian, the rendered prompt with each image
+  marker replaced by `<image>`, the image count as u32 big-endian, then the SHA-256 of each image's original bytes
+  (what the client sent, after base64 decoding), in render order (earlier messages' images first, then the new
+  message's; within a message, the order sent). A prompt with no image commits its text exactly as before.
+- **Privacy.** No image byte, hash, format or file name is logged, published in a checkpoint or written to disk;
+  the checkpoint's user text never carries an image or marker.
 
 #### Session context reuse (v8.67.3+)
 

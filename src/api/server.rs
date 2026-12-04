@@ -428,6 +428,9 @@ pub struct TurnInputs {
     /// the result to [`TurnInputs::with_written_summary`]; a caller that
     /// does not simply runs the turn without one.
     pub pending_summary: Option<crate::api::history_compaction::PendingSummary>,
+    /// NV3 (plan D7, D8): the turn's images, when the requested model has a
+    /// projector (`None` on every other host and model: today's turn).
+    pub native: Option<crate::api::native_turn::NativeTurn>,
 }
 
 impl TurnInputs {
@@ -523,6 +526,9 @@ pub struct ApiServer {
     max_images_per_message: usize,
     /// HC1: `SESSION_HISTORY_COMPACTION` and its time limit.
     history_compaction: crate::api::history_compaction::CompactionSettings,
+    /// NV3/NV4: native image input's limits, the host-wide count of held
+    /// image bytes, the decode permits and the `/v1/ws` size limit.
+    native_images: crate::api::native_turn::NativeImageHost,
     node_private_key: Option<[u8; 32]>,
     embedding_model_manager: Arc<RwLock<Option<Arc<crate::embeddings::EmbeddingModelManager>>>>,
     vision_model_manager: Arc<RwLock<Option<Arc<crate::vision::VisionModelManager>>>>,
@@ -671,6 +677,10 @@ impl ApiServer {
             active_sessions_token: None,
             max_images_per_message: crate::api::image_input::DEFAULT_MAX_IMAGES_PER_MESSAGE,
             history_compaction: Default::default(),
+            native_images: crate::api::native_turn::NativeImageHost::new(
+                &crate::inference::llama_settings::VisionSettings::default(),
+                crate::api::native_turn::DEFAULT_WS_MAX_MESSAGE_BYTES,
+            ),
             node_private_key: None,
             embedding_model_manager: Arc::new(RwLock::new(None)),
             vision_model_manager: Arc::new(RwLock::new(None)),
@@ -867,6 +877,16 @@ impl ApiServer {
             ),
             // HC1: a value that is neither true nor false stops the node here
             history_compaction: crate::api::history_compaction::CompactionSettings::from_env()?,
+            // NV3/NV4: malformed image limits or WS_MAX_MESSAGE_BYTES stop the node here
+            native_images: crate::api::native_turn::NativeImageHost::new(
+                &crate::inference::llama_settings::VisionSettings::from_lookup(&|k: &str| {
+                    std::env::var(k).ok()
+                })?,
+                crate::api::native_turn::ws_max_message_bytes_from_env(
+                    std::env::var("WS_MAX_MESSAGE_BYTES").ok().as_deref(),
+                )
+                .map_err(|e| anyhow::anyhow!(e))?,
+            ),
             active_sessions_token: active_sessions_token_from_env(
                 std::env::var("ACTIVE_SESSIONS_TOKEN").ok(),
             ),
@@ -1076,6 +1096,8 @@ impl ApiServer {
             active_sessions_token: self.active_sessions_token.clone(),
             max_images_per_message: self.max_images_per_message,
             history_compaction: self.history_compaction,
+            // shares the host-wide image count and the decode permits
+            native_images: self.native_images.clone(),
             node_private_key: self.node_private_key,
             embedding_model_manager: self.embedding_model_manager.clone(),
             vision_model_manager: self.vision_model_manager.clone(),
@@ -1340,6 +1362,55 @@ impl ApiServer {
         reserve_tokens: usize,
         history_compaction: Option<bool>,
     ) -> TurnInputs {
+        match self
+            .session_turn_native(
+                conn_id,
+                session_id,
+                job_id,
+                session_key,
+                adapter_free,
+                requested_model,
+                plaintext_prompt,
+                reuse_alive,
+                reserve_tokens,
+                history_compaction,
+                None,
+            )
+            .await
+        {
+            Ok(turn) => turn,
+            // never without images
+            Err(_) => unreachable!("a turn without native images is never refused"),
+        }
+    }
+
+    /// [`session_turn_planned`](Self::session_turn_planned) for a model with
+    /// a projector (NV3, plan D4, D7, D8, D9, D13). `new_images`: `None` =
+    /// today's turn exactly (every host and model without a projector);
+    /// `Some` = the new message's images, prepared and measured (possibly
+    /// none). Then the stored images in the window are rendered with their
+    /// messages, a regenerate carries the redone message's images over, the
+    /// window counts every image's recorded tokens, and the session's image
+    /// budget is checked (`SessionFull` refuses the turn, nothing billed).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn session_turn_native(
+        &self,
+        conn_id: &str,
+        session_id: Option<&str>,
+        job_id: Option<u64>,
+        session_key: Option<&[u8; 32]>,
+        adapter_free: bool,
+        requested_model: &str,
+        plaintext_prompt: &str,
+        reuse_alive: &Arc<std::sync::atomic::AtomicBool>,
+        reserve_tokens: usize,
+        history_compaction: Option<bool>,
+        new_images: Option<Vec<crate::api::native_vision::HeldImage>>,
+    ) -> Result<TurnInputs, crate::api::image_input::ImageRefusal> {
+        use crate::api::native_turn as nt;
+        let native_on = new_images.is_some();
+        let new_images = new_images.unwrap_or_default();
+        let new_has_images = !new_images.is_empty();
         // HC1 (plan D6): the summary's time limit runs from here, so a wait
         // for the token counts behind another session's reply counts too
         let turn_started = std::time::Instant::now();
@@ -1353,24 +1424,55 @@ impl ApiServer {
             summary: None,
             summarised: 0,
             pending_summary: None,
+            native: None,
+        };
+        // NV3 (plan D13): a turn whose prompt holds only the new message's
+        // images, its text cleaned as D4 says. Not native: unchanged.
+        let new_only = |mut turn: TurnInputs, holds: bool, epoch: u64| {
+            if native_on {
+                turn.latest = nt::clean_new_message(&turn.latest, new_has_images, holds);
+                turn.native = Some(nt::NativeTurn::new_only(
+                    &new_images,
+                    turn.store_turn,
+                    epoch,
+                ));
+            }
+            turn
         };
         let Some(sid) = session_id else {
-            return plain(None);
+            return Ok(new_only(plain(None), false, 0));
         };
         // HC1 (plan D2): the epoch and the summary come from the SAME
         // snapshot as the messages, so a summary is only ever planned from,
         // and stored against, the conversation this turn actually read.
-        let (all, recent, mut summary_state) = {
+        // NV3: the images too, from the same snapshot (shared, not copied),
+        // and (NV5) a failed regenerate's pending carry.
+        let (all, recent, mut summary_state, held_images, holds_images, pending_carry) = {
             let store = self.session_store.read().await;
             match store.get_session(sid).await {
-                Some(session) => (
-                    session.get_all_messages(),
-                    session.get_context_messages(),
-                    Some((session.history_epoch, session.history_summary.clone())),
-                ),
-                None => return plain(Some(0)),
+                Some(session) => {
+                    let holds = native_on && session.holds_images();
+                    (
+                        session.get_all_messages(),
+                        session.get_context_messages(),
+                        Some((session.history_epoch, session.history_summary.clone())),
+                        if native_on {
+                            session.history_images.clone()
+                        } else {
+                            Default::default()
+                        },
+                        holds,
+                        if native_on {
+                            session.pending_carry.clone()
+                        } else {
+                            None
+                        },
+                    )
+                }
+                None => return Ok(new_only(plain(Some(0)), false, 0)),
             }
         };
+        let epoch_at_read = summary_state.as_ref().map_or(0, |(epoch, _)| *epoch);
         let held_before = all.len();
         // 8.67.9: a client that sends the whole conversation itself (the OpenAI
         // daemon) gets it rendered alone: nothing stored is put in front of it,
@@ -1398,17 +1500,22 @@ impl ApiServer {
                 adapter_free,
                 reuse_alive,
             );
-            return TurnInputs {
-                latest: plaintext_prompt.to_string(),
-                history: Vec::new(),
-                owner,
-                store_turn: false,
-                windowed: true,
-                held: Some(held_before),
-                summary: None,
-                summarised: 0,
-                pending_summary: None,
-            };
+            return Ok(new_only(
+                TurnInputs {
+                    latest: plaintext_prompt.to_string(),
+                    history: Vec::new(),
+                    owner,
+                    store_turn: false,
+                    windowed: true,
+                    held: Some(held_before),
+                    summary: None,
+                    summarised: 0,
+                    pending_summary: None,
+                    native: None,
+                },
+                holds_images,
+                epoch_at_read,
+            ));
         }
         // Extraction searches for the last stored reply, which both views end with.
         let todays = |history: Vec<crate::job_processor::Message>| {
@@ -1430,21 +1537,27 @@ impl ApiServer {
                     summary: None,
                     summarised: 0,
                     pending_summary: None,
+                    native: None,
                 }
             }
         };
         let Some(engine) = self.engine.read().await.clone() else {
-            return todays(recent);
+            return Ok(new_only(todays(recent), holds_images, epoch_at_read));
         };
         let model_id = self.resolve_model_id(&engine, requested_model).await;
         let Some(n_ctx) = engine.model_context_size(&model_id) else {
-            return todays(recent);
+            return Ok(new_only(todays(recent), holds_images, epoch_at_read));
         };
         // Plan D22i: read the client's transcript against the stored
         // conversation. When the client has gone back (regenerate, edit,
         // branch) the stored history is cut to the point the transcript
         // still holds, so the stale turns are not sent to the model again.
         let mut all = all;
+        // NV3/NV5 (plan D4, D7): images carried over from the redone message,
+        // whether this turn cut, and whether the chat holds images after it
+        let mut carried_images: Option<Vec<crate::api::native_vision::HeldImage>> = None;
+        let mut cut_made = false;
+        let mut holds_after_cut = holds_images;
         let latest = match crate::utils::context::reconcile_transcript(plaintext_prompt, &all) {
             // Plan D22j: not a turn of the chat (the UI's context compaction
             // sends one). It carries its own material, so it is answered with
@@ -1456,30 +1569,54 @@ impl ApiServer {
                     turn.latest.len(),
                     all.len()
                 );
-                return TurnInputs {
-                    latest: turn.latest,
-                    history: Vec::new(),
-                    owner: None,
-                    store_turn: false,
-                    windowed: true,
-                    held: None,
-                    summary: None,
-                    summarised: 0,
-                    pending_summary: None,
-                };
+                // Plan D22j / NV3: an aside reads its own images, stores none
+                return Ok(new_only(
+                    TurnInputs {
+                        latest: turn.latest,
+                        history: Vec::new(),
+                        owner: None,
+                        store_turn: false,
+                        windowed: true,
+                        held: None,
+                        summary: None,
+                        summarised: 0,
+                        pending_summary: None,
+                        native: None,
+                    },
+                    holds_images,
+                    epoch_at_read,
+                ));
             }
             Some(turn) => {
                 if let Some(keep) = turn.keep_history.filter(|keep| *keep < all.len()) {
                     let epoch_read = summary_state.as_ref().map_or(0, |(epoch, _)| *epoch);
-                    let (dropped, state_after) = self
+                    // NV3/NV5 (plan D7): the carry is decided under the cut's
+                    // lock; a message with images of its own carries nothing
+                    let redo_text = (native_on && !new_has_images)
+                        .then(|| nt::clean_new_message(&turn.latest, true, true));
+                    let cut = self
                         .session_store
                         .read()
                         .await
-                        .truncate_session_history_checked(sid, keep, epoch_read)
+                        .truncate_session_history_checked_with_images(
+                            sid,
+                            keep,
+                            epoch_read,
+                            redo_text.as_deref(),
+                        )
                         .await;
+                    let dropped = cut.dropped;
                     // the state after this turn's own cut, or none when
                     // somebody else removed messages meanwhile
-                    summary_state = state_after;
+                    summary_state = cut.state;
+                    // NV3 (plan D7): the redone message's images, handed back
+                    // by the cut's own lock (only to a turn whose read is
+                    // still current); NV5: the strip follows the chat after it
+                    cut_made = true;
+                    if native_on {
+                        carried_images = cut.carried;
+                        holds_after_cut = cut.holds_images;
+                    }
                     info!(
                         "📝 Multi-turn: the client went back; history cut from {} to {} messages ({} dropped)",
                         all.len(),
@@ -1493,6 +1630,45 @@ impl ApiServer {
             None if all.is_empty() => plaintext_prompt.to_string(),
             None => extract_latest_user_message(plaintext_prompt, &all),
         };
+        // NV3 (plan D4, D7): the new message's text cleaned, and its images:
+        // its own, or on a regenerate the redone message's, carried over
+        let epoch_now = summary_state.as_ref().map_or(0, |(epoch, _)| *epoch);
+        let mut held_images = held_images;
+        let _ = held_images.split_off(&all.len());
+        let (latest, message_images, carried) = if native_on {
+            // NV5: the retry of a regenerate whose turn stored nothing takes
+            // the pending carry; any other message drops it (uncounted)
+            if !cut_made && pending_carry.is_some() {
+                carried_images = nt::carry_pending(
+                    pending_carry.as_ref(),
+                    all.len(),
+                    new_has_images,
+                    &nt::clean_new_message(&latest, true, true),
+                );
+                if carried_images.is_none() {
+                    self.session_store
+                        .read()
+                        .await
+                        .clear_pending_carry(sid)
+                        .await;
+                }
+            }
+            drop(pending_carry);
+            match carried_images {
+                Some(images) => {
+                    let n = images.len();
+                    (nt::clean_new_message(&latest, true, true), images, n)
+                }
+                None => (
+                    nt::clean_new_message(&latest, new_has_images, holds_after_cut),
+                    new_images.clone(),
+                    0,
+                ),
+            }
+        } else {
+            (latest, Vec::new(), 0)
+        };
+        let message_image_tokens: usize = message_images.iter().map(|h| h.size.n_tokens).sum();
         // Exact counts from the loaded model's tokenizer. Blocking: it waits
         // behind a running generation, as the request itself would.
         let counted = {
@@ -1512,7 +1688,7 @@ impl ApiServer {
                 warn!("[D24] token counts unavailable; this turn uses the last-10 rule");
                 // after a cut on going back the stored history is `all`
                 let tail = all.len().saturating_sub(20);
-                return TurnInputs {
+                let mut turn = TurnInputs {
                     latest,
                     history: all[tail..].to_vec(),
                     owner: None,
@@ -1522,14 +1698,20 @@ impl ApiServer {
                     summary: None,
                     summarised: 0,
                     pending_summary: None,
+                    native: None,
                 };
+                // NV3 (plan D13): the new message's images only
+                if native_on {
+                    let mut native = nt::NativeTurn::new_only(&message_images, true, epoch_now);
+                    native.carried = carried;
+                    turn.native = Some(native);
+                }
+                return Ok(turn);
             }
         };
-        let sized: Vec<(bool, usize)> = all
-            .iter()
-            .zip(counts.iter())
-            .map(|(m, tokens)| (m.role == "user", *tokens))
-            .collect();
+        // NV3 (plan D8): a message costs its text and the recorded tokens of
+        // every image it ever had, held or released
+        let sized = nt::message_costs(&all, &counts[..all.len()], &held_images);
         // `reserve_tokens`: room for text the handler adds in front of the
         // message after this choice (web search results). HC1 (plan D4): with
         // compaction on for the turn, room for the summary as well, the same
@@ -1543,7 +1725,7 @@ impl ApiServer {
         } else {
             0
         };
-        let latest_tokens = counts[all.len()] + reserve_tokens;
+        let latest_tokens = counts[all.len()] + reserve_tokens + message_image_tokens;
         let start = stable_history_start(&sized, latest_tokens + summary_reserve, n_ctx);
         // HC1 (plan D3): the summary of what is out of the window
         let mut render_from = start;
@@ -1577,7 +1759,12 @@ impl ApiServer {
                             model_id: model_id.clone(),
                             job: hc::SummaryJob {
                                 previous,
-                                messages: all[from..to].to_vec(),
+                                // NV3 (plan D9): an image is the word [Image]
+                                messages: if native_on {
+                                    nt::summary_messages(&all[from..to], from, &held_images)
+                                } else {
+                                    all[from..to].to_vec()
+                                },
                                 counts: counts[from..to].to_vec(),
                                 n_ctx,
                                 deadline: turn_started
@@ -1617,9 +1804,62 @@ impl ApiServer {
             adapter_free,
             reuse_alive,
         );
-        TurnInputs {
+        // NV3 (plan D7): new images must fit the chat's budget; held images
+        // of messages before the window go first, then the turn is refused
+        let native = if native_on {
+            if new_has_images && carried == 0 {
+                let new_bytes: usize = message_images.iter().map(|h| h.held_bytes()).sum();
+                let fits = self
+                    .session_store
+                    .read()
+                    .await
+                    .make_room_for_images(
+                        sid,
+                        render_from,
+                        new_bytes,
+                        self.native_images.session_max_bytes,
+                    )
+                    .await;
+                if !fits {
+                    info!(
+                        "[NV3] chat image budget full: {} image(s) refused",
+                        message_images.len()
+                    );
+                    return Err(crate::api::image_input::ImageRefusal::SessionFull);
+                }
+            }
+            let (window, mut pixels) =
+                nt::render_window(&all[render_from..], render_from, &held_images);
+            let window_tokens: usize = held_images
+                .range(render_from..)
+                .flat_map(|(_, v)| v.iter())
+                .filter(|h| h.is_held())
+                .map(|h| h.size.n_tokens)
+                .sum();
+            pixels.extend(message_images.iter().filter_map(|h| h.image().cloned()));
+            Some((
+                window,
+                nt::NativeTurn {
+                    prompt: nt::ImagePrompt {
+                        images: pixels,
+                        latest_images: message_images.len(),
+                    },
+                    carried,
+                    image_tokens: window_tokens + message_image_tokens,
+                    to_store: message_images,
+                    epoch_read: epoch_now,
+                },
+            ))
+        } else {
+            None
+        };
+        let (history, native) = match native {
+            Some((window, turn)) => (window, Some(turn)),
+            None => (all[render_from..].to_vec(), None),
+        };
+        Ok(TurnInputs {
             latest,
-            history: all[render_from..].to_vec(),
+            history,
             owner,
             store_turn: true,
             windowed: true,
@@ -1627,7 +1867,8 @@ impl ApiServer {
             summary,
             summarised,
             pending_summary,
-        }
+            native,
+        })
     }
 
     /// HC1 (plan D5, D6, D8): write the summary a turn is waiting for and
@@ -2273,10 +2514,227 @@ impl ApiServer {
     /// The same, for the synchronous `/v1/version` body. The lock is written
     /// only at start; while a writer holds it this reads false (fail closed).
     pub fn image_input_capability(&self) -> bool {
-        self.vision_model_manager
+        let sidecar = self
+            .vision_model_manager
             .try_read()
             .map(|g| g.as_ref().map_or(false, |m| m.has_vlm()))
-            .unwrap_or(false)
+            .unwrap_or(false);
+        // NV4 (plan D14): or a projector is loaded for a model
+        sidecar || self.native_image_host_now()
+    }
+
+    /// NV3 (plan D1): whether any model on this host reads images through
+    /// its own projector. Synchronous; false while the engine lock is held
+    /// for writing (only at start).
+    fn native_image_host_now(&self) -> bool {
+        !self.native_images.test_models.is_empty()
+            || self
+                .engine
+                .try_read()
+                .map(|g| g.as_ref().is_some_and(|e| e.image_input_any()))
+                .unwrap_or(false)
+    }
+
+    /// NV3 (plan D1, D13): whether this host reads chat images through a
+    /// model's own projector. When true, the VLM sidecar never reads chat
+    /// images (it keeps `/v1/ocr` and `/v1/describe-image`).
+    pub async fn native_image_host(&self) -> bool {
+        !self.native_images.test_models.is_empty()
+            || self
+                .engine
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|e| e.image_input_any())
+    }
+
+    /// NV3 (plan D1): whether the model a request names (resolved as the
+    /// request will be) has a projector.
+    pub async fn native_image_model(&self, requested_model: &str) -> bool {
+        if self.native_images.test_models.contains_key(requested_model) {
+            return true;
+        }
+        let engine = self.engine.read().await.clone();
+        match engine {
+            Some(engine) => {
+                let model_id = self.resolve_model_id(&engine, requested_model).await;
+                engine.image_input_model(&model_id)
+            }
+            None => {
+                (requested_model == "tiny-vicuna" || requested_model.is_empty())
+                    && self
+                        .native_images
+                        .test_models
+                        .contains_key(&*self.default_model_id.read().await)
+            }
+        }
+    }
+
+    /// NV3 (plan D3, D5, D16): take a message's images in for a model with a
+    /// projector. In order: a projector for this model, no adapter, the
+    /// count, the message total, the decode (in `spawn_blocking`, at most
+    /// two at a time host-wide, a slot within `DECODE_WAIT_SECS` or
+    /// `Busy`), the host cap, the measurement (in `spawn_blocking`, waiting
+    /// for the model as the text path does). Any refusal: nothing is billed,
+    /// nothing kept. Never bills (plan D10) and never logs an image's bytes,
+    /// digest, format or name.
+    pub async fn native_image_intake(
+        &self,
+        requested_model: &str,
+        entries: Vec<serde_json::Value>,
+        adapter_free: bool,
+    ) -> Result<Vec<crate::api::native_vision::HeldImage>, crate::api::image_input::ImageRefusal>
+    {
+        use crate::api::image_input::{refusal_from_intake, ImageRefusal};
+        let count = entries.len();
+        if let Some(refusal) = crate::api::native_turn::native_refusal_before_intake(
+            self.native_image_model(requested_model).await,
+            adapter_free,
+            count,
+            self.max_images_per_message,
+        ) {
+            return Err(refusal);
+        }
+        let unreadable = ImageRefusal::Failed {
+            unread: count,
+            images: count,
+        };
+        // NV5: a decode slot within a minute, or the message is refused as
+        // busy (nothing billed); never an open-ended wait
+        let permit = match tokio::time::timeout(
+            Duration::from_secs(crate::api::native_turn::DECODE_WAIT_SECS),
+            self.native_images.decode_permits.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => return Err(unreadable),
+            Err(_) => {
+                info!(
+                    "[NV3] no decode slot within {}s: {count} image(s) refused as busy",
+                    crate::api::native_turn::DECODE_WAIT_SECS
+                );
+                return Err(ImageRefusal::Busy);
+            }
+        };
+        let limits = self.native_images.limits.clone();
+        let began = std::time::Instant::now();
+        // the entries move to the decode thread (no copy of the base64)
+        let prepared = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            crate::api::native_vision::prepare_images(&entries, &limits)
+        })
+        .await
+        .map_err(|_| unreadable.clone())?
+        .map_err(|e| refusal_from_intake(e, count))?;
+        let mut counted = Vec::with_capacity(prepared.len());
+        for image in &prepared {
+            match self.native_images.host.try_reserve(image.rgb.len()) {
+                Some(bytes) => counted.push(bytes),
+                None => {
+                    info!("[NV3] host image budget full: {count} image(s) refused");
+                    return Err(ImageRefusal::HostFull);
+                }
+            }
+        }
+        let images: Vec<Arc<crate::api::native_vision::PreparedImage>> =
+            prepared.into_iter().map(Arc::new).collect();
+        let sizes = self
+            .measure_native_images(requested_model, &images)
+            .await
+            .map_err(|e| {
+                warn!("[NV3] {count} image(s) could not be measured: {e}");
+                unreadable.clone()
+            })?;
+        if sizes.len() != images.len() {
+            return Err(unreadable);
+        }
+        info!(
+            "[NV3] {} image(s) read: {:?} cells, {} ms",
+            images.len(),
+            sizes.iter().map(|s| s.n_tokens).collect::<Vec<_>>(),
+            began.elapsed().as_millis()
+        );
+        Ok(images
+            .into_iter()
+            .zip(sizes)
+            .zip(counted)
+            .map(|((image, size), bytes)| {
+                crate::api::native_vision::HeldImage::new(image, size, bytes)
+            })
+            .collect())
+    }
+
+    /// The size of each image as the model reads it (plan D5): through the
+    /// engine (blocking, so in `spawn_blocking`; it waits for the model as
+    /// the text path does), or the test seam's fixed size.
+    async fn measure_native_images(
+        &self,
+        requested_model: &str,
+        images: &[Arc<crate::api::native_vision::PreparedImage>],
+    ) -> anyhow::Result<Vec<crate::inference::vision_prompt::ImageSize>> {
+        if let Some(size) = self.native_images.test_models.get(requested_model) {
+            return Ok(vec![*size; images.len()]);
+        }
+        let engine = self
+            .engine
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("no engine"))?;
+        let model_id = self.resolve_model_id(&engine, requested_model).await;
+        if let Some(size) = self.native_images.test_models.get(&model_id) {
+            return Ok(vec![*size; images.len()]);
+        }
+        // NV5: waits for the model behind another chat's reply with no
+        // limit, as the text path's token count does (a busy host makes the
+        // image turn wait, never refuses a valid image)
+        let images = images.to_vec();
+        tokio::task::spawn_blocking(move || engine.measure_images(&model_id, &images))
+            .await
+            .map_err(|e| anyhow::anyhow!("measurement task failed: {e}"))?
+    }
+
+    /// Test seam (NV3/NV4): treat `model_id` as a model with a projector,
+    /// each image measured as `size`, without loading one.
+    #[doc(hidden)]
+    pub fn set_native_image_model_for_test(
+        &mut self,
+        model_id: &str,
+        size: crate::inference::vision_prompt::ImageSize,
+    ) {
+        self.native_images
+            .test_models
+            .insert(model_id.to_string(), size);
+    }
+
+    /// Test seam: the native image limits (per chat, per host, per message).
+    #[doc(hidden)]
+    pub fn set_native_image_limits_for_test(
+        &mut self,
+        session_max_bytes: usize,
+        host_max_bytes: usize,
+        message_max_bytes: usize,
+    ) {
+        self.native_images.session_max_bytes = session_max_bytes;
+        self.native_images.host = crate::api::native_vision::HostImageBytes::new(host_max_bytes);
+        self.native_images.limits.max_decoded_bytes = message_max_bytes;
+    }
+
+    /// Test seam: the host-wide decode permits (plan D3), to hold them.
+    #[doc(hidden)]
+    pub fn decode_permits_for_test(&self) -> Arc<tokio::sync::Semaphore> {
+        self.native_images.decode_permits.clone()
+    }
+
+    /// Bytes of image pixels held across the host (NV3, plan D7).
+    pub fn held_image_bytes(&self) -> usize {
+        self.native_images.host.held()
+    }
+
+    /// `/v1/ws`'s message and frame limit (plan D16).
+    pub fn ws_max_message_bytes(&self) -> usize {
+        self.native_images.ws_max_message_bytes
     }
 
     /// UKH1 U11: whether the loaded engine keeps a chat session's context
@@ -2546,6 +3004,7 @@ impl ApiServer {
             cancel_flag: None,
             token_sender: None,
             result_sender: None,
+            images: Vec::new(),
         };
 
         // Run inference with real model
@@ -2649,6 +3108,7 @@ impl ApiServer {
     /// `proof_session_key` (NP2, 8.67.0) is the requesting connection's
     /// symmetric session key, used only to derive the job's proof content key
     /// (`crypto::proof_content`); `None` on a connection without one.
+    #[allow(clippy::too_many_arguments)]
     pub async fn handle_streaming_request(
         &self,
         request: InferenceRequest,
@@ -2658,6 +3118,45 @@ impl ApiServer {
         history_windowed: bool,
         session_adapter: crate::training::serve::SessionAdapter,
         proof_session_key: Option<[u8; 32]>,
+    ) -> Result<
+        (
+            mpsc::Receiver<StreamingResponse>,
+            tokio::sync::oneshot::Receiver<crate::inference::InferenceResult>,
+        ),
+        ApiError,
+    > {
+        self.handle_streaming_request_with_images(
+            request,
+            client_ip,
+            cancel_flag,
+            reuse,
+            history_windowed,
+            session_adapter,
+            proof_session_key,
+            None,
+        )
+        .await
+    }
+
+    /// [`handle_streaming_request`](Self::handle_streaming_request) with the
+    /// turn's images (NV3/NV4, plan D4, D11, D12). `images: None` is today's
+    /// request exactly. With `Some`, `request.conversation_context` already
+    /// carries the markers of the history's images (`session_turn_native`)
+    /// and the new message's are rendered here; the marker count must equal
+    /// the image count before anything is committed or tracked; the proof
+    /// commits `native_vision::proof_bytes` (images' digests included); the
+    /// checkpoint text never carries a marker; nothing is billed for images.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_streaming_request_with_images(
+        &self,
+        request: InferenceRequest,
+        client_ip: String,
+        cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+        reuse: Option<crate::inference::session_reuse::ReuseOwner>,
+        history_windowed: bool,
+        session_adapter: crate::training::serve::SessionAdapter,
+        proof_session_key: Option<[u8; 32]>,
+        images: Option<crate::api::native_turn::ImagePrompt>,
     ) -> Result<
         (
             mpsc::Receiver<StreamingResponse>,
@@ -2805,8 +3304,16 @@ impl ApiServer {
         }
 
         // Build prompt with search context (if any) and conversation context
-        let prompt_with_search =
-            crate::utils::context::prompt_with_search_results(&request.prompt, &search_context);
+        // NV3 (plan D4): the new message's images go in front of its text
+        let prompt_with_search = match images.as_ref() {
+            Some(ip) => crate::utils::context::prompt_with_search_results(
+                &crate::api::native_turn::render_latest(&request.prompt, ip.latest_images),
+                &search_context,
+            ),
+            None => {
+                crate::utils::context::prompt_with_search_results(&request.prompt, &search_context)
+            }
+        };
         // Plans D22d and D24: when the caller has already chosen the history
         // window (`session_turn`), every message of it is rendered. Otherwise
         // the last-10 rule as before 8.67.3.
@@ -2836,22 +3343,53 @@ impl ApiServer {
         let job_id =
             crate::api::session_settled::request_job(request.job_id, request.session_id.as_deref());
 
+        // NV3 (plan D4): one marker per image, in order, or nothing goes further
+        if let Some(ip) = images.as_ref() {
+            if let Err(e) =
+                crate::api::native_turn::check_prompt_images(&full_prompt, ip.images.len())
+            {
+                error!("[NV3] {e}; the turn is not run");
+                return Err(ApiError::InternalError(
+                    "the prompt's images could not be put in order".to_string(),
+                ));
+            }
+        }
+
         // Phase 4 / NP2 (8.67.0): bind the prompt to the job's proof as a KEYED
         // commitment, keyed from this connection's session key when it has one
         // (the client can recompute it), else a random in-memory per-job key.
+        // NV4 (plan D11): a prompt with images commits their digests too.
         let checkpoint_manager = self.checkpoint_manager.read().await.clone();
         if let Some(jid) = job_id {
             if let Some(cm) = checkpoint_manager.as_ref() {
-                cm.set_prompt_content(jid, &full_prompt, proof_session_key.as_ref())
-                    .await;
+                match images.as_ref().filter(|ip| !ip.images.is_empty()) {
+                    Some(ip) => {
+                        let committed = crate::api::native_vision::proof_bytes(
+                            &full_prompt,
+                            crate::api::native_vision::media_marker(),
+                            &ip.digests(),
+                        );
+                        cm.set_prompt_content_bytes(jid, &committed, proof_session_key.as_ref())
+                            .await;
+                    }
+                    None => {
+                        cm.set_prompt_content(jid, &full_prompt, proof_session_key.as_ref())
+                            .await;
+                    }
+                }
             }
         }
 
         // Phase 3: Track user message for checkpoint publishing (v8.11.0)
         // Extract just the last user message from Harmony format (v8.12.0 - Bug fix)
+        // NV4 (plan D12): the user's text only, never a marker or an image
         if let Some(ref session_id) = request.session_id {
             if let Some(cm) = checkpoint_manager.as_ref() {
-                let user_content = crate::checkpoint::extract_last_user_message(&request.prompt);
+                let mut user_content =
+                    crate::checkpoint::extract_last_user_message(&request.prompt);
+                if images.is_some() {
+                    user_content = crate::api::native_vision::strip_media_marker(&user_content);
+                }
                 cm.track_conversation_message(session_id, "user", &user_content, false)
                     .await;
             }
@@ -2884,6 +3422,7 @@ impl ApiServer {
             cancel_flag,
             token_sender: None,
             result_sender: None,
+            images: images.map(|ip| ip.images).unwrap_or_default(),
         };
 
         // Run streaming inference with real model
@@ -4031,11 +4570,27 @@ where
         .is_ok()
 }
 
+/// The chat model a WebSocket message names (priority: the decrypted
+/// payload, then the outer message, then the default).
+fn requested_chat_model(
+    decrypted_json: &serde_json::Value,
+    json_msg: &serde_json::Value,
+) -> String {
+    decrypted_json
+        .get("model")
+        .and_then(|v| v.as_str())
+        .or_else(|| json_msg.get("model").and_then(|v| v.as_str()))
+        .unwrap_or("tiny-vicuna")
+        .to_string()
+}
+
 async fn websocket_handler(
     ws: WebSocketUpgrade,
     State(server): State<Arc<ApiServer>>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(|socket| handle_websocket(socket, server))
+    // NV4 (plan D16): explicit message and frame limits on every host
+    crate::api::native_turn::apply_ws_limits(ws, server.ws_max_message_bytes())
+        .on_upgrade(|socket| handle_websocket(socket, server))
 }
 
 /// FT1 D7: the SESSION_AUTH_DENIED refusal for a billed or GPU-bearing frame
@@ -6258,11 +6813,33 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                 // D21: images are read or the message is refused here, before
                                                                 // inference, with nothing billed.
                                                                 let mut vlm_tokens_used: u64 = 0;
-                                                                let carried_imgs = crate::api::image_input::carried_images(
+                                                                let mut carried_imgs = crate::api::image_input::carried_images(
                                                                     decrypted_json.get("images"),
                                                                 );
+                                                                // NV3 (plan D1, D3, D10, D16): a host whose model reads images
+                                                                // itself takes them in here (nothing billed, the sidecar never
+                                                                // called); `native_new` is `Some` only for a model with a projector.
+                                                                let mut native_new: Option<Vec<crate::api::native_vision::HeldImage>> = None;
+                                                                let native_host = server.native_image_host().await;
+                                                                if native_host {
+                                                                    let chat_model = requested_chat_model(&decrypted_json, &json_msg);
+                                                                    if !carried_imgs.is_empty() {
+                                                                        info!("Found {} image(s) in encrypted message, reading them with the model's own projector", carried_imgs.len());
+                                                                        match server.native_image_intake(&chat_model, std::mem::take(&mut carried_imgs), matches!(session_adapter, crate::training::serve::SessionAdapter::None)).await {
+                                                                            Ok(held) => native_new = Some(held),
+                                                                            Err(refusal) => {
+                                                                                if !send_image_refusal(&mut ws_sender, &refusal, current_session_id.as_deref(), json_msg.get("id")).await {
+                                                                                    break;
+                                                                                }
+                                                                                continue;
+                                                                            }
+                                                                        }
+                                                                    } else if server.native_image_model(&chat_model).await {
+                                                                        native_new = Some(Vec::new());
+                                                                    }
+                                                                }
                                                                 let plaintext_prompt =
-                                                                    if carried_imgs.is_empty() {
+                                                                    if carried_imgs.is_empty() || native_host {
                                                                         plaintext_prompt
                                                                     } else {
                                                                         info!("Found {} image(s) in encrypted message, routing to VLM sidecar", carried_imgs.len());
@@ -6328,18 +6905,7 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                 }
 
                                                                 // Extract model (priority: decrypted > outer message > default)
-                                                                let model = decrypted_json
-                                                                    .get("model")
-                                                                    .and_then(|v| v.as_str())
-                                                                    .or_else(|| {
-                                                                        json_msg
-                                                                            .get("model")
-                                                                            .and_then(|v| {
-                                                                                v.as_str()
-                                                                            })
-                                                                    })
-                                                                    .unwrap_or("tiny-vicuna")
-                                                                    .to_string();
+                                                                let model = requested_chat_model(&decrypted_json, &json_msg);
 
                                                                 // Extract max_tokens (priority: decrypted > outer message > default)
                                                                 let max_tokens =
@@ -6441,8 +7007,8 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                 // HC1 (8.68.0, plan D10): the client's per-prompt switch;
                                                                 // `false` = no summary for this turn, else the host's default.
                                                                 let history_compaction = crate::api::history_compaction::resolve_switch(&decrypted_json, &json_msg);
-                                                                let turn_inputs = server
-                                                                    .session_turn_planned(
+                                                                let turn_inputs = match server
+                                                                    .session_turn_native(
                                                                         connection_keys.conn_id(),
                                                                         current_session_id.as_deref(),
                                                                         job_id,
@@ -6460,8 +7026,19 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                             0
                                                                         },
                                                                         history_compaction,
+                                                                        native_new,
                                                                     )
-                                                                    .await;
+                                                                    .await
+                                                                {
+                                                                    Ok(turn) => turn,
+                                                                    // NV3 (plan D7): the chat's image budget; nothing billed
+                                                                    Err(refusal) => {
+                                                                        if !send_image_refusal(&mut ws_sender, &refusal, current_session_id.as_deref(), json_msg.get("id")).await {
+                                                                            break;
+                                                                        }
+                                                                        continue;
+                                                                    }
+                                                                };
                                                                 // HC1 (plan D11): a summary this turn needs is written here, not
                                                                 // in the planning call, so the client is told first: the work can
                                                                 // take up to SESSION_HISTORY_COMPACTION_MAX_SECS. It is not billed
@@ -6491,6 +7068,7 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                     history: turn_history,
                                                                     owner: reuse_owner,
                                                                     store_turn,
+                                                                    native: native_turn,
                                                                     ..
                                                                 } = turn_inputs;
                                                                 // 8.67.12: a request with a seed is computed from scratch: a reused
@@ -6576,7 +7154,7 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                         .await;
                                                                     // Handle streaming inference
                                                                     match server
-                                                                        .handle_streaming_request(
+                                                                        .handle_streaming_request_with_images(
                                                                             request,
                                                                             "ws-client".to_string(),
                                                                             cancel_flag.clone(),
@@ -6584,6 +7162,7 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                             history_windowed,
                                                                             session_adapter.clone(),
                                                                             proof_key,
+                                                                            native_turn.as_ref().map(|t| t.prompt.clone()),
                                                                         )
                                                                         .await
                                                                     {
@@ -6788,6 +7367,8 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                                                                 if let Some(ref cu) = meta.context_usage {
                                                                                                                     stream_end_msg["usage"] = stream_usage_json(cu, history_view);
                                                                                                                     crate::api::history_compaction::add_summarised(&mut stream_end_msg["usage"], history_view, history_summarised);
+                                                                                                                    // NV4 (plan D14): image_tokens and images_carried, image turns only
+                                                                                                                    crate::api::native_turn::add_image_usage(&mut stream_end_msg["usage"], native_turn.as_ref());
                                                                                                                 }
                                                                                                             }
                                                                                                             crate::api::websocket::chat_write::send_chat_frame(&mut ws_sender, axum::extract::ws::Message::Text(stream_end_msg.to_string()), crate::api::websocket::chat_write::chat_ws_write_timeout(), &mut liveness, cancel_flag.as_deref()).await;
@@ -6845,18 +7426,37 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                                     && !accumulated_text
                                                                                         .is_empty()
                                                                                 {
-                                                                                    let mut store = server.session_store.write().await;
-                                                                                    let _ = store.update_session(sid, crate::job_processor::Message {
-                                                                                        role: "user".to_string(),
-                                                                                        content: effective_prompt.clone(),
-                                                                                        timestamp: None,
-                                                                                    }).await;
-                                                                                    let _ = store.update_session(sid, crate::job_processor::Message {
-                                                                                        role: "assistant".to_string(),
-                                                                                        content: accumulated_text.clone(),
-                                                                                        timestamp: None,
-                                                                                    }).await;
-                                                                                    info!("💾 Stored multi-turn context: user ({} chars) + assistant ({} chars)", effective_prompt.len(), accumulated_text.len());
+                                                                                    // NV3 (plan D7): a turn that stores images is stored in ONE guarded
+                                                                                    // write (refused if messages were cut meanwhile); a text turn as before
+                                                                                    match native_turn.as_ref().filter(|t| !t.to_store.is_empty()) {
+                                                                                        Some(turn) => {
+                                                                                            let stored = server.session_store.read().await.store_turn(
+                                                                                                sid,
+                                                                                                turn.epoch_read,
+                                                                                                crate::job_processor::Message { role: "user".to_string(), content: effective_prompt.clone(), timestamp: None },
+                                                                                                turn.to_store.clone(),
+                                                                                                crate::job_processor::Message { role: "assistant".to_string(), content: accumulated_text.clone(), timestamp: None },
+                                                                                            ).await;
+                                                                                            match stored {
+                                                                                                Ok(at) => info!("💾 Stored multi-turn context: user ({} chars, {} image(s)) + assistant ({} chars) at index {}", effective_prompt.len(), at.images, accumulated_text.len(), at.index),
+                                                                                                Err(e) => warn!("[NV3] turn with images not stored: {e}"),
+                                                                                            }
+                                                                                        }
+                                                                                        None => {
+                                                                                            let mut store = server.session_store.write().await;
+                                                                                            let _ = store.update_session(sid, crate::job_processor::Message {
+                                                                                                role: "user".to_string(),
+                                                                                                content: effective_prompt.clone(),
+                                                                                                timestamp: None,
+                                                                                            }).await;
+                                                                                            let _ = store.update_session(sid, crate::job_processor::Message {
+                                                                                                role: "assistant".to_string(),
+                                                                                                content: accumulated_text.clone(),
+                                                                                                timestamp: None,
+                                                                                            }).await;
+                                                                                            info!("💾 Stored multi-turn context: user ({} chars) + assistant ({} chars)", effective_prompt.len(), accumulated_text.len());
+                                                                                        }
+                                                                                    }
                                                                                 }
                                                                             }
                                                                         }
@@ -7259,6 +7859,24 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                             carried_imgs = crate::api::image_input::carried_images(
                                 request_value.get("images"),
                             );
+                        }
+                        // NV4 (plan D13): a host whose model reads images itself never
+                        // takes them on a plaintext path
+                        if let Some(refusal) = crate::api::native_turn::plaintext_refusal(
+                            server.native_image_host().await,
+                            carried_imgs.len(),
+                        ) {
+                            if !send_image_refusal(
+                                &mut ws_sender,
+                                &refusal,
+                                session_id.as_deref(),
+                                json_msg.get("id"),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
                         }
                         let request_value = if carried_imgs.is_empty() {
                             request_value

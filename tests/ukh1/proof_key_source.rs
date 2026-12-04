@@ -67,10 +67,16 @@ async fn the_requests_own_session_picks_the_key_not_the_connections() {
 fn every_websocket_inference_call_site_uses_the_helper() {
     let src = include_str!("../../src/api/server.rs");
     let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap_or(src.len())];
-    let calls: Vec<usize> = prod
+    // NV3 (8.69.0): the encrypted path calls the variant that carries the
+    // turn's images; its proof key argument is the same
+    let mut calls: Vec<usize> = prod
         .match_indices(".handle_streaming_request(")
+        .chain(prod.match_indices(".handle_streaming_request_with_images("))
         .map(|(i, _)| i)
+        // the plain method delegating to the image variant is not a call site
+        .filter(|i| !prod[..*i].trim_end().ends_with("self"))
         .collect();
+    calls.sort_unstable();
     assert_eq!(calls.len(), 2, "two WebSocket call sites");
     for at in calls {
         // the 1500 bytes before the call and the call's argument list, whitespace removed
@@ -91,7 +97,10 @@ fn every_websocket_inference_call_site_uses_the_helper() {
             "the proof key must be chosen from the REQUEST's session: {before}"
         );
         assert!(
-            args.ends_with("session_adapter.clone(),proof_key,"),
+            args.ends_with("session_adapter.clone(),proof_key,")
+                || args.ends_with(
+                    "session_adapter.clone(),proof_key,native_turn.as_ref().map(|t|t.prompt.clone()),"
+                ),
             "the call must pass that key: {args}"
         );
     }

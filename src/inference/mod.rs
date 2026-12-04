@@ -8,13 +8,14 @@ pub mod format;
 pub mod llama_settings;
 pub mod models;
 pub mod session_reuse;
+pub mod vision_prompt;
 
 // Re-export main types for convenience
 pub use chat_template::ChatTemplate;
 pub use engine::{
     get_penalty_defaults, ChatMessage, ContextUsage, EngineCapabilities, EngineConfig,
     EngineMetrics, InferenceHandle, InferenceRequest, InferenceResult, LlmEngine, Model,
-    ModelCapabilities, ModelCapability, ModelConfig, TokenInfo, TokenStream,
+    MmprojConfig, ModelCapabilities, ModelCapability, ModelConfig, TokenInfo, TokenStream,
 };
 pub use engine::{sampler_seed, with_opener};
 

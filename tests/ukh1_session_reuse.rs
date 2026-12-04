@@ -45,6 +45,7 @@ fn model_config() -> ModelConfig {
         rope_freq_scale: 1.0,
         chat_template: Some(ChatTemplate::Vicuna),
         encrypted: false,
+        mmproj: None,
     }
 }
 
@@ -95,6 +96,7 @@ fn request(model_id: &str, prompt: &str, max_tokens: usize) -> InferenceRequest 
         cancel_flag: None,
         token_sender: None,
         result_sender: None,
+        images: Vec::new(),
     }
 }
 

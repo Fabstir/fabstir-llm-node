@@ -210,6 +210,7 @@ async fn encrypted_model_decrypts_attested_and_loads_on_gpu() {
         rope_freq_scale: 1.0,
         chat_template: None,
         encrypted: true,
+        mmproj: None,
     };
     let mid = engine
         .load_model(cfg)

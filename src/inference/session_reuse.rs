@@ -110,8 +110,14 @@ pub enum ReusePlan {
     Truncate { from: usize },
 }
 
-/// Length of the common prefix of `a` and `b`.
+/// Length of the common prefix of `a` and `b` (token ids).
 pub fn common_prefix_len(a: &[i32], b: &[i32]) -> usize {
+    common_prefix_len_of(a, b)
+}
+
+/// Length of the common prefix of `a` and `b`, for any key type (NV2, plan
+/// D6: token ids, or the prompt keys of a prompt with images).
+pub fn common_prefix_len_of<T: PartialEq>(a: &[T], b: &[T]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
@@ -121,8 +127,16 @@ pub fn common_prefix_len(a: &[i32], b: &[i32]) -> usize {
 /// positions of its snapshots in ascending order, `prompt` the new prompt.
 /// At least one prompt token is always left to decode, because the first
 /// sampled token needs fresh logits.
-pub fn plan_reuse(kept_tokens: &[i32], snapshot_positions: &[usize], prompt: &[i32]) -> ReusePlan {
-    let lcp = common_prefix_len(kept_tokens, prompt);
+///
+/// Generic over the key type (NV2, plan D6): token ids for a text prompt,
+/// one key per KV cell for a prompt with images. The positions here are KEY
+/// INDICES; the engine maps them to rotary positions for the cut.
+pub fn plan_reuse<T: PartialEq>(
+    kept_tokens: &[T],
+    snapshot_positions: &[usize],
+    prompt: &[T],
+) -> ReusePlan {
+    let lcp = common_prefix_len_of(kept_tokens, prompt);
     if !kept_tokens.is_empty() && lcp == kept_tokens.len() && prompt.len() > kept_tokens.len() {
         return ReusePlan::Continue { from: lcp };
     }
@@ -190,7 +204,7 @@ pub fn prefill_segments(
 /// rollback points as after `max` ordinary turns. The role token is read from
 /// the prompt itself: a prompt whose earlier turns are marked differently
 /// yields fewer positions, never a wrong one.
-pub fn turn_boundaries(prompt: &[i32], marker: i32, max: usize) -> Vec<usize> {
+pub fn turn_boundaries<T: PartialEq>(prompt: &[T], marker: T, max: usize) -> Vec<usize> {
     let Some(last) = prompt.iter().rposition(|t| *t == marker) else {
         return Vec::new();
     };
@@ -198,11 +212,11 @@ pub fn turn_boundaries(prompt: &[i32], marker: i32, max: usize) -> Vec<usize> {
         return Vec::new();
     }
     let mut found = vec![last];
-    if let Some(&role) = prompt.get(last + 1) {
+    if let Some(role) = prompt.get(last + 1) {
         let mut i = last;
         while found.len() < max && i > 0 {
             i -= 1;
-            if prompt[i] == marker && prompt[i + 1] == role {
+            if prompt[i] == marker && prompt[i + 1] == *role {
                 found.push(i);
             }
         }

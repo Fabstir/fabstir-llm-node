@@ -121,6 +121,20 @@ impl ContentCommitments {
         prompt: &str,
         session_key: Option<&[u8; 32]>,
     ) {
+        self.set_prompt_content_bytes(job_id, prompt.as_bytes(), session_key)
+            .await
+    }
+
+    /// [`set_prompt_content`](Self::set_prompt_content) over bytes (NV4,
+    /// plan D11): a prompt with images commits
+    /// `native_vision::proof_bytes(..)`, which covers the images' digests. A
+    /// text prompt's bytes are its UTF-8, so the commitment is unchanged.
+    pub async fn set_prompt_content_bytes(
+        &self,
+        job_id: u64,
+        prompt: &[u8],
+        session_key: Option<&[u8; 32]>,
+    ) {
         let mut content_hashes = self.map.write().await;
         let entry = content_hashes
             .entry(job_id)
@@ -129,7 +143,7 @@ impl ContentCommitments {
             entry.content_key = Some(ProofContentKey::from_session_key(sk, job_id));
         }
         let key = entry.key_or_random();
-        let hash = key.commit(prompt.as_bytes());
+        let hash = key.commit(prompt);
         entry.prompt_hash = Some(hash);
         tracing::debug!(
             "📝 Set keyed prompt commitment for job {} (session key: {})",
@@ -782,6 +796,18 @@ impl CheckpointManager {
     ) {
         self.content_hashes
             .set_prompt_content(job_id, prompt, session_key)
+            .await
+    }
+
+    /// See [`ContentCommitments::set_prompt_content_bytes`].
+    pub async fn set_prompt_content_bytes(
+        &self,
+        job_id: u64,
+        prompt: &[u8],
+        session_key: Option<&[u8; 32]>,
+    ) {
+        self.content_hashes
+            .set_prompt_content_bytes(job_id, prompt, session_key)
             .await
     }
 

@@ -17,10 +17,11 @@
 //!     URL (reqwest writes `" for url ({url})"`, and those URLs commonly hold
 //!     an API key), an absolute path from this node's filesystem, or an entire
 //!     HTTP response body from the sidecar. Use [`opaque`].
-//!   * a CLIENT-SUPPLIED string is echoed only bounded. The WebSocket sets no
-//!     `max_message_size`, so tungstenite's 64 MiB default applies, and an
-//!     unbounded echo multiplies that by every formatting step before any
-//!     funding or fetch gate. Use [`echo`].
+//!   * a CLIENT-SUPPLIED string is echoed only bounded. A WebSocket message
+//!     may be up to `WS_MAX_MESSAGE_BYTES` (8.69.0, plan NV1 D16: 128 MiB by
+//!     default, set explicitly on `/v1/ws`; before, tungstenite's 64 MiB
+//!     default), and an unbounded echo multiplies that by every formatting
+//!     step before any funding or fetch gate. Use [`echo`].
 
 /// How much of a client-supplied value is worth showing back. Enough to
 /// identify which field was wrong, never enough to be an amplifier.
@@ -80,7 +81,8 @@ mod tests {
         let out = echo(&wide);
         assert_eq!(out.chars().count(), ECHO_MAX_CHARS + 1);
         assert!(out.ends_with('…'));
-        // 64 MiB in, a bounded string out: the amplification is what matters.
+        // Up to 128 MiB in (WS_MAX_MESSAGE_BYTES), a bounded string out: the
+        // amplification is what matters.
         assert!(out.len() < 1024);
     }
 

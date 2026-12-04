@@ -3,25 +3,32 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.68.1-compaction-limit-on-frame-2026-12-02";
+pub const VERSION: &str = "v8.69.0-native-image-input-2026-12-03";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.68.1";
+pub const VERSION_NUMBER: &str = "8.69.0";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
 
 /// Minor version number
-pub const VERSION_MINOR: u32 = 68;
+pub const VERSION_MINOR: u32 = 69;
 
 /// Patch version number
-pub const VERSION_PATCH: u32 = 1;
+pub const VERSION_PATCH: u32 = 0;
 
 /// Build date
-pub const BUILD_DATE: &str = "2026-12-02";
+pub const BUILD_DATE: &str = "2026-12-03";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.69.0 (NV1): a host that sets LLAMA_MMPROJ_PATH reads chat images with the loaded model's own vision projector:
+    // no sidecar, encrypted WebSocket chats only, images not billed, the proof commitment covers their digests, the
+    // images stay with their message while it is in the window. Whether a host has it is capabilities.imageInput.
+    "native-image-input",
+    // v8.69.0 (NV1, D16): /v1/ws sets its message and frame limits explicitly (WS_MAX_MESSAGE_BYTES, default 128 MiB)
+    // on every host; before, tungstenite's 16 MiB frame limit closed the connection on about 6 MB of images.
+    "ws-message-limit-128mib",
     // v8.68.1: the history_compaction "started" frame carries limit_secs (SESSION_HISTORY_COMPACTION_MAX_SECS), so a
     // client can size its first-token wait from the host's own limit (asked for by the SDK developer, sdk-core 1.39.44).
     "compaction-limit-on-frame",
@@ -874,6 +881,8 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.69.0 - native image input (Dec 3, 2026); additive, off unless the host sets LLAMA_MMPROJ_PATH
+    "v8.69.0: additive on the wire. A host with LLAMA_MMPROJ_PATH (and LLAMA_MMPROJ_SHA256) reads images attached to an encrypted WebSocket chat message with the chat model itself; capabilities.imageInput is true. Images are not billed; stream_end.usage gains image_tokens and images_carried on a turn whose prompt holds images (vlm_tokens never appears on such a host). The prompt commitment of such a turn covers the images' SHA-256 digests (\"fabstir-prompt-images-v1\" format, docs/API.md); a text turn commits as before. New refusals: images on the plaintext WebSocket or in a LoRA session, or for another model, IMAGE_INPUT_UNAVAILABLE; a message over 40 MB of images, a chat or host over its image budget, IMAGE_INPUT_TOO_MANY. On every host, /v1/ws now accepts messages and frames up to WS_MAX_MESSAGE_BYTES (default 128 MiB; before 64 MiB per message and 16 MiB per frame). Marker: native-image-input.",
     // v8.68.1 - the summary's time limit on the progress frame (Dec 2, 2026); additive
     "v8.68.1: additive on the wire. The {type:history_compaction, state:started} frame gains limit_secs, the host's SESSION_HISTORY_COMPACTION_MAX_SECS: the summary is written or abandoned within that many seconds of the frame arriving (the limit runs from before the frame), then the host reads the turn's own prompt. Nothing else changes. Marker: compaction-limit-on-frame.",
     // v8.68.0 - summarising a long chat on the host (Dec 2, 2026); additive on the wire, off unless the host sets it
@@ -1522,6 +1531,9 @@ mod tests {
         assert!(FEATURES.contains(&"session-history-compaction"));
         // v8.68.1
         assert!(FEATURES.contains(&"compaction-limit-on-frame"));
+        // v8.69.0
+        assert!(FEATURES.contains(&"native-image-input"));
+        assert!(FEATURES.contains(&"ws-message-limit-128mib"));
         // v8.67.5 UKH1 U13
         assert!(FEATURES.contains(&"full-read-rollback-points"));
         // v8.67.4 UKH1 U11
@@ -1771,15 +1783,15 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.68.1"));
-        assert!(version.contains("2026-12-02"));
+        assert!(version.contains("8.69.0"));
+        assert!(version.contains("2026-12-03"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.68.1-compaction-limit-on-frame-2026-12-02");
-        assert_eq!(VERSION_NUMBER, "8.68.1");
-        assert_eq!(BUILD_DATE, "2026-12-02");
+        assert_eq!(VERSION, "v8.69.0-native-image-input-2026-12-03");
+        assert_eq!(VERSION_NUMBER, "8.69.0");
+        assert_eq!(BUILD_DATE, "2026-12-03");
     }
 
     #[test]

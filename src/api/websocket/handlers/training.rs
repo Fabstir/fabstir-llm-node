@@ -234,8 +234,9 @@ pub async fn handle_encrypted_train_for_client(
                 // Round-9 F-R9-1 (LIVE): serde renders `Unexpected::Str` with
                 // NO truncation, so any wire member of the wrong JSON type
                 // came straight back — measured at 200,066 bytes from a
-                // 200 KB input, bounded above only by tungstenite's 64 MiB
-                // default. This is the FIRST gate a malformed `train` hits:
+                // 200 KB input, bounded above only by the socket's message
+                // limit (WS_MAX_MESSAGE_BYTES, 128 MiB by default since
+                // 8.69.0; tungstenite's 64 MiB before). This is the FIRST gate a malformed `train` hits:
                 // before both chain reads, before the attempt claim, before
                 // any funding is verified. The shortest path in the whole
                 // surface to the amplifier `redact.rs` was written to stop.

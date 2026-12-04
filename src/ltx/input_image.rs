@@ -80,7 +80,8 @@ pub fn parse_capability_cid(cid: &str) -> Result<CapEnvelope> {
         .strip_prefix('u')
         // Round-7 F-R7-4: rendering the CID here was an amplifier. It is the
         // CALLER'S OWN input, so it tells them nothing they do not have, and
-        // the socket sets no `max_message_size` — so a multi-MiB CID was
+        // a socket message may be up to WS_MAX_MESSAGE_BYTES (128 MiB by
+        // default since 8.69.0) — so a multi-MiB CID was
         // formatted into this string, then into a ServeError, then into a
         // whitelisted client frame, several copies before any fetch gate.
         .ok_or_else(|| anyhow!("capability CID must be 'u'-multibase"))?;

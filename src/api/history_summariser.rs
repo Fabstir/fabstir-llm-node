@@ -77,6 +77,7 @@ impl Summariser for EngineSummariser {
             cancel_flag: None,
             token_sender: None,
             result_sender: None,
+            images: Vec::new(),
         };
         let engine = self.engine.clone();
         // a blocking thread, as streaming generation uses: the call holds

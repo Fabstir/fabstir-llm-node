@@ -151,8 +151,8 @@ pub const ADAPTER_MAX_SHARDS: usize = 64;
 /// `".."` reached the staging root itself.
 fn safe_component(value: &str, what: &str) -> Result<(), ServeError> {
     // Round-6 F-R6-6: echoing `{value:?}` unbounded meant a client could put
-    // 64 MiB (tungstenite's default frame cap; no `max_message_size` is set)
-    // in `lora.file` and make the node build several more copies of it in the
+    // up to 128 MiB (`/v1/ws`'s WS_MAX_MESSAGE_BYTES default since 8.69.0;
+    // tungstenite's 64 MiB before) in `lora.file` and make the node build several more copies of it in the
     // format, the json and the to_string — on an unauthenticated route, before
     // the reservation and before the concurrency semaphore. And the session-id
     // call passes the MINTED KEY, so it must not be echoed at all: the

@@ -36,6 +36,28 @@ pub struct StoreMetrics {
     pub total_memory_bytes: usize,
 }
 
+/// What [`SessionStore::truncate_session_history_checked_with_images`] did.
+pub struct HistoryCut {
+    pub dropped: usize,
+    /// The epoch and summary after the cut, `None` when somebody else had
+    /// removed messages since the turn read them (as the checked cut).
+    pub state: Option<(u64, Option<crate::api::history_compaction::HistorySummary>)>,
+    /// The images of the message at `keep` that the new message carries
+    /// over (also kept as the session's pending carry), if any.
+    pub carried: Option<Vec<crate::api::native_vision::HeldImage>>,
+    /// Whether the session still holds any image after the cut (plan D4's
+    /// long-form strip is decided from this, NV5).
+    pub holds_images: bool,
+}
+
+/// Where [`SessionStore::store_turn`] put a turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTurn {
+    /// The user message's index (its images are keyed by it).
+    pub index: usize,
+    pub images: usize,
+}
+
 pub struct SessionStore {
     config: SessionStoreConfig,
     sessions: Arc<RwLock<HashMap<String, WebSocketSession>>>,
@@ -366,6 +388,107 @@ impl SessionStore {
             }
             None => (0, None),
         }
+    }
+
+    /// [`truncate_session_history_checked`](Self::truncate_session_history_checked)
+    /// that also carries the images of the message at `keep` over to the new
+    /// message, decided under the SAME write lock as the cut (NV3, NV5,
+    /// plan D7; `WebSocketSession::truncate_history_carrying`): a regenerate
+    /// whose read is current, with `redo_text` equal to that message's text,
+    /// carries them, and they stay pending until its turn is stored.
+    pub async fn truncate_session_history_checked_with_images(
+        &self,
+        session_id: &str,
+        keep: usize,
+        epoch_read: u64,
+        redo_text: Option<&str>,
+    ) -> HistoryCut {
+        let mut sessions = self.sessions.write().await;
+        match sessions.get_mut(session_id) {
+            Some(session) => {
+                let unchanged = session.history_epoch == epoch_read;
+                let (dropped, carried) =
+                    session.truncate_history_carrying(keep, redo_text.filter(|_| unchanged));
+                if dropped > 0 {
+                    if let Some(persistence) = &self.persistence {
+                        let _ = persistence.save_session(session).await;
+                    }
+                }
+                HistoryCut {
+                    dropped,
+                    state: unchanged
+                        .then(|| (session.history_epoch, session.history_summary.clone())),
+                    carried,
+                    holds_images: session.holds_images(),
+                }
+            }
+            None => HistoryCut {
+                dropped: 0,
+                state: None,
+                carried: None,
+                holds_images: false,
+            },
+        }
+    }
+
+    /// NV3 (plan D7): store a turn that carries images, under ONE write
+    /// lock. Refused when the session is gone or its history epoch is no
+    /// longer `epoch_read` (messages were cut since the turn read them, so
+    /// the images could land on the wrong message). The user message first,
+    /// its images only if it was stored, then the reply; a reply that cannot
+    /// be stored takes the other two back out. Text-only turns do not use
+    /// this: they keep their two writes.
+    pub async fn store_turn(
+        &self,
+        session_id: &str,
+        epoch_read: u64,
+        user: Message,
+        images: Vec<crate::api::native_vision::HeldImage>,
+        reply: Message,
+    ) -> Result<StoredTurn> {
+        let mut sessions = self.sessions.write().await;
+        let session = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| anyhow!("Session not found"))?;
+        if session.history_epoch != epoch_read {
+            return Err(anyhow!(
+                "the conversation changed while this turn ran; the turn is not stored"
+            ));
+        }
+        let images_stored = images.len();
+        let index = session.add_turn_with_images(user, images, reply)?;
+        if let Some(persistence) = &self.persistence {
+            let _ = persistence.save_session(session).await;
+        }
+        Ok(StoredTurn {
+            index,
+            images: images_stored,
+        })
+    }
+
+    /// NV5 (plan D7): drop a session's pending carry (the next message was
+    /// not the retry), so its images are uncounted.
+    pub async fn clear_pending_carry(&self, session_id: &str) {
+        let mut sessions = self.sessions.write().await;
+        if let Some(session) = sessions.get_mut(session_id) {
+            session.pending_carry = None;
+        }
+    }
+
+    /// NV3 (plan D7): make room in a session for `new_bytes` of images
+    /// (see `WebSocketSession::make_room_for_images`). False when the
+    /// session is gone or the images do not fit.
+    pub async fn make_room_for_images(
+        &self,
+        session_id: &str,
+        window_start: usize,
+        new_bytes: usize,
+        max: usize,
+    ) -> bool {
+        let mut sessions = self.sessions.write().await;
+        sessions
+            .get_mut(session_id)
+            .is_some_and(|s| s.make_room_for_images(window_start, new_bytes, max))
     }
 
     /// HC1: a session's history epoch and what it holds about its summary,

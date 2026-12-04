@@ -134,6 +134,7 @@ impl InferenceEngine {
             rope_freq_scale: 1.0,
             chat_template: None, // Use model's default chat template
             encrypted: false,    // plain (non-TEE) load; encrypted path wired separately
+            mmproj: None,
         };
 
         let model_id = base_engine.load_model(model_config).await?;
@@ -194,6 +195,7 @@ impl InferenceEngine {
             cancel_flag: None,
             token_sender: None,
             result_sender: None,
+            images: Vec::new(),
         };
 
         // Generate with engine
@@ -253,6 +255,7 @@ impl InferenceEngine {
             cancel_flag: None,
             token_sender: None,
             result_sender: None,
+            images: Vec::new(),
         };
 
         // For streaming, we need to use the engine's stream method

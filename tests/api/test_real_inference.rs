@@ -42,6 +42,7 @@ async fn setup_test_server() -> Result<(), Box<dyn std::error::Error>> {
         rope_freq_scale: 1.0,
         chat_template: None,
         encrypted: false,
+        mmproj: None,
     };
     
     let model_id = engine.load_model(model_config).await?;
@@ -100,6 +101,7 @@ async fn test_load_real_model_on_startup() {
         rope_freq_scale: 1.0,
         chat_template: None,
         encrypted: false,
+        mmproj: None,
     };
     
     let model_id = engine.load_model(model_config).await

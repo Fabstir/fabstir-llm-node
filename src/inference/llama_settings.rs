@@ -42,6 +42,9 @@ pub struct LlamaTuning {
     /// this long is dropped. Unset or empty means
     /// [`DEFAULT_SESSION_CONTEXT_IDLE_SECS`].
     pub session_context_idle_secs: u64,
+    /// Native image input (NV1, plan D1 and D14). Off unless
+    /// `LLAMA_MMPROJ_PATH` is set.
+    pub vision: VisionSettings,
 }
 
 impl Default for LlamaTuning {
@@ -56,6 +59,7 @@ impl Default for LlamaTuning {
             top_k: None,
             session_context_reuse: false,
             session_context_idle_secs: DEFAULT_SESSION_CONTEXT_IDLE_SECS,
+            vision: VisionSettings::default(),
         }
     }
 }
@@ -137,6 +141,7 @@ impl LlamaTuning {
                 get("LLAMA_SESSION_CONTEXT_IDLE_SECS"),
             )?
             .unwrap_or(DEFAULT_SESSION_CONTEXT_IDLE_SECS),
+            vision: VisionSettings::from_lookup(&get)?,
         })
     }
 
@@ -182,7 +187,7 @@ impl LlamaTuning {
     /// One line for the start log.
     pub fn describe(&self) -> String {
         format!(
-            "cpu_moe_layers={} pattern={} use_mmap={} threads={} threads_batch={} rope_scaling={} yarn_orig_ctx={} top_k={} session_context_reuse={} session_context_idle_secs={}",
+            "cpu_moe_layers={} pattern={} use_mmap={} threads={} threads_batch={} rope_scaling={} yarn_orig_ctx={} top_k={} session_context_reuse={} session_context_idle_secs={} {}",
             self.cpu_moe_layers,
             cpu_moe_pattern(self.cpu_moe_layers).unwrap_or_else(|| "none".into()),
             if self.disable_mmap { "false" } else { "default" },
@@ -193,6 +198,7 @@ impl LlamaTuning {
             self.top_k.map_or("none".into(), |n| n.to_string()),
             self.session_context_reuse,
             self.session_context_idle_secs,
+            self.vision.describe(),
         )
     }
 }
@@ -240,4 +246,214 @@ impl LlamaTuning {
         }
         pinned
     }
+}
+
+/// `LLAMA_IMAGE_MAX_TOKENS` when unset (plan D14, J3).
+pub const DEFAULT_IMAGE_MAX_TOKENS: u32 = 2048;
+/// Upper bound of `LLAMA_IMAGE_MIN_TOKENS`'s default (`min(1024, max)`).
+pub const DEFAULT_IMAGE_MIN_TOKENS_CAP: u32 = 1024;
+/// llama.cpp's own bounds for Qwen-VL projectors (`clip.cpp`).
+pub const IMAGE_TOKENS_RANGE: std::ops::RangeInclusive<u32> = 8..=4096;
+/// Pixels one image token covers (patch 16, merge 2: 32 x 32).
+pub const PIXELS_PER_IMAGE_TOKEN: u64 = 1024;
+/// `LLAMA_IMAGE_SESSION_MAX_BYTES` when unset: 128 MiB (J4).
+pub const DEFAULT_IMAGE_SESSION_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// `LLAMA_IMAGE_HOST_MAX_BYTES` when unset: 1 GiB (J4).
+pub const DEFAULT_IMAGE_HOST_MAX_BYTES: usize = 1024 * 1024 * 1024;
+/// `LLAMA_IMAGE_MESSAGE_MAX_BYTES` when unset: 40 MB decimal (D16, J9).
+pub const DEFAULT_IMAGE_MESSAGE_MAX_BYTES: usize = 40_000_000;
+
+/// Native image input settings (NV1, plan D1, D7, D14, D16). `Default` is
+/// the feature off with the documented defaults: nothing about images
+/// changes on a host that does not set `LLAMA_MMPROJ_PATH`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisionSettings {
+    /// `LLAMA_MMPROJ_PATH`. `None` = feature off (the node before NV1).
+    pub mmproj_path: Option<std::path::PathBuf>,
+    /// `LLAMA_MMPROJ_SHA256` (64 hex, any case). Required when the path is set.
+    pub mmproj_sha256: Option<[u8; 32]>,
+    /// `LLAMA_MMPROJ_GPU` (true or false, default true).
+    pub gpu: bool,
+    /// `LLAMA_IMAGE_MAX_TOKENS` (8 to 4,096, default 2,048).
+    pub image_max_tokens: u32,
+    /// `LLAMA_IMAGE_MIN_TOKENS` (8 to 4,096). Unset = `min(1024, max)`; a set
+    /// value above the maximum refuses the start.
+    pub image_min_tokens: u32,
+    /// `LLAMA_IMAGE_SESSION_MAX_BYTES` (> 0, default 128 MiB).
+    pub session_max_bytes: usize,
+    /// `LLAMA_IMAGE_HOST_MAX_BYTES` (> 0, default 1 GiB, at least the session cap).
+    pub host_max_bytes: usize,
+    /// `LLAMA_IMAGE_MESSAGE_MAX_BYTES` (> 0, default 40,000,000).
+    pub message_max_bytes: usize,
+}
+
+impl Default for VisionSettings {
+    fn default() -> Self {
+        Self {
+            mmproj_path: None,
+            mmproj_sha256: None,
+            gpu: true,
+            image_max_tokens: DEFAULT_IMAGE_MAX_TOKENS,
+            image_min_tokens: DEFAULT_IMAGE_MIN_TOKENS_CAP.min(DEFAULT_IMAGE_MAX_TOKENS),
+            session_max_bytes: DEFAULT_IMAGE_SESSION_MAX_BYTES,
+            host_max_bytes: DEFAULT_IMAGE_HOST_MAX_BYTES,
+            message_max_bytes: DEFAULT_IMAGE_MESSAGE_MAX_BYTES,
+        }
+    }
+}
+
+fn parse_sha256_hex(name: &str, s: &str) -> Result<[u8; 32]> {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(anyhow!(
+            "{name} must be 64 hexadecimal characters (a SHA-256), got {} characters",
+            s.len()
+        ));
+    }
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(s.to_ascii_lowercase(), &mut out)
+        .map_err(|e| anyhow!("{name} is not valid hex: {e}"))?;
+    Ok(out)
+}
+
+fn parse_token_bound(name: &str, v: Option<String>) -> Result<Option<u32>> {
+    match non_empty(v) {
+        None => Ok(None),
+        Some(s) => {
+            let n: u32 = s
+                .parse()
+                .map_err(|_| anyhow!("{name} must be a whole number, got {s:?}"))?;
+            if !IMAGE_TOKENS_RANGE.contains(&n) {
+                return Err(anyhow!(
+                    "{name} must be between {} and {}, got {n}",
+                    IMAGE_TOKENS_RANGE.start(),
+                    IMAGE_TOKENS_RANGE.end()
+                ));
+            }
+            Ok(Some(n))
+        }
+    }
+}
+
+impl VisionSettings {
+    /// Parse from the same lookup as [`LlamaTuning::from_lookup`]. A
+    /// malformed value refuses the start, whether or not the feature is on.
+    pub fn from_lookup(get: &impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let mmproj_path = non_empty(get("LLAMA_MMPROJ_PATH")).map(std::path::PathBuf::from);
+        let mmproj_sha256 = match non_empty(get("LLAMA_MMPROJ_SHA256")) {
+            None => None,
+            Some(s) => Some(parse_sha256_hex("LLAMA_MMPROJ_SHA256", &s)?),
+        };
+        if mmproj_path.is_some() && mmproj_sha256.is_none() {
+            return Err(anyhow!(
+                "LLAMA_MMPROJ_SHA256 is required when LLAMA_MMPROJ_PATH is set"
+            ));
+        }
+        let gpu = match non_empty(get("LLAMA_MMPROJ_GPU")) {
+            None => true,
+            Some(s) if s.eq_ignore_ascii_case("true") => true,
+            Some(s) if s.eq_ignore_ascii_case("false") => false,
+            Some(s) => return Err(anyhow!("LLAMA_MMPROJ_GPU must be true or false, got {s:?}")),
+        };
+        let image_max_tokens =
+            parse_token_bound("LLAMA_IMAGE_MAX_TOKENS", get("LLAMA_IMAGE_MAX_TOKENS"))?
+                .unwrap_or(DEFAULT_IMAGE_MAX_TOKENS);
+        let image_min_tokens =
+            match parse_token_bound("LLAMA_IMAGE_MIN_TOKENS", get("LLAMA_IMAGE_MIN_TOKENS"))? {
+                None => DEFAULT_IMAGE_MIN_TOKENS_CAP.min(image_max_tokens),
+                Some(n) if n > image_max_tokens => {
+                    return Err(anyhow!(
+                        "LLAMA_IMAGE_MIN_TOKENS ({n}) must not exceed LLAMA_IMAGE_MAX_TOKENS ({image_max_tokens})"
+                    ))
+                }
+                Some(n) => n,
+            };
+        let session_max_bytes: usize = parse_positive(
+            "LLAMA_IMAGE_SESSION_MAX_BYTES",
+            get("LLAMA_IMAGE_SESSION_MAX_BYTES"),
+        )?
+        .unwrap_or(DEFAULT_IMAGE_SESSION_MAX_BYTES);
+        let host_max_bytes: usize = parse_positive(
+            "LLAMA_IMAGE_HOST_MAX_BYTES",
+            get("LLAMA_IMAGE_HOST_MAX_BYTES"),
+        )?
+        .unwrap_or(DEFAULT_IMAGE_HOST_MAX_BYTES);
+        if host_max_bytes < session_max_bytes {
+            return Err(anyhow!(
+                "LLAMA_IMAGE_HOST_MAX_BYTES ({host_max_bytes}) must be at least LLAMA_IMAGE_SESSION_MAX_BYTES ({session_max_bytes})"
+            ));
+        }
+        let message_max_bytes: usize = parse_positive(
+            "LLAMA_IMAGE_MESSAGE_MAX_BYTES",
+            get("LLAMA_IMAGE_MESSAGE_MAX_BYTES"),
+        )?
+        .unwrap_or(DEFAULT_IMAGE_MESSAGE_MAX_BYTES);
+        Ok(Self {
+            mmproj_path,
+            mmproj_sha256,
+            gpu,
+            image_max_tokens,
+            image_min_tokens,
+            session_max_bytes,
+            host_max_bytes,
+            message_max_bytes,
+        })
+    }
+
+    /// A projector is configured: the native image path is on.
+    pub fn enabled(&self) -> bool {
+        self.mmproj_path.is_some()
+    }
+
+    /// The most pixels an image is given to the model with
+    /// (`image_max_tokens` x 1,024, plan D3).
+    pub fn max_pixels(&self) -> u64 {
+        u64::from(self.image_max_tokens) * PIXELS_PER_IMAGE_TOKEN
+    }
+
+    /// The start log's part. Never prints the hash (not secret, but noise).
+    pub fn describe(&self) -> String {
+        match &self.mmproj_path {
+            None => "native_vision=off".to_string(),
+            Some(p) => format!(
+                "native_vision=on mmproj={} mmproj_gpu={} image_tokens={}..{} image_session_max_bytes={} image_host_max_bytes={} image_message_max_bytes={}",
+                p.display(),
+                self.gpu,
+                self.image_min_tokens,
+                self.image_max_tokens,
+                self.session_max_bytes,
+                self.host_max_bytes,
+                self.message_max_bytes,
+            ),
+        }
+    }
+}
+
+/// Hash the projector file (streamed, 1 MiB at a time) and compare it with
+/// `expected`. The error names the path and both hashes. Never panics.
+pub fn verify_mmproj_sha256(path: &std::path::Path, expected: &[u8; 32]) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| anyhow!("cannot open projector {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| anyhow!("cannot read projector {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual: [u8; 32] = hasher.finalize().into();
+    if &actual != expected {
+        return Err(anyhow!(
+            "projector {} has SHA-256 {} but LLAMA_MMPROJ_SHA256 is {}; refusing to start",
+            path.display(),
+            hex::encode(actual),
+            hex::encode(expected)
+        ));
+    }
+    Ok(())
 }

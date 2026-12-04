@@ -110,6 +110,28 @@ fn next_history_epoch() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// NV5 (plan D7): a regenerate's carried images while its turn has not been
+/// stored. `Debug` prints no text and no image.
+#[derive(Clone)]
+pub struct PendingCarry {
+    /// The redone message's stored text: the retry must send the same.
+    pub text: String,
+    pub images: Vec<crate::api::native_vision::HeldImage>,
+    /// Stored messages after the cut: the retry's history must not have grown.
+    pub history_len: usize,
+}
+
+impl std::fmt::Debug for PendingCarry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "PendingCarry({} image(s) after {} message(s))",
+            self.images.len(),
+            self.history_len
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WebSocketSession {
     pub id: String,
@@ -126,6 +148,19 @@ pub struct WebSocketSession {
     /// while messages were cut, or for a session since rebuilt under the same
     /// id, is never stored.
     pub history_epoch: u64,
+    /// NV3 (plan D7): the images each user message came with, keyed by the
+    /// message's index in `conversation_history`. Shared, never copied (the
+    /// per-turn session clone copies pointers). Never persisted or
+    /// serialised; leaves with the session. Counted against the image budget,
+    /// not `max_memory_bytes`.
+    pub history_images:
+        std::collections::BTreeMap<usize, Vec<crate::api::native_vision::HeldImage>>,
+    /// NV5 (plan D7): the images a regenerate's cut carried over, kept until
+    /// the turn is stored, so a turn that stores nothing (an error, a cancel
+    /// before the first token, an empty reply) leaves them for the retry.
+    /// Still counted against the host. Cleared by any cut, a clear, any
+    /// stored message, and with the session at settlement.
+    pub pending_carry: Option<PendingCarry>,
     pub created_at: Instant,
     pub last_activity: Instant,
     pub total_memory_used: usize,
@@ -176,6 +211,8 @@ impl WebSocketSession {
             conversation_history: Vec::new(),
             history_summary: None,
             history_epoch: next_history_epoch(),
+            history_images: std::collections::BTreeMap::new(),
+            pending_carry: None,
             created_at: Instant::now(),
             last_activity: Instant::now(),
             total_memory_used: 0,
@@ -272,7 +309,9 @@ impl WebSocketSession {
             return Err(anyhow!("Session memory limit exceeded"));
         }
 
-        // Add message and update metrics
+        // Add message and update metrics. NV5: the history grows, so a
+        // pending carry (a failed regenerate's images) is no longer current.
+        self.pending_carry = None;
         self.conversation_history.push(message);
         self.total_memory_used += message_size;
         self.last_activity = Instant::now();
@@ -300,9 +339,25 @@ impl WebSocketSession {
     /// went back to an earlier point of the conversation). Returns how many
     /// messages were dropped.
     pub fn truncate_history(&mut self, keep: usize) -> usize {
+        self.truncate_history_taking_images(keep).0
+    }
+
+    /// [`truncate_history`](Self::truncate_history) that also hands back the
+    /// images the message at `keep` held (NV3, plan D7: a regenerate carries
+    /// them over). Images of messages at or after `keep` leave the session;
+    /// those before it stay.
+    pub fn truncate_history_taking_images(
+        &mut self,
+        keep: usize,
+    ) -> (usize, Option<Vec<crate::api::native_vision::HeldImage>>) {
         if keep >= self.conversation_history.len() {
-            return 0;
+            return (0, None);
         }
+        // NV5: any cut drops a pending carry
+        self.pending_carry = None;
+        let mut cut = self.history_images.split_off(&keep);
+        let at_keep = cut.remove(&keep);
+        drop(cut);
         let dropped = self.conversation_history.len() - keep;
         self.conversation_history.truncate(keep);
         // HC1: the messages a summary covers must all still be there
@@ -317,11 +372,115 @@ impl WebSocketSession {
             .map(Self::calculate_message_size)
             .sum();
         self.last_activity = Instant::now();
-        dropped
+        (dropped, at_keep)
+    }
+
+    /// A regenerate's cut (NV3, NV5, plan D7): [`truncate_history_taking_images`]
+    /// (Self::truncate_history_taking_images), then the images of the message
+    /// at `keep` are carried when `redo_text` (the new message's text after
+    /// the D4 strips; `None` when it brings images of its own) equals that
+    /// message's stored text (`native_turn::carry_over`). Carried images are
+    /// returned and also kept as the pending carry until the turn is stored.
+    pub fn truncate_history_carrying(
+        &mut self,
+        keep: usize,
+        redo_text: Option<&str>,
+    ) -> (usize, Option<Vec<crate::api::native_vision::HeldImage>>) {
+        let removed = self
+            .conversation_history
+            .get(keep)
+            .map(|m| m.content.clone());
+        let (dropped, at_keep) = self.truncate_history_taking_images(keep);
+        let carried = redo_text.and_then(|text| {
+            crate::api::native_turn::carry_over(at_keep, removed.as_deref(), false, text)
+        });
+        if let (Some(images), Some(text)) = (&carried, removed) {
+            self.pending_carry = Some(PendingCarry {
+                text,
+                images: images.clone(),
+                history_len: keep,
+            });
+        }
+        (dropped, carried)
+    }
+
+    /// NV3 (plan D7): a turn that stores images, in one step: the user
+    /// message, then its images at its index (only if the message was
+    /// stored), then the reply. A reply that cannot be stored takes the user
+    /// message and the images back out. Returns the user message's index.
+    pub fn add_turn_with_images(
+        &mut self,
+        user: Message,
+        images: Vec<crate::api::native_vision::HeldImage>,
+        reply: Message,
+    ) -> Result<usize> {
+        let index = self.conversation_history.len();
+        self.add_message(user)?;
+        if !images.is_empty() {
+            self.history_images.insert(index, images);
+        }
+        if let Err(e) = self.add_message(reply) {
+            self.history_images.remove(&index);
+            self.conversation_history.truncate(index);
+            self.total_memory_used = self
+                .conversation_history
+                .iter()
+                .map(Self::calculate_message_size)
+                .sum();
+            return Err(e);
+        }
+        Ok(index)
+    }
+
+    /// Bytes of image pixels this session holds (NV3, plan D7).
+    pub fn held_image_bytes(&self) -> usize {
+        self.history_images
+            .values()
+            .flatten()
+            .map(|i| i.held_bytes())
+            .sum()
+    }
+
+    /// Whether any stored message still holds an image's pixels.
+    pub fn holds_images(&self) -> bool {
+        self.history_images.values().flatten().any(|i| i.is_held())
+    }
+
+    /// NV3 (plan D7): make room for `new_bytes` of images under `max`.
+    /// Releases the images of messages BEFORE `window_start`, oldest first
+    /// (summarised messages are the oldest), until they fit; never one in
+    /// the window. False when they still do not fit.
+    pub fn make_room_for_images(
+        &mut self,
+        window_start: usize,
+        new_bytes: usize,
+        max: usize,
+    ) -> bool {
+        let fits = |held: usize| held.saturating_add(new_bytes) <= max;
+        let mut held = self.held_image_bytes();
+        if fits(held) {
+            return true;
+        }
+        for images in self
+            .history_images
+            .range_mut(..window_start)
+            .map(|(_, v)| v)
+        {
+            for image in images.iter_mut() {
+                held -= image.held_bytes();
+                image.release();
+            }
+            if fits(held) {
+                return true;
+            }
+        }
+        fits(held)
     }
 
     pub fn clear(&mut self) {
         self.conversation_history.clear();
+        self.history_images.clear();
+        self.pending_carry = None;
         self.history_summary = None;
         self.history_epoch = next_history_epoch();
         self.total_memory_used = 0;

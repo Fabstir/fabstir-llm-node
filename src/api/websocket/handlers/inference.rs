@@ -136,6 +136,7 @@ impl InferenceHandler {
             cancel_flag: None,
             token_sender: None,
             result_sender: None,
+            images: Vec::new(),
         };
 
         // Run inference or use mock
@@ -253,6 +254,7 @@ impl InferenceHandler {
             cancel_flag: None,
             token_sender: None,
             result_sender: None,
+            images: Vec::new(),
         };
 
         // Mock response for now
