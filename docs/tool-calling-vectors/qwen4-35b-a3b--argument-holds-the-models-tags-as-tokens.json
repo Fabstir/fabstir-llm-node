@@ -1,0 +1,671 @@
+{
+  "about": "The same call, with the tags inside the file's content written by the model as its tag TOKENS. It is still read whole: in this layout a string argument ends only at its own closing line.",
+  "changes": {
+    "list": [
+      {
+        "tool_call_delta": {
+          "arguments": "",
+          "id": "call_vector000000000000000001",
+          "name": "write_file"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "{"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\"content\":\""
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "fn"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " main"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "()"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " {"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\\n   "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " //"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " a"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " parser"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " test"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": ":"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "</tool_call>"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " and"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "<think>"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " are"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " only"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " text"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " here"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\\n   "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " println"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "!(\\\""
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "<|im_end|>"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\\\");"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\\n}"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\\n"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\""
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": ",\"path\":\""
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "src"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "/main"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": ".rs"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\""
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "}"
+        },
+        "tool_call_index": 0
+      }
+    ],
+    "note": "The plaintexts of `parsed`, in order. Which chunk carries which change depends on timing and is NOT part of the contract; here every piece was parsed, the finest grain a node can send. Tool call ids are examples."
+  },
+  "generation": {
+    "ended": "stop",
+    "note": "The reply as the engine produced it: one entry per token. `raw_text` is every chunk's text joined, as a client receives it: the think opener (when the prompt opened the think block) and then the pieces.",
+    "pieces": [
+      {
+        "bytes_hex": "3c2f7468696e6b3e",
+        "text": "</think>",
+        "token_id": 248069
+      },
+      {
+        "bytes_hex": "3c746f6f6c5f63616c6c3e",
+        "text": "<tool_call>",
+        "token_id": 248058
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c",
+        "text": "<",
+        "token_id": 27
+      },
+      {
+        "bytes_hex": "66756e6374696f6e",
+        "text": "function",
+        "token_id": 1628
+      },
+      {
+        "bytes_hex": "3d",
+        "text": "=",
+        "token_id": 28
+      },
+      {
+        "bytes_hex": "7772697465",
+        "text": "write",
+        "token_id": 4775
+      },
+      {
+        "bytes_hex": "5f66696c65",
+        "text": "_file",
+        "token_id": 2378
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c",
+        "text": "<",
+        "token_id": 27
+      },
+      {
+        "bytes_hex": "706172616d65746572",
+        "text": "parameter",
+        "token_id": 15704
+      },
+      {
+        "bytes_hex": "3d",
+        "text": "=",
+        "token_id": 28
+      },
+      {
+        "bytes_hex": "636f6e74656e74",
+        "text": "content",
+        "token_id": 1733
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "666e",
+        "text": "fn",
+        "token_id": 8556
+      },
+      {
+        "bytes_hex": "206d61696e",
+        "text": " main",
+        "token_id": 1822
+      },
+      {
+        "bytes_hex": "2829",
+        "text": "()",
+        "token_id": 363
+      },
+      {
+        "bytes_hex": "207b",
+        "text": " {",
+        "token_id": 313
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "202020",
+        "text": "   ",
+        "token_id": 262
+      },
+      {
+        "bytes_hex": "202f2f",
+        "text": " //",
+        "token_id": 434
+      },
+      {
+        "bytes_hex": "2061",
+        "text": " a",
+        "token_id": 264
+      },
+      {
+        "bytes_hex": "20706172736572",
+        "text": " parser",
+        "token_id": 6518
+      },
+      {
+        "bytes_hex": "2074657374",
+        "text": " test",
+        "token_id": 1228
+      },
+      {
+        "bytes_hex": "3a",
+        "text": ":",
+        "token_id": 25
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "3c2f746f6f6c5f63616c6c3e",
+        "text": "</tool_call>",
+        "token_id": 248059
+      },
+      {
+        "bytes_hex": "20616e64",
+        "text": " and",
+        "token_id": 321
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "3c7468696e6b3e",
+        "text": "<think>",
+        "token_id": 248068
+      },
+      {
+        "bytes_hex": "20617265",
+        "text": " are",
+        "token_id": 513
+      },
+      {
+        "bytes_hex": "206f6e6c79",
+        "text": " only",
+        "token_id": 1132
+      },
+      {
+        "bytes_hex": "2074657874",
+        "text": " text",
+        "token_id": 1414
+      },
+      {
+        "bytes_hex": "2068657265",
+        "text": " here",
+        "token_id": 1532
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "202020",
+        "text": "   ",
+        "token_id": 262
+      },
+      {
+        "bytes_hex": "207072696e746c6e",
+        "text": " println",
+        "token_id": 13356
+      },
+      {
+        "bytes_hex": "212822",
+        "text": "!(\"",
+        "token_id": 16715
+      },
+      {
+        "bytes_hex": "3c7c696d5f656e647c3e",
+        "text": "<|im_end|>",
+        "token_id": 248046
+      },
+      {
+        "bytes_hex": "22293b",
+        "text": "\");",
+        "token_id": 4876
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "7d",
+        "text": "}",
+        "token_id": 92
+      },
+      {
+        "bytes_hex": "0a0a",
+        "text": "\n\n",
+        "token_id": 271
+      },
+      {
+        "bytes_hex": "3c2f",
+        "text": "</",
+        "token_id": 510
+      },
+      {
+        "bytes_hex": "706172616d65746572",
+        "text": "parameter",
+        "token_id": 15704
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c",
+        "text": "<",
+        "token_id": 27
+      },
+      {
+        "bytes_hex": "706172616d65746572",
+        "text": "parameter",
+        "token_id": 15704
+      },
+      {
+        "bytes_hex": "3d70617468",
+        "text": "=path",
+        "token_id": 79114
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "737263",
+        "text": "src",
+        "token_id": 3431
+      },
+      {
+        "bytes_hex": "2f6d61696e",
+        "text": "/main",
+        "token_id": 14905
+      },
+      {
+        "bytes_hex": "2e7273",
+        "text": ".rs",
+        "token_id": 24822
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c2f",
+        "text": "</",
+        "token_id": 510
+      },
+      {
+        "bytes_hex": "706172616d65746572",
+        "text": "parameter",
+        "token_id": 15704
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c2f",
+        "text": "</",
+        "token_id": 510
+      },
+      {
+        "bytes_hex": "66756e6374696f6e",
+        "text": "function",
+        "token_id": 1628
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c2f746f6f6c5f63616c6c3e",
+        "text": "</tool_call>",
+        "token_id": 248059
+      }
+    ],
+    "raw_text": "<think></think><tool_call>\n<function=write_file>\n<parameter=content>\nfn main() {\n    // a parser test: </tool_call> and <think> are only text here\n    println!(\"<|im_end|>\");\n}\n\n</parameter>\n<parameter=path>\nsrc/main.rs\n</parameter>\n</function>\n</tool_call>",
+    "think_opener": "<think>"
+  },
+  "message": {
+    "content": "",
+    "deltas_match": true,
+    "finish_reason": "tool_calls",
+    "parse": "ok",
+    "reasoning_content": "",
+    "role": "assistant",
+    "tool_calls": [
+      {
+        "function": {
+          "arguments": "{\"content\":\"fn main() {\\n    // a parser test: </tool_call> and <think> are only text here\\n    println!(\\\"<|im_end|>\\\");\\n}\\n\",\"path\":\"src/main.rs\"}",
+          "name": "write_file"
+        },
+        "id": "call_vector000000000000000001",
+        "type": "function"
+      }
+    ]
+  },
+  "model": "qwen4-35b-a3b",
+  "name": "argument-holds-the-models-tags-as-tokens",
+  "node": {
+    "retried_for_case": false
+  },
+  "request": {
+    "id": "vec-argument-holds-the-models-tags-as-tokens",
+    "payload": {
+      "max_tokens": 512,
+      "messages": [
+        {
+          "content": "Show me src/main.rs.",
+          "role": "user"
+        }
+      ],
+      "parallel_tool_calls": true,
+      "tools": [
+        {
+          "function": {
+            "description": "Read a file of the project.",
+            "name": "read_file",
+            "parameters": {
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Write a file of the project.",
+            "name": "write_file",
+            "parameters": {
+              "properties": {
+                "content": {
+                  "type": "string"
+                },
+                "overwrite": {
+                  "type": "boolean"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "content"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Run a shell command.",
+            "name": "bash",
+            "parameters": {
+              "properties": {
+                "command": {
+                  "type": "string"
+                },
+                "timeout": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "command"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    }
+  }
+}

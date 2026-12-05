@@ -1,0 +1,34 @@
+{
+  "chunk": {
+    "aad": "chunk_41_req-7f3a",
+    "aadHex": "6368756e6b5f34315f7265712d37663361",
+    "ciphertextHex": "0a894dd87cd0cededfb08a4e3df8bc3f175f96d6",
+    "nonceHex": "010101010101010101010101010101010101010101010101",
+    "plaintext": "main"
+  },
+  "chunk_index": 41,
+  "encrypted_response": {
+    "aad": "encrypted_response_final_req-7f3a",
+    "aadHex": "656e637279707465645f726573706f6e73655f66696e616c5f7265712d37663361",
+    "ciphertextHex": "06b284fbcfb1f81da7b936d8850c448db30ebc26",
+    "nonceHex": "030303030303030303030303030303030303030303030303",
+    "plaintext": "stop"
+  },
+  "message": {
+    "aad": "parsed_message_req-7f3a",
+    "aadHex": "7061727365645f6d6573736167655f7265712d37663361",
+    "ciphertextHex": "9c905811be7ec03b0539a166b1c269ea69565723cb733be72e8bbc4fae4d4fd5d4c96f4e7e515ab3174d14082a83cc9599e0d6bf2400f30ae29efce39929f90831033e3c1da5cfd025427fa495e725da2253f9f91b8588fbae2f023f667c4b7ea3438da416483d0fdec3c4f91ae00fdbdc649d6fd6c56c644da1786ee708c4198fa36f5185efc670e1ed003b1ff5f587",
+    "nonceHex": "040404040404040404040404040404040404040404040404",
+    "plaintext": "{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"\",\"tool_calls\":[],\"finish_reason\":\"stop\",\"parse\":\"ok\",\"deltas_match\":true}"
+  },
+  "note": "XChaCha20-Poly1305 with the session key. A client builds each AAD itself from the id it sent and the chunk's index, and decrypts with that; the frame's aadHex is not used.",
+  "parsed": {
+    "aad": "parsed_41_req-7f3a",
+    "aadHex": "7061727365645f34315f7265712d37663361",
+    "ciphertextHex": "d7c7636763b14d4a74d59fb15a4cb6c430de688d46c5d4e4f68ca132a244b03152a235c6f650a16404f419bccda7a9eb49927cfad26320099202a1",
+    "nonceHex": "020202020202020202020202020202020202020202020202",
+    "plaintext": "[{\"content_delta\":\"I will read the file.\"}]"
+  },
+  "request_id": "req-7f3a",
+  "session_key_hex": "4242424242424242424242424242424242424242424242424242424242424242"
+}

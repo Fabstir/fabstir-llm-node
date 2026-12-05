@@ -1,0 +1,138 @@
+{
+  "about": "No tools in the request: content and reasoning only.",
+  "changes": {
+    "list": [
+      {
+        "reasoning_content_delta": "No"
+      },
+      {
+        "reasoning_content_delta": " tool"
+      },
+      {
+        "reasoning_content_delta": " is"
+      },
+      {
+        "reasoning_content_delta": " needed"
+      },
+      {
+        "reasoning_content_delta": "."
+      },
+      {
+        "content_delta": "It"
+      },
+      {
+        "content_delta": " prints"
+      },
+      {
+        "content_delta": " a"
+      },
+      {
+        "content_delta": " greeting"
+      },
+      {
+        "content_delta": "."
+      }
+    ],
+    "note": "The plaintexts of `parsed`, in order. Which chunk carries which change depends on timing and is NOT part of the contract; here every piece was parsed, the finest grain a node can send. Tool call ids are examples."
+  },
+  "generation": {
+    "ended": "stop",
+    "note": "The reply as the engine produced it: one entry per token. `raw_text` is every chunk's text joined, as a client receives it: the think opener (when the prompt opened the think block) and then the pieces.",
+    "pieces": [
+      {
+        "bytes_hex": "4e6f",
+        "text": "No",
+        "token_id": 2665
+      },
+      {
+        "bytes_hex": "20746f6f6c",
+        "text": " tool",
+        "token_id": 5224
+      },
+      {
+        "bytes_hex": "206973",
+        "text": " is",
+        "token_id": 369
+      },
+      {
+        "bytes_hex": "206e6565646564",
+        "text": " needed",
+        "token_id": 4221
+      },
+      {
+        "bytes_hex": "2e",
+        "text": ".",
+        "token_id": 13
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c2f7468696e6b3e",
+        "text": "</think>",
+        "token_id": 248069
+      },
+      {
+        "bytes_hex": "0a0a",
+        "text": "\n\n",
+        "token_id": 271
+      },
+      {
+        "bytes_hex": "4974",
+        "text": "It",
+        "token_id": 2064
+      },
+      {
+        "bytes_hex": "207072696e7473",
+        "text": " prints",
+        "token_id": 22741
+      },
+      {
+        "bytes_hex": "2061",
+        "text": " a",
+        "token_id": 264
+      },
+      {
+        "bytes_hex": "206772656574696e67",
+        "text": " greeting",
+        "token_id": 40719
+      },
+      {
+        "bytes_hex": "2e",
+        "text": ".",
+        "token_id": 13
+      }
+    ],
+    "raw_text": "<think>\nNo tool is needed.\n</think>\n\nIt prints a greeting.",
+    "think_opener": "<think>\n"
+  },
+  "message": {
+    "content": "It prints a greeting.",
+    "deltas_match": true,
+    "finish_reason": "stop",
+    "parse": "ok",
+    "reasoning_content": "No tool is needed.",
+    "role": "assistant",
+    "tool_calls": []
+  },
+  "model": "qwen38-flash-next",
+  "name": "messages-without-tools",
+  "node": {
+    "retried_for_case": false
+  },
+  "request": {
+    "id": "vec-messages-without-tools",
+    "payload": {
+      "max_tokens": 512,
+      "messages": [
+        {
+          "content": "What does a greeting program print?",
+          "role": "user"
+        }
+      ],
+      "parallel_tool_calls": true
+    }
+  }
+}

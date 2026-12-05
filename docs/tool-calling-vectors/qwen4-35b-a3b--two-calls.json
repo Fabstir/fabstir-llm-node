@@ -1,0 +1,539 @@
+{
+  "about": "Content, then two calls in one reply.",
+  "changes": {
+    "list": [
+      {
+        "content_delta": "I"
+      },
+      {
+        "content_delta": " will"
+      },
+      {
+        "content_delta": " read"
+      },
+      {
+        "content_delta": " both"
+      },
+      {
+        "content_delta": " files"
+      },
+      {
+        "content_delta": "."
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "",
+          "id": "call_vector000000000000000001",
+          "name": "read_file"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "{"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\"path\":\""
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "src"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "/main"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": ".rs"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\""
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "}"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "",
+          "id": "call_vector000000000000000002",
+          "name": "read_file"
+        },
+        "tool_call_index": 1
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "{"
+        },
+        "tool_call_index": 1
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\"path\":\""
+        },
+        "tool_call_index": 1
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "Cargo"
+        },
+        "tool_call_index": 1
+      },
+      {
+        "tool_call_delta": {
+          "arguments": ".tom"
+        },
+        "tool_call_index": 1
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "l"
+        },
+        "tool_call_index": 1
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\""
+        },
+        "tool_call_index": 1
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "}"
+        },
+        "tool_call_index": 1
+      }
+    ],
+    "note": "The plaintexts of `parsed`, in order. Which chunk carries which change depends on timing and is NOT part of the contract; here every piece was parsed, the finest grain a node can send. Tool call ids are examples."
+  },
+  "generation": {
+    "ended": "stop",
+    "note": "The reply as the engine produced it: one entry per token. `raw_text` is every chunk's text joined, as a client receives it: the think opener (when the prompt opened the think block) and then the pieces.",
+    "pieces": [
+      {
+        "bytes_hex": "3c2f7468696e6b3e",
+        "text": "</think>",
+        "token_id": 248069
+      },
+      {
+        "bytes_hex": "49",
+        "text": "I",
+        "token_id": 40
+      },
+      {
+        "bytes_hex": "2077696c6c",
+        "text": " will",
+        "token_id": 668
+      },
+      {
+        "bytes_hex": "2072656164",
+        "text": " read",
+        "token_id": 1301
+      },
+      {
+        "bytes_hex": "20626f7468",
+        "text": " both",
+        "token_id": 2107
+      },
+      {
+        "bytes_hex": "2066696c6573",
+        "text": " files",
+        "token_id": 3425
+      },
+      {
+        "bytes_hex": "2e",
+        "text": ".",
+        "token_id": 13
+      },
+      {
+        "bytes_hex": "3c746f6f6c5f63616c6c3e",
+        "text": "<tool_call>",
+        "token_id": 248058
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c",
+        "text": "<",
+        "token_id": 27
+      },
+      {
+        "bytes_hex": "66756e6374696f6e",
+        "text": "function",
+        "token_id": 1628
+      },
+      {
+        "bytes_hex": "3d72656164",
+        "text": "=read",
+        "token_id": 86779
+      },
+      {
+        "bytes_hex": "5f66696c65",
+        "text": "_file",
+        "token_id": 2378
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c",
+        "text": "<",
+        "token_id": 27
+      },
+      {
+        "bytes_hex": "706172616d65746572",
+        "text": "parameter",
+        "token_id": 15704
+      },
+      {
+        "bytes_hex": "3d70617468",
+        "text": "=path",
+        "token_id": 79114
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "737263",
+        "text": "src",
+        "token_id": 3431
+      },
+      {
+        "bytes_hex": "2f6d61696e",
+        "text": "/main",
+        "token_id": 14905
+      },
+      {
+        "bytes_hex": "2e7273",
+        "text": ".rs",
+        "token_id": 24822
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c2f",
+        "text": "</",
+        "token_id": 510
+      },
+      {
+        "bytes_hex": "706172616d65746572",
+        "text": "parameter",
+        "token_id": 15704
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c2f",
+        "text": "</",
+        "token_id": 510
+      },
+      {
+        "bytes_hex": "66756e6374696f6e",
+        "text": "function",
+        "token_id": 1628
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c2f746f6f6c5f63616c6c3e",
+        "text": "</tool_call>",
+        "token_id": 248059
+      },
+      {
+        "bytes_hex": "3c746f6f6c5f63616c6c3e",
+        "text": "<tool_call>",
+        "token_id": 248058
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c",
+        "text": "<",
+        "token_id": 27
+      },
+      {
+        "bytes_hex": "66756e6374696f6e",
+        "text": "function",
+        "token_id": 1628
+      },
+      {
+        "bytes_hex": "3d72656164",
+        "text": "=read",
+        "token_id": 86779
+      },
+      {
+        "bytes_hex": "5f66696c65",
+        "text": "_file",
+        "token_id": 2378
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c",
+        "text": "<",
+        "token_id": 27
+      },
+      {
+        "bytes_hex": "706172616d65746572",
+        "text": "parameter",
+        "token_id": 15704
+      },
+      {
+        "bytes_hex": "3d70617468",
+        "text": "=path",
+        "token_id": 79114
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "436172676f",
+        "text": "Cargo",
+        "token_id": 94839
+      },
+      {
+        "bytes_hex": "2e746f6d",
+        "text": ".tom",
+        "token_id": 70996
+      },
+      {
+        "bytes_hex": "6c",
+        "text": "l",
+        "token_id": 75
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c2f",
+        "text": "</",
+        "token_id": 510
+      },
+      {
+        "bytes_hex": "706172616d65746572",
+        "text": "parameter",
+        "token_id": 15704
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c2f",
+        "text": "</",
+        "token_id": 510
+      },
+      {
+        "bytes_hex": "66756e6374696f6e",
+        "text": "function",
+        "token_id": 1628
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c2f746f6f6c5f63616c6c3e",
+        "text": "</tool_call>",
+        "token_id": 248059
+      }
+    ],
+    "raw_text": "<think></think>I will read both files.<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.rs\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=read_file>\n<parameter=path>\nCargo.toml\n</parameter>\n</function>\n</tool_call>",
+    "think_opener": "<think>"
+  },
+  "message": {
+    "content": "I will read both files.",
+    "deltas_match": true,
+    "finish_reason": "tool_calls",
+    "parse": "ok",
+    "reasoning_content": "",
+    "role": "assistant",
+    "tool_calls": [
+      {
+        "function": {
+          "arguments": "{\"path\":\"src/main.rs\"}",
+          "name": "read_file"
+        },
+        "id": "call_vector000000000000000001",
+        "type": "function"
+      },
+      {
+        "function": {
+          "arguments": "{\"path\":\"Cargo.toml\"}",
+          "name": "read_file"
+        },
+        "id": "call_vector000000000000000002",
+        "type": "function"
+      }
+    ]
+  },
+  "model": "qwen4-35b-a3b",
+  "name": "two-calls",
+  "node": {
+    "retried_for_case": false
+  },
+  "request": {
+    "id": "vec-two-calls",
+    "payload": {
+      "max_tokens": 512,
+      "messages": [
+        {
+          "content": "Show me src/main.rs.",
+          "role": "user"
+        }
+      ],
+      "parallel_tool_calls": true,
+      "tools": [
+        {
+          "function": {
+            "description": "Read a file of the project.",
+            "name": "read_file",
+            "parameters": {
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Write a file of the project.",
+            "name": "write_file",
+            "parameters": {
+              "properties": {
+                "content": {
+                  "type": "string"
+                },
+                "overwrite": {
+                  "type": "boolean"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "content"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Run a shell command.",
+            "name": "bash",
+            "parameters": {
+              "properties": {
+                "command": {
+                  "type": "string"
+                },
+                "timeout": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "command"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    }
+  }
+}

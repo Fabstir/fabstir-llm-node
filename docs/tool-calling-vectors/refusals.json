@@ -1,0 +1,477 @@
+[
+  {
+    "frames": [
+      {
+        "code": "TOOL_CALLING_UNAVAILABLE",
+        "id": "vec-refused",
+        "message": "This host does not offer tool calling for its model. Send the request to a host whose /v1/version says capabilities.toolCalling is true, or send the conversation without tools.",
+        "session_id": "session-1",
+        "type": "error"
+      },
+      {
+        "id": "vec-refused",
+        "reason": "error",
+        "tokens_used": 0,
+        "type": "stream_end"
+      }
+    ],
+    "name": "host-without-the-capability",
+    "request": {
+      "id": "vec-refused",
+      "payload": {
+        "messages": [
+          {
+            "content": "Hello.",
+            "role": "user"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "frames": [
+      {
+        "code": "TOOL_CALLING_INVALID_REQUEST",
+        "id": "vec-refused",
+        "message": "The request carries both prompt and messages; send one or the other.",
+        "session_id": "session-1",
+        "type": "error"
+      },
+      {
+        "id": "vec-refused",
+        "reason": "error",
+        "tokens_used": 0,
+        "type": "stream_end"
+      }
+    ],
+    "name": "prompt-and-messages",
+    "request": {
+      "id": "vec-refused",
+      "payload": {
+        "messages": [
+          {
+            "content": "Hello.",
+            "role": "user"
+          }
+        ],
+        "prompt": "Hello."
+      }
+    }
+  },
+  {
+    "frames": [
+      {
+        "code": "TOOL_CALLING_INVALID_REQUEST",
+        "id": "vec-refused",
+        "message": "The field tools is only taken together with messages.",
+        "session_id": "session-1",
+        "type": "error"
+      },
+      {
+        "id": "vec-refused",
+        "reason": "error",
+        "tokens_used": 0,
+        "type": "stream_end"
+      }
+    ],
+    "name": "tools-without-messages",
+    "request": {
+      "id": "vec-refused",
+      "payload": {
+        "tools": [
+          {
+            "function": {
+              "description": "Read a file of the project.",
+              "name": "read_file",
+              "parameters": {
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          },
+          {
+            "function": {
+              "description": "Write a file of the project.",
+              "name": "write_file",
+              "parameters": {
+                "properties": {
+                  "content": {
+                    "type": "string"
+                  },
+                  "overwrite": {
+                    "type": "boolean"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path",
+                  "content"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          },
+          {
+            "function": {
+              "description": "Run a shell command.",
+              "name": "bash",
+              "parameters": {
+                "properties": {
+                  "command": {
+                    "type": "string"
+                  },
+                  "timeout": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "frames": [
+      {
+        "code": "TOOL_CALLING_INVALID_REQUEST",
+        "message": "A messages request needs a frame id that is a string of 1 to 128 bytes.",
+        "session_id": "session-1",
+        "type": "error"
+      },
+      {
+        "reason": "error",
+        "tokens_used": 0,
+        "type": "stream_end"
+      }
+    ],
+    "name": "no-id",
+    "request": {
+      "id": null,
+      "payload": {
+        "messages": [
+          {
+            "content": "Hello.",
+            "role": "user"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "frames": [
+      {
+        "code": "TOOL_CALLING_INVALID_REQUEST",
+        "id": "vec-refused",
+        "message": "The field tool_choice must be \"auto\" or \"none\" in version 1.",
+        "session_id": "session-1",
+        "type": "error"
+      },
+      {
+        "id": "vec-refused",
+        "reason": "error",
+        "tokens_used": 0,
+        "type": "stream_end"
+      }
+    ],
+    "name": "tool-choice-required",
+    "request": {
+      "id": "vec-refused",
+      "payload": {
+        "messages": [
+          {
+            "content": "Hello.",
+            "role": "user"
+          }
+        ],
+        "tool_choice": "required",
+        "tools": [
+          {
+            "function": {
+              "description": "Read a file of the project.",
+              "name": "read_file",
+              "parameters": {
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          },
+          {
+            "function": {
+              "description": "Write a file of the project.",
+              "name": "write_file",
+              "parameters": {
+                "properties": {
+                  "content": {
+                    "type": "string"
+                  },
+                  "overwrite": {
+                    "type": "boolean"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path",
+                  "content"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          },
+          {
+            "function": {
+              "description": "Run a shell command.",
+              "name": "bash",
+              "parameters": {
+                "properties": {
+                  "command": {
+                    "type": "string"
+                  },
+                  "timeout": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "frames": [
+      {
+        "code": "TOOL_CALLING_INVALID_REQUEST",
+        "id": "vec-refused",
+        "message": "A system message may only be the first message, and only one is taken.",
+        "session_id": "session-1",
+        "type": "error"
+      },
+      {
+        "id": "vec-refused",
+        "reason": "error",
+        "tokens_used": 0,
+        "type": "stream_end"
+      }
+    ],
+    "name": "second-system-message",
+    "request": {
+      "id": "vec-refused",
+      "payload": {
+        "messages": [
+          {
+            "content": "a",
+            "role": "system"
+          },
+          {
+            "content": "b",
+            "role": "user"
+          },
+          {
+            "content": "c",
+            "role": "system"
+          },
+          {
+            "content": "d",
+            "role": "user"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "frames": [
+      {
+        "code": "TOOL_CALLING_INVALID_REQUEST",
+        "id": "vec-refused",
+        "message": "The last message must be a user or a tool message.",
+        "session_id": "session-1",
+        "type": "error"
+      },
+      {
+        "id": "vec-refused",
+        "reason": "error",
+        "tokens_used": 0,
+        "type": "stream_end"
+      }
+    ],
+    "name": "last-message-is-an-assistant",
+    "request": {
+      "id": "vec-refused",
+      "payload": {
+        "messages": [
+          {
+            "content": "b",
+            "role": "user"
+          },
+          {
+            "content": "c",
+            "role": "assistant"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "frames": [
+      {
+        "code": "TOOL_CALLING_INVALID_REQUEST",
+        "id": "vec-refused",
+        "message": "A tool message answers no call of an earlier assistant message.",
+        "session_id": "session-1",
+        "type": "error"
+      },
+      {
+        "id": "vec-refused",
+        "reason": "error",
+        "tokens_used": 0,
+        "type": "stream_end"
+      }
+    ],
+    "name": "tool-result-for-no-call",
+    "request": {
+      "id": "vec-refused",
+      "payload": {
+        "messages": [
+          {
+            "content": "b",
+            "role": "user"
+          },
+          {
+            "content": "c",
+            "role": "tool",
+            "tool_call_id": "nobody"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "frames": [
+      {
+        "code": "TOOL_CALLING_INVALID_REQUEST",
+        "id": "vec-refused",
+        "message": "Web search cannot be asked for on a messages request.",
+        "session_id": "session-1",
+        "type": "error"
+      },
+      {
+        "id": "vec-refused",
+        "reason": "error",
+        "tokens_used": 0,
+        "type": "stream_end"
+      }
+    ],
+    "name": "web-search-asked-for",
+    "request": {
+      "id": "vec-refused",
+      "payload": {
+        "messages": [
+          {
+            "content": "Hello.",
+            "role": "user"
+          }
+        ],
+        "web_search": true
+      }
+    }
+  },
+  {
+    "frames": [
+      {
+        "code": "TOOL_CALLING_INVALID_REQUEST",
+        "id": "vec-refused",
+        "message": "The value of thinking is not one the node takes.",
+        "session_id": "session-1",
+        "type": "error"
+      },
+      {
+        "id": "vec-refused",
+        "reason": "error",
+        "tokens_used": 0,
+        "type": "stream_end"
+      }
+    ],
+    "name": "unknown-thinking-value",
+    "request": {
+      "id": "vec-refused",
+      "payload": {
+        "messages": [
+          {
+            "content": "Hello.",
+            "role": "user"
+          }
+        ],
+        "thinking": "xhigh"
+      }
+    }
+  },
+  {
+    "frames": [
+      {
+        "code": "TOOL_CALLING_INVALID_REQUEST",
+        "id": "vec-refused",
+        "message": "Each content part must be a text part with a string text.",
+        "session_id": "session-1",
+        "type": "error"
+      },
+      {
+        "id": "vec-refused",
+        "reason": "error",
+        "tokens_used": 0,
+        "type": "stream_end"
+      }
+    ],
+    "name": "image-url-part",
+    "request": {
+      "id": "vec-refused",
+      "payload": {
+        "messages": [
+          {
+            "content": [
+              {
+                "image_url": {
+                  "url": "data:,"
+                },
+                "type": "image_url"
+              }
+            ],
+            "role": "user"
+          }
+        ]
+      }
+    }
+  }
+]

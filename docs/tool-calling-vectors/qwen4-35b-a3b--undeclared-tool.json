@@ -1,0 +1,253 @@
+{
+  "about": "The model called a tool the request did not declare: failed, no calls, fall back to the raw text.",
+  "changes": {
+    "list": [],
+    "note": "The plaintexts of `parsed`, in order. Which chunk carries which change depends on timing and is NOT part of the contract; here every piece was parsed, the finest grain a node can send. Tool call ids are examples."
+  },
+  "generation": {
+    "ended": "stop",
+    "note": "The reply as the engine produced it: one entry per token. `raw_text` is every chunk's text joined, as a client receives it: the think opener (when the prompt opened the think block) and then the pieces.",
+    "pieces": [
+      {
+        "bytes_hex": "3c2f7468696e6b3e",
+        "text": "</think>",
+        "token_id": 248069
+      },
+      {
+        "bytes_hex": "3c746f6f6c5f63616c6c3e",
+        "text": "<tool_call>",
+        "token_id": 248058
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c",
+        "text": "<",
+        "token_id": 27
+      },
+      {
+        "bytes_hex": "66756e6374696f6e",
+        "text": "function",
+        "token_id": 1628
+      },
+      {
+        "bytes_hex": "3d",
+        "text": "=",
+        "token_id": 28
+      },
+      {
+        "bytes_hex": "64656c657465",
+        "text": "delete",
+        "token_id": 4394
+      },
+      {
+        "bytes_hex": "5f6576657279",
+        "text": "_every",
+        "token_id": 61889
+      },
+      {
+        "bytes_hex": "7468696e67",
+        "text": "thing",
+        "token_id": 1540
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c",
+        "text": "<",
+        "token_id": 27
+      },
+      {
+        "bytes_hex": "706172616d65746572",
+        "text": "parameter",
+        "token_id": 15704
+      },
+      {
+        "bytes_hex": "3d70617468",
+        "text": "=path",
+        "token_id": 79114
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "737263",
+        "text": "src",
+        "token_id": 3431
+      },
+      {
+        "bytes_hex": "2f6d61696e",
+        "text": "/main",
+        "token_id": 14905
+      },
+      {
+        "bytes_hex": "2e7273",
+        "text": ".rs",
+        "token_id": 24822
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c2f",
+        "text": "</",
+        "token_id": 510
+      },
+      {
+        "bytes_hex": "706172616d65746572",
+        "text": "parameter",
+        "token_id": 15704
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c2f",
+        "text": "</",
+        "token_id": 510
+      },
+      {
+        "bytes_hex": "66756e6374696f6e",
+        "text": "function",
+        "token_id": 1628
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c2f746f6f6c5f63616c6c3e",
+        "text": "</tool_call>",
+        "token_id": 248059
+      }
+    ],
+    "raw_text": "<think></think><tool_call>\n<function=delete_everything>\n<parameter=path>\nsrc/main.rs\n</parameter>\n</function>\n</tool_call>",
+    "think_opener": "<think>"
+  },
+  "message": {
+    "content": "",
+    "deltas_match": true,
+    "finish_reason": "stop",
+    "parse": "failed",
+    "reasoning_content": "",
+    "role": "assistant",
+    "tool_calls": []
+  },
+  "model": "qwen4-35b-a3b",
+  "name": "undeclared-tool",
+  "node": {
+    "retried_for_case": false
+  },
+  "request": {
+    "id": "vec-undeclared-tool",
+    "payload": {
+      "max_tokens": 512,
+      "messages": [
+        {
+          "content": "Show me src/main.rs.",
+          "role": "user"
+        }
+      ],
+      "parallel_tool_calls": true,
+      "tools": [
+        {
+          "function": {
+            "description": "Read a file of the project.",
+            "name": "read_file",
+            "parameters": {
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Write a file of the project.",
+            "name": "write_file",
+            "parameters": {
+              "properties": {
+                "content": {
+                  "type": "string"
+                },
+                "overwrite": {
+                  "type": "boolean"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "content"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Run a shell command.",
+            "name": "bash",
+            "parameters": {
+              "properties": {
+                "command": {
+                  "type": "string"
+                },
+                "timeout": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "command"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    }
+  }
+}

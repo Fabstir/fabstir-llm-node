@@ -1,0 +1,1555 @@
+{
+  "about": "A call whose argument is a source file that contains the model's own tags, written by the model as plain characters: the call is read whole.",
+  "changes": {
+    "list": [
+      {
+        "tool_call_delta": {
+          "arguments": "",
+          "id": "call_vector000000000000000001",
+          "name": "write_file"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "{"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\"content\":\""
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "f"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "n"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "m"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "a"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "i"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "n"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "("
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": ")"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "{"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\\n "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "/"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "/"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "a"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "p"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "a"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "r"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "s"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "e"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "r"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "t"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "e"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "s"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "t"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": ":"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "<"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "/"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "t"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "o"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "o"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "l"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "_"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "c"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "a"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "l"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "l"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": ">"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "a"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "n"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "d"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "<"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "t"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "h"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "i"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "n"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "k"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": ">"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "a"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "r"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "e"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "o"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "n"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "l"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "y"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "t"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "e"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "x"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "t"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "h"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "e"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "r"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "e"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\\n "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": " "
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "p"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "r"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "i"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "n"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "t"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "l"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "n"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "!"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "("
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\\\""
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "<"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "|"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "i"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "m"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "_"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "e"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "n"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "d"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "|"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": ">"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\\\""
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": ")"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": ";"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\\n}"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\\n"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\""
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": ",\"path\":\""
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "src"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "/main"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": ".rs"
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "\""
+        },
+        "tool_call_index": 0
+      },
+      {
+        "tool_call_delta": {
+          "arguments": "}"
+        },
+        "tool_call_index": 0
+      }
+    ],
+    "note": "The plaintexts of `parsed`, in order. Which chunk carries which change depends on timing and is NOT part of the contract; here every piece was parsed, the finest grain a node can send. Tool call ids are examples."
+  },
+  "generation": {
+    "ended": "stop",
+    "note": "The reply as the engine produced it: one entry per token. `raw_text` is every chunk's text joined, as a client receives it: the think opener (when the prompt opened the think block) and then the pieces.",
+    "pieces": [
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c2f7468696e6b3e",
+        "text": "</think>",
+        "token_id": 248069
+      },
+      {
+        "bytes_hex": "0a0a",
+        "text": "\n\n",
+        "token_id": 271
+      },
+      {
+        "bytes_hex": "3c746f6f6c5f63616c6c3e",
+        "text": "<tool_call>",
+        "token_id": 248058
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c",
+        "text": "<",
+        "token_id": 27
+      },
+      {
+        "bytes_hex": "66756e6374696f6e",
+        "text": "function",
+        "token_id": 1628
+      },
+      {
+        "bytes_hex": "3d",
+        "text": "=",
+        "token_id": 28
+      },
+      {
+        "bytes_hex": "7772697465",
+        "text": "write",
+        "token_id": 4775
+      },
+      {
+        "bytes_hex": "5f66696c65",
+        "text": "_file",
+        "token_id": 2378
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c",
+        "text": "<",
+        "token_id": 27
+      },
+      {
+        "bytes_hex": "706172616d65746572",
+        "text": "parameter",
+        "token_id": 15704
+      },
+      {
+        "bytes_hex": "3d",
+        "text": "=",
+        "token_id": 28
+      },
+      {
+        "bytes_hex": "636f6e74656e74",
+        "text": "content",
+        "token_id": 1733
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "66",
+        "text": "f",
+        "token_id": 69
+      },
+      {
+        "bytes_hex": "6e",
+        "text": "n",
+        "token_id": 77
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "6d",
+        "text": "m",
+        "token_id": 76
+      },
+      {
+        "bytes_hex": "61",
+        "text": "a",
+        "token_id": 64
+      },
+      {
+        "bytes_hex": "69",
+        "text": "i",
+        "token_id": 72
+      },
+      {
+        "bytes_hex": "6e",
+        "text": "n",
+        "token_id": 77
+      },
+      {
+        "bytes_hex": "28",
+        "text": "(",
+        "token_id": 7
+      },
+      {
+        "bytes_hex": "29",
+        "text": ")",
+        "token_id": 8
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "7b",
+        "text": "{",
+        "token_id": 90
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "2f",
+        "text": "/",
+        "token_id": 14
+      },
+      {
+        "bytes_hex": "2f",
+        "text": "/",
+        "token_id": 14
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "61",
+        "text": "a",
+        "token_id": 64
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "70",
+        "text": "p",
+        "token_id": 79
+      },
+      {
+        "bytes_hex": "61",
+        "text": "a",
+        "token_id": 64
+      },
+      {
+        "bytes_hex": "72",
+        "text": "r",
+        "token_id": 81
+      },
+      {
+        "bytes_hex": "73",
+        "text": "s",
+        "token_id": 82
+      },
+      {
+        "bytes_hex": "65",
+        "text": "e",
+        "token_id": 68
+      },
+      {
+        "bytes_hex": "72",
+        "text": "r",
+        "token_id": 81
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "74",
+        "text": "t",
+        "token_id": 83
+      },
+      {
+        "bytes_hex": "65",
+        "text": "e",
+        "token_id": 68
+      },
+      {
+        "bytes_hex": "73",
+        "text": "s",
+        "token_id": 82
+      },
+      {
+        "bytes_hex": "74",
+        "text": "t",
+        "token_id": 83
+      },
+      {
+        "bytes_hex": "3a",
+        "text": ":",
+        "token_id": 25
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "3c",
+        "text": "<",
+        "token_id": 27
+      },
+      {
+        "bytes_hex": "2f",
+        "text": "/",
+        "token_id": 14
+      },
+      {
+        "bytes_hex": "74",
+        "text": "t",
+        "token_id": 83
+      },
+      {
+        "bytes_hex": "6f",
+        "text": "o",
+        "token_id": 78
+      },
+      {
+        "bytes_hex": "6f",
+        "text": "o",
+        "token_id": 78
+      },
+      {
+        "bytes_hex": "6c",
+        "text": "l",
+        "token_id": 75
+      },
+      {
+        "bytes_hex": "5f",
+        "text": "_",
+        "token_id": 62
+      },
+      {
+        "bytes_hex": "63",
+        "text": "c",
+        "token_id": 66
+      },
+      {
+        "bytes_hex": "61",
+        "text": "a",
+        "token_id": 64
+      },
+      {
+        "bytes_hex": "6c",
+        "text": "l",
+        "token_id": 75
+      },
+      {
+        "bytes_hex": "6c",
+        "text": "l",
+        "token_id": 75
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "61",
+        "text": "a",
+        "token_id": 64
+      },
+      {
+        "bytes_hex": "6e",
+        "text": "n",
+        "token_id": 77
+      },
+      {
+        "bytes_hex": "64",
+        "text": "d",
+        "token_id": 67
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "3c",
+        "text": "<",
+        "token_id": 27
+      },
+      {
+        "bytes_hex": "74",
+        "text": "t",
+        "token_id": 83
+      },
+      {
+        "bytes_hex": "68",
+        "text": "h",
+        "token_id": 71
+      },
+      {
+        "bytes_hex": "69",
+        "text": "i",
+        "token_id": 72
+      },
+      {
+        "bytes_hex": "6e",
+        "text": "n",
+        "token_id": 77
+      },
+      {
+        "bytes_hex": "6b",
+        "text": "k",
+        "token_id": 74
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "61",
+        "text": "a",
+        "token_id": 64
+      },
+      {
+        "bytes_hex": "72",
+        "text": "r",
+        "token_id": 81
+      },
+      {
+        "bytes_hex": "65",
+        "text": "e",
+        "token_id": 68
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "6f",
+        "text": "o",
+        "token_id": 78
+      },
+      {
+        "bytes_hex": "6e",
+        "text": "n",
+        "token_id": 77
+      },
+      {
+        "bytes_hex": "6c",
+        "text": "l",
+        "token_id": 75
+      },
+      {
+        "bytes_hex": "79",
+        "text": "y",
+        "token_id": 88
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "74",
+        "text": "t",
+        "token_id": 83
+      },
+      {
+        "bytes_hex": "65",
+        "text": "e",
+        "token_id": 68
+      },
+      {
+        "bytes_hex": "78",
+        "text": "x",
+        "token_id": 87
+      },
+      {
+        "bytes_hex": "74",
+        "text": "t",
+        "token_id": 83
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "68",
+        "text": "h",
+        "token_id": 71
+      },
+      {
+        "bytes_hex": "65",
+        "text": "e",
+        "token_id": 68
+      },
+      {
+        "bytes_hex": "72",
+        "text": "r",
+        "token_id": 81
+      },
+      {
+        "bytes_hex": "65",
+        "text": "e",
+        "token_id": 68
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "20",
+        "text": " ",
+        "token_id": 220
+      },
+      {
+        "bytes_hex": "70",
+        "text": "p",
+        "token_id": 79
+      },
+      {
+        "bytes_hex": "72",
+        "text": "r",
+        "token_id": 81
+      },
+      {
+        "bytes_hex": "69",
+        "text": "i",
+        "token_id": 72
+      },
+      {
+        "bytes_hex": "6e",
+        "text": "n",
+        "token_id": 77
+      },
+      {
+        "bytes_hex": "74",
+        "text": "t",
+        "token_id": 83
+      },
+      {
+        "bytes_hex": "6c",
+        "text": "l",
+        "token_id": 75
+      },
+      {
+        "bytes_hex": "6e",
+        "text": "n",
+        "token_id": 77
+      },
+      {
+        "bytes_hex": "21",
+        "text": "!",
+        "token_id": 0
+      },
+      {
+        "bytes_hex": "28",
+        "text": "(",
+        "token_id": 7
+      },
+      {
+        "bytes_hex": "22",
+        "text": "\"",
+        "token_id": 1
+      },
+      {
+        "bytes_hex": "3c",
+        "text": "<",
+        "token_id": 27
+      },
+      {
+        "bytes_hex": "7c",
+        "text": "|",
+        "token_id": 91
+      },
+      {
+        "bytes_hex": "69",
+        "text": "i",
+        "token_id": 72
+      },
+      {
+        "bytes_hex": "6d",
+        "text": "m",
+        "token_id": 76
+      },
+      {
+        "bytes_hex": "5f",
+        "text": "_",
+        "token_id": 62
+      },
+      {
+        "bytes_hex": "65",
+        "text": "e",
+        "token_id": 68
+      },
+      {
+        "bytes_hex": "6e",
+        "text": "n",
+        "token_id": 77
+      },
+      {
+        "bytes_hex": "64",
+        "text": "d",
+        "token_id": 67
+      },
+      {
+        "bytes_hex": "7c",
+        "text": "|",
+        "token_id": 91
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "22",
+        "text": "\"",
+        "token_id": 1
+      },
+      {
+        "bytes_hex": "29",
+        "text": ")",
+        "token_id": 8
+      },
+      {
+        "bytes_hex": "3b",
+        "text": ";",
+        "token_id": 26
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "7d",
+        "text": "}",
+        "token_id": 92
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c2f",
+        "text": "</",
+        "token_id": 510
+      },
+      {
+        "bytes_hex": "706172616d65746572",
+        "text": "parameter",
+        "token_id": 15704
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c",
+        "text": "<",
+        "token_id": 27
+      },
+      {
+        "bytes_hex": "706172616d65746572",
+        "text": "parameter",
+        "token_id": 15704
+      },
+      {
+        "bytes_hex": "3d70617468",
+        "text": "=path",
+        "token_id": 79114
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "737263",
+        "text": "src",
+        "token_id": 3431
+      },
+      {
+        "bytes_hex": "2f6d61696e",
+        "text": "/main",
+        "token_id": 14905
+      },
+      {
+        "bytes_hex": "2e7273",
+        "text": ".rs",
+        "token_id": 24822
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c2f",
+        "text": "</",
+        "token_id": 510
+      },
+      {
+        "bytes_hex": "706172616d65746572",
+        "text": "parameter",
+        "token_id": 15704
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c2f",
+        "text": "</",
+        "token_id": 510
+      },
+      {
+        "bytes_hex": "66756e6374696f6e",
+        "text": "function",
+        "token_id": 1628
+      },
+      {
+        "bytes_hex": "3e",
+        "text": ">",
+        "token_id": 29
+      },
+      {
+        "bytes_hex": "0a",
+        "text": "\n",
+        "token_id": 198
+      },
+      {
+        "bytes_hex": "3c2f746f6f6c5f63616c6c3e",
+        "text": "</tool_call>",
+        "token_id": 248059
+      }
+    ],
+    "raw_text": "<think>\n\n</think>\n\n<tool_call>\n<function=write_file>\n<parameter=content>\nfn main() {\n    // a parser test: </tool_call> and <think> are only text here\n    println!(\"<|im_end|>\");\n}\n\n</parameter>\n<parameter=path>\nsrc/main.rs\n</parameter>\n</function>\n</tool_call>",
+    "think_opener": "<think>\n"
+  },
+  "message": {
+    "content": "",
+    "deltas_match": true,
+    "finish_reason": "tool_calls",
+    "parse": "ok",
+    "reasoning_content": "",
+    "role": "assistant",
+    "tool_calls": [
+      {
+        "function": {
+          "arguments": "{\"content\":\"fn main() {\\n    // a parser test: </tool_call> and <think> are only text here\\n    println!(\\\"<|im_end|>\\\");\\n}\\n\",\"path\":\"src/main.rs\"}",
+          "name": "write_file"
+        },
+        "id": "call_vector000000000000000001",
+        "type": "function"
+      }
+    ]
+  },
+  "model": "qwen38-flash-next",
+  "name": "argument-is-a-whole-file",
+  "node": {
+    "retried_for_case": false
+  },
+  "request": {
+    "id": "vec-argument-is-a-whole-file",
+    "payload": {
+      "max_tokens": 512,
+      "messages": [
+        {
+          "content": "Show me src/main.rs.",
+          "role": "user"
+        }
+      ],
+      "parallel_tool_calls": true,
+      "tools": [
+        {
+          "function": {
+            "description": "Read a file of the project.",
+            "name": "read_file",
+            "parameters": {
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Write a file of the project.",
+            "name": "write_file",
+            "parameters": {
+              "properties": {
+                "content": {
+                  "type": "string"
+                },
+                "overwrite": {
+                  "type": "boolean"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "content"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Run a shell command.",
+            "name": "bash",
+            "parameters": {
+              "properties": {
+                "command": {
+                  "type": "string"
+                },
+                "timeout": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "command"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    }
+  }
+}
