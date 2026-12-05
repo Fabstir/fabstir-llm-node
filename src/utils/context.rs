@@ -61,6 +61,23 @@ pub fn prompt_opens_think_block(prompt: &str) -> bool {
     prompt.ends_with("<|im_start|>assistant\n<think>\n")
 }
 
+/// How the `qwen4` template opens the model's reply (plan G4): `<think>` with no newline.
+pub const QWEN4_THINK_OPENER: &str = "<think>";
+
+/// The think opener a prompt ends with, which the engine sends to the client at the
+/// front of the first generated token's text (plan D7): [`THINK_OPENER`] for a ChatML
+/// prompt that [`prompt_opens_think_block`], [`QWEN4_THINK_OPENER`] for a prompt that
+/// ends `<|im_start|>assistant\n<think>`, `None` when the block is closed or absent.
+pub fn think_opener_for_prompt(prompt: &str) -> Option<&'static str> {
+    if prompt_opens_think_block(prompt) {
+        Some(THINK_OPENER)
+    } else if prompt.ends_with("<|im_start|>assistant\n<think>") {
+        Some(QWEN4_THINK_OPENER)
+    } else {
+        None
+    }
+}
+
 /// A prompt that is already a whole ChatML conversation, split into its messages.
 ///
 /// An OpenAI-style client (the orchestrator's OpenAI daemon, 8.67.9) renders the
@@ -84,6 +101,19 @@ pub fn prompt_opens_think_block(prompt: &str) -> bool {
 /// present one to the model; consecutive results share one such turn. The closing open
 /// assistant turn is dropped: the formatter adds the generation prompt itself.
 pub fn parse_chatml_conversation(prompt: &str) -> Option<Vec<(String, String)>> {
+    parse_chatml_conversation_for(prompt, ChatTemplate::ChatML)
+}
+
+/// [`parse_chatml_conversation`] for the loaded template (plan D10). For `qwen4`
+/// assistant turns are kept exactly as sent (its renderer gives a bare one
+/// `<think></think>`; Qwen3.8's [`EMPTY_THINK_BLOCK`] is never inserted) and `tool` /
+/// `observation` turns stay turns of their own, unfolded. For every other template
+/// the result is that of [`parse_chatml_conversation`].
+pub fn parse_chatml_conversation_for(
+    prompt: &str,
+    template: ChatTemplate,
+) -> Option<Vec<(String, String)>> {
+    let qwen4 = template == ChatTemplate::Qwen4;
     const START: &str = "<|im_start|>";
     const END: &str = "<|im_end|>";
     let mut rest = prompt.trim_start();
@@ -108,6 +138,9 @@ pub fn parse_chatml_conversation(prompt: &str) -> Option<Vec<(String, String)>> 
         let content = content.strip_suffix('\n').unwrap_or(content);
         match role {
             "system" | "user" => messages.push((role.to_string(), content.to_string())),
+            "assistant" | "tool" | "observation" if qwen4 => {
+                messages.push((role.to_string(), content.to_string()))
+            }
             // the template gives every earlier assistant turn a think block, empty when
             // the client sent no reasoning (8.67.10)
             "assistant" if content.starts_with("<think>") => {
@@ -151,10 +184,12 @@ pub fn parse_chatml_conversation(prompt: &str) -> Option<Vec<(String, String)>> 
 pub fn client_held_conversation(prompt: &str) -> Option<Vec<(String, String)>> {
     let template_name =
         std::env::var("MODEL_CHAT_TEMPLATE").unwrap_or_else(|_| "harmony".to_string());
-    if ChatTemplate::from_str(&template_name) != Some(ChatTemplate::ChatML) {
-        return None;
-    }
-    let messages = parse_chatml_conversation(prompt)?;
+    // Q4 (plan D10): `qwen4` too, through its own parse.
+    let template = match ChatTemplate::from_str(&template_name) {
+        Some(t @ (ChatTemplate::ChatML | ChatTemplate::Qwen4)) => t,
+        _ => return None,
+    };
+    let messages = parse_chatml_conversation_for(prompt, template)?;
     if messages
         .iter()
         .any(|(role, _)| role == "system" || role == "assistant")
@@ -163,6 +198,85 @@ pub fn client_held_conversation(prompt: &str) -> Option<Vec<(String, String)>> {
     } else {
         None
     }
+}
+
+/// Whether the PARSED turns of a client-held conversation carry tools (plan D10a,
+/// G16a): a turn of role `tool` or `observation`; an assistant turn containing
+/// `<tool_call>`; a system turn containing both `<tools>` and `</tools>`. Any one
+/// of them is enough. Pure: the caller decides when it applies (only for `qwen4`,
+/// [`qwen4_conversation_carries_tools`]).
+pub fn conversation_carries_tools(turns: &[(String, String)]) -> bool {
+    turns
+        .iter()
+        .any(|(role, content)| message_carries_tools(role, content))
+}
+
+/// One message of [`conversation_carries_tools`].
+fn message_carries_tools(role: &str, content: &str) -> bool {
+    match role {
+        "tool" | "observation" => true,
+        "assistant" => content.contains("<tool_call>"),
+        "system" => content.contains("<tools>") && content.contains("</tools>"),
+        _ => false,
+    }
+}
+
+fn template_is_qwen4() -> bool {
+    let template_name =
+        std::env::var("MODEL_CHAT_TEMPLATE").unwrap_or_else(|_| "harmony".to_string());
+    ChatTemplate::from_str(&template_name) == Some(ChatTemplate::Qwen4)
+}
+
+/// Plan D10a: true when the loaded template is `qwen4` and `prompt` is a
+/// client-held conversation ([`client_held_conversation`]) that carries tools
+/// ([`conversation_carries_tools`]), or (Q4.6 F3) a whole-conversation prompt that
+/// is not client-held, because it does not parse, but is structurally a tools
+/// conversation ([`raw_conversation_carries_tools`]). Such a turn is refused with
+/// `TOOL_CALLING_UNAVAILABLE` before any prompt is built. On every other template
+/// the turns are not even looked at (D5: `chatml` serves them as in 8.69.0).
+pub fn qwen4_conversation_carries_tools(prompt: &str) -> bool {
+    if !template_is_qwen4() {
+        return false;
+    }
+    match client_held_conversation(prompt) {
+        Some(turns) => conversation_carries_tools(&turns),
+        None => raw_conversation_carries_tools(prompt),
+    }
+}
+
+/// Q4.6 F3: a prompt that, trimmed at the start, begins with `<|im_start|>` and
+/// either has a `tool` or `observation` turn, or opens with a system turn whose
+/// text up to the first `<|im_end|>` holds both `<tools>` and `</tools>`. For a
+/// whole conversation the parser could not split (a tool result that contains
+/// `<|im_end|>`, a user turn that contains `<|im_start|>`). A prompt that does not
+/// begin with `<|im_start|>` never matches.
+fn raw_conversation_carries_tools(prompt: &str) -> bool {
+    const START: &str = "<|im_start|>";
+    let whole = prompt.trim_start();
+    let Some(after_start) = whole.strip_prefix(START) else {
+        return false;
+    };
+    if whole.contains("<|im_start|>tool\n") || whole.contains("<|im_start|>observation\n") {
+        return true;
+    }
+    match after_start.strip_prefix("system\n") {
+        Some(system) => {
+            let first_turn = system.split("<|im_end|>").next().unwrap_or(system);
+            first_turn.contains("<tools>") && first_turn.contains("</tools>")
+        }
+        None => false,
+    }
+}
+
+/// Q4.6 F3: true when the loaded template is `qwen4` and a client-supplied
+/// `conversation_context` (`POST /v1/inference`, the plaintext WebSocket) carries
+/// tools by the same three marks as [`conversation_carries_tools`]. On every other
+/// template the messages are not looked at.
+pub fn qwen4_context_carries_tools(context: &[Message]) -> bool {
+    template_is_qwen4()
+        && context
+            .iter()
+            .any(|m| message_carries_tools(&m.role, &m.content))
 }
 
 /// Web search results for a turn, placed for the prompt the client sent: inside a
@@ -206,8 +320,28 @@ fn build_prompt_from_window(
                 "🔧 Client sent a whole ChatML conversation ({} messages): rendered with its roles",
                 messages.len()
             );
-            return format_messages_for_template(template, messages, thinking);
+            if template != ChatTemplate::Qwen4 {
+                return format_messages_for_template(template, messages, thinking);
+            }
+            // Q4 (plan D9, D10): its user, system and tool turns are cleaned first.
+            match render_qwen4_prompt(&clean_qwen4_conversation(messages), thinking) {
+                Ok(rendered) => return rendered,
+                // Plan D10a: a conversation that carries tools never gets here from
+                // the server: every chat entry point refuses it first with
+                // TOOL_CALLING_UNAVAILABLE (`image_input::tool_calling_refusal`).
+                // This String-returning builder cannot refuse, so a direct caller
+                // (a test, a probe) gets the ordinary path below, one plain user
+                // message cleaned like any other, and an error in the log.
+                Err(e) => tracing::error!(
+                    "🔧 qwen4: client-held conversation not rendered as turns ({}): sent as one user message; the server refuses such a turn before this point",
+                    e.name()
+                ),
+            }
         }
+    }
+
+    if template == ChatTemplate::Qwen4 {
+        return build_qwen4_prompt_from_window(recent_context, prompt, thinking, history_summary);
     }
 
     // Build message list for template, stripping any pre-existing chat markers
@@ -248,6 +382,161 @@ fn build_prompt_from_window(
     format_messages_for_template(template, messages, thinking)
 }
 
+/// [`build_prompt_from_window`] for `qwen4` (plan D6, D9): stored user and system
+/// messages, the new message and the summary are cleaned of chat markers and of
+/// Qwen4's special tokens; stored assistant replies keep only their own think
+/// block ([`clean_qwen4_conversation`]).
+fn build_qwen4_prompt_from_window(
+    recent_context: &[Message],
+    prompt: &str,
+    thinking: Option<&str>,
+    history_summary: Option<&str>,
+) -> String {
+    let mut messages: Vec<(String, String)> = recent_context
+        .iter()
+        .map(|msg| (msg.role.clone(), msg.content.clone()))
+        .collect();
+    messages.push(("user".to_string(), prompt.to_string()));
+    let mut messages = clean_qwen4_conversation(messages);
+    if let Some(summary) = history_summary {
+        if let Some((_, content)) = messages.iter_mut().find(|(role, _)| role == "user") {
+            *content = merge_history_summary(&clean_qwen4_text(summary), content);
+        }
+    }
+    format_messages_for_template(ChatTemplate::Qwen4, messages, thinking)
+}
+
+/// `text` without the characters the engine's tokenizer step deletes
+/// ([`crate::inference::engine::tokenizer_keeps`], Q4.6 F1), so that cleaning sees
+/// what the tokenizer will see.
+fn drop_tokenizer_deleted(text: &str) -> String {
+    text.chars()
+        .filter(|c| crate::inference::engine::tokenizer_keeps(*c))
+        .collect()
+}
+
+/// User, system and tool text for `qwen4` (plan D9, Q4.6 F1): the characters the
+/// tokenizer step deletes dropped first, then chat markers stripped as for every
+/// template, then every special-token string of the model removed, in one linear
+/// pass.
+fn clean_qwen4_text(content: &str) -> String {
+    crate::inference::chat_template::strip_qwen4_special_tokens(&strip_chat_template_markers(
+        &drop_tokenizer_deleted(content),
+    ))
+}
+
+/// Assistant text for `qwen4` with whitespace kept byte for byte (Q4.6 F2): the
+/// characters the tokenizer step deletes and every special-token string removed,
+/// with no marker strip and no trimming.
+fn clean_qwen4_reply_text(text: &str) -> String {
+    crate::inference::chat_template::strip_qwen4_special_tokens(&drop_tokenizer_deleted(text))
+}
+
+/// A stored or client-sent assistant turn for `qwen4` (Q4.6 F2): it keeps only its
+/// own think block. A reply that starts with `<think>` is split at the first
+/// `</think>` into reasoning and rest (no `</think>`: all of it is reasoning and
+/// the block stays open); both are cleaned ([`clean_qwen4_reply_text`]) and put
+/// back as `<think>` + reasoning (+ `</think>` + rest). Any other reply is cleaned
+/// whole, and [`ChatTemplate::format_qwen4`] puts `<think></think>` in front.
+fn clean_qwen4_reply(content: &str) -> String {
+    const OPEN: &str = "<think>";
+    const CLOSE: &str = "</think>";
+    match content.strip_prefix(OPEN) {
+        Some(after) => match after.find(CLOSE) {
+            Some(end) => format!(
+                "{OPEN}{}{CLOSE}{}",
+                clean_qwen4_reply_text(&after[..end]),
+                clean_qwen4_reply_text(&after[end + CLOSE.len()..])
+            ),
+            None => format!("{OPEN}{}", clean_qwen4_reply_text(after)),
+        },
+        None => clean_qwen4_reply_text(content),
+    }
+}
+
+/// A `qwen4` message list cleaned for rendering (plan D9, Q4.6 F2): assistant
+/// turns through [`clean_qwen4_reply`] (only their own think block survives),
+/// every other turn through [`clean_qwen4_text`]. Used by all three prompt paths
+/// (the window builder, the client-held conversation, the WebSocket formatter).
+pub fn clean_qwen4_conversation(messages: Vec<(String, String)>) -> Vec<(String, String)> {
+    messages
+        .into_iter()
+        .map(|(role, content)| {
+            let cleaned = if role == "assistant" {
+                clean_qwen4_reply(&content)
+            } else {
+                clean_qwen4_text(&content)
+            };
+            (role, cleaned)
+        })
+        .collect()
+}
+
+/// Qwen4's reasoning effort for the node's thinking mode (plan D7), after
+/// `DEFAULT_THINKING_MODE` has applied: disabled → off; low → low; medium, enabled
+/// and no mode → high (the model's own default); high and xhigh → xhigh (the node's
+/// `high` is the top effort, as for Qwen3.8); anything else → high.
+pub fn qwen4_effort(mode: Option<&str>) -> &'static str {
+    match mode {
+        Some("disabled") => "off",
+        Some("low") => "low",
+        Some("high") | Some("xhigh") => "xhigh",
+        _ => "high",
+    }
+}
+
+/// The whole `qwen4` prompt for a cleaned message list (plan D6, D7): ALWAYS first
+/// the effort turn `<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n`,
+/// then the turns ([`ChatTemplate::format_qwen4`]), then the generation prompt
+/// `<|im_start|>assistant\n<think>`, closed with `</think>` when the effort is `off`.
+/// The one owner of Qwen4's effort line and prefill, for both prompt paths
+/// (`format_messages_for_template` and the WebSocket handler's formatter); Qwen3.8's
+/// reasoning sentence and think prefill never run for this template.
+pub fn render_qwen4_prompt(
+    messages: &[(String, String)],
+    thinking: Option<&str>,
+) -> Result<String, crate::inference::chat_template::Qwen4RenderError> {
+    let mode = resolve_thinking_mode(thinking);
+    let effort = qwen4_effort(mode.as_deref());
+    let turns = ChatTemplate::format_qwen4(messages)?;
+    let close = if effort == "off" { "</think>" } else { "" };
+    Ok(format!(
+        "<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n{turns}{QWEN4_THINK_OPENER}{close}"
+    ))
+}
+
+/// [`render_qwen4_prompt`] for callers that cannot refuse: a list it does not
+/// render (a `tool` turn) is rendered as its last user message
+/// alone, never with turns dropped silently, and an error is logged. Not reached
+/// from the server with tool turns: a conversation that carries tools is refused
+/// at every chat entry point first (plan D10a, `TOOL_CALLING_UNAVAILABLE`); the
+/// server's message lists hold only `system`, `user` and `assistant` turns.
+pub(crate) fn render_qwen4_prompt_or_last_user(
+    messages: &[(String, String)],
+    thinking: Option<&str>,
+) -> String {
+    match render_qwen4_prompt(messages, thinking) {
+        Ok(rendered) => rendered,
+        // Plan D10a: the server refuses such a conversation before any renderer
+        // (`image_input::tool_calling_refusal`); this is the last resort of a
+        // caller that cannot refuse.
+        Err(e) => {
+            tracing::error!(
+                "🔧 qwen4: message list not rendered as turns ({}): its last user message alone; the server refuses such a turn before this point",
+                e.name()
+            );
+            let last_user = messages
+                .iter()
+                .rev()
+                .find(|(role, _)| role == "user")
+                .map(|(_, content)| content.clone())
+                .unwrap_or_default();
+            render_qwen4_prompt(&[("user".to_string(), last_user)], thinking)
+                .expect("a single user turn always renders")
+        }
+    }
+}
+
 /// Thinking injection and template formatting for a finished message list (the tail
 /// of [`build_prompt_from_window`], shared with the whole-conversation path, 8.67.9).
 fn format_messages_for_template(
@@ -255,6 +544,12 @@ fn format_messages_for_template(
     mut messages: Vec<(String, String)>,
     thinking: Option<&str>,
 ) -> String {
+    // Q4 (plan D6): Qwen4 has its own effort turn and prefill; none of the
+    // injection and prefill below runs for it.
+    if template == ChatTemplate::Qwen4 {
+        return render_qwen4_prompt_or_last_user(&messages, thinking);
+    }
+
     // Inject thinking directive if specified (v8.17.0+)
     // Returns Some(level) when Harmony post-processing is needed
     // v8.22.3: Removed GLM-4 auto-/think injection — causes degenerate meta-reasoning
@@ -522,7 +817,16 @@ pub(crate) fn strip_markers(content: &str) -> String {
 /// - ChatML: `<|im_start|>role\ncontent<|im_end|>` → `content`
 /// - Llama2: `[INST] content [/INST]` → `content`
 fn strip_chat_template_markers(content: &str) -> String {
-    let mut result = content.to_string();
+    // Q4.6 F1 (plan D9a): look at the text as the tokenizer will see it. Only when
+    // that shows a marker is the cleaned text the one without the deleted
+    // characters; marker-free text keeps them, byte for byte as in 8.69.0 (the
+    // engine deletes them later, and `input_hash` covers the prompt string).
+    let candidate = drop_tokenizer_deleted(content);
+    let mut result = if BARE_CHAT_MARKERS.iter().any(|m| candidate.contains(m)) {
+        candidate
+    } else {
+        content.to_string()
+    };
 
     // Harmony format: <|start|>role<|message|>content<|end|>
     // We need to extract just the content part
@@ -604,8 +908,37 @@ fn strip_chat_template_markers(content: &str) -> String {
         result = result.trim().to_string();
     }
 
-    result
+    // Q4.6 F1 (plan D9a): the passes above are single passes, so a nested marker
+    // (`<|im_<|im_start|>start|>`) leaves one behind, and a pass can itself put a
+    // marker together around a character the tokenizer step deletes
+    // (`<|im_st\u{1}[INST]art|>`: the check at the top saw no marker). So look at
+    // the RESULT as the tokenizer will see it: if that shows a marker, the cleaned
+    // text is the one without the deleted characters and without any marker;
+    // otherwise the result stands, byte for byte (a marker in `result` is also in
+    // `seen`, since deleting characters cannot remove one).
+    let seen = drop_tokenizer_deleted(&result);
+    if BARE_CHAT_MARKERS.iter().any(|m| seen.contains(m)) {
+        crate::inference::chat_template::strip_tokens_linear(&seen, &BARE_CHAT_MARKERS)
+    } else {
+        result
+    }
 }
+
+/// The bare chat markers of the three families [`strip_chat_template_markers`]
+/// knows (Harmony, ChatML, GLM-4), as its own pattern lists hold them; also used by
+/// the WebSocket handler's copy (Q4.6 F1, plan D9a).
+pub(crate) const BARE_CHAT_MARKERS: [&str; 10] = [
+    "<|start|>",
+    "<|message|>",
+    "<|end|>",
+    "<|channel|>",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|system|>",
+    "<|user|>",
+    "<|assistant|>",
+    "<|observation|>",
+];
 
 /// Check if a prompt contains chat template markers
 fn is_prompt_already_formatted(prompt: &str) -> bool {

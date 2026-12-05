@@ -4123,6 +4123,22 @@ async fn simple_inference_handler(
         )
             .into_response();
     }
+    // Q4 (plan D10a): a `qwen4` host refuses a client-held conversation that
+    // carries tools, before any prompt is built; nothing billed.
+    if let Some(refusal) = crate::api::image_input::tool_calling_refusal(
+        &request.prompt,
+        &request.conversation_context,
+    ) {
+        warn!(
+            "{}: POST /v1/inference refused (a qwen4 host, a conversation that carries tools)",
+            refusal.code()
+        );
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::response::Json(refusal.rest_body()),
+        )
+            .into_response();
+    }
     let client_ip = "127.0.0.1".to_string();
 
     match server.handle_inference_request(request, client_ip).await {
@@ -6809,6 +6825,17 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                     continue;
                                                                 }
 
+                                                                // Q4 (plan D10a): on a `qwen4` host a client-held conversation that
+                                                                // carries tools is refused here, before any image is read (and billed)
+                                                                // and before turn planning builds a prompt; nothing stored or billed.
+                                                                if let Some(refusal) = crate::api::image_input::tool_calling_refusal(&plaintext_prompt, &[]) {
+                                                                    warn!("{}: encrypted chat turn refused (a qwen4 host, a client-held conversation that carries tools)", refusal.code());
+                                                                    if !send_image_refusal(&mut ws_sender, &refusal, current_session_id.as_deref(), json_msg.get("id")).await {
+                                                                        break;
+                                                                    }
+                                                                    continue;
+                                                                }
+
                                                                 // Vision pre-processing: route images to VLM sidecar (v8.15.3+).
                                                                 // D21: images are read or the message is refused here, before
                                                                 // inference, with nothing billed.
@@ -7866,6 +7893,38 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                             server.native_image_host().await,
                             carried_imgs.len(),
                         ) {
+                            if !send_image_refusal(
+                                &mut ws_sender,
+                                &refusal,
+                                session_id.as_deref(),
+                                json_msg.get("id"),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        // Q4 (plan D10a): a `qwen4` host refuses a conversation that carries
+                        // tools, in the prompt or (Q4.6 F3) in the client's
+                        // `conversation_context`, before any image is read or prompt built.
+                        // A context that does not parse here fails the request's own parse
+                        // below, unserved.
+                        let client_context: Vec<crate::job_processor::Message> = request_value
+                            .get("conversation_context")
+                            .and_then(|v| serde_json::from_value(v.clone()).ok())
+                            .unwrap_or_default();
+                        if let Some(refusal) = crate::api::image_input::tool_calling_refusal(
+                            request_value
+                                .get("prompt")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(""),
+                            &client_context,
+                        ) {
+                            warn!(
+                                "{}: plaintext chat turn refused (a qwen4 host, a conversation that carries tools)",
+                                refusal.code()
+                            );
                             if !send_image_refusal(
                                 &mut ws_sender,
                                 &refusal,

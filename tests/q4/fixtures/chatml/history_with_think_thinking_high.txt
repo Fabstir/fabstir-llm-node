@@ -1,0 +1,22 @@
+<|im_start|>system
+Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>
+<|im_start|>user
+Name a primary colour.<|im_end|>
+<|im_start|>assistant
+<think>
+The user wants one primary colour.
+</think>
+
+Red.<|im_end|>
+<|im_start|>user
+And another one?<|im_end|>
+<|im_start|>assistant
+<think>
+A different one.
+</think>
+
+Blue.<|im_end|>
+<|im_start|>user
+And a third?<|im_end|>
+<|im_start|>assistant
+<think>

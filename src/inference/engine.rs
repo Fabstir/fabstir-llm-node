@@ -72,15 +72,17 @@ pub fn render_token_like_0_1_154(model: &LlamaModel, token: LlamaToken) -> Resul
 /// This is necessary when prompt content comes from PDFs or other binary sources
 /// that may contain embedded null bytes or invalid Unicode.
 fn sanitize_prompt_for_tokenizer(prompt: &str) -> String {
-    prompt
-        .chars()
-        .filter(|c| {
-            // Remove null bytes (critical - causes NulError)
-            // Remove other C0 control characters except common whitespace
-            // Keep: tab (0x09), newline (0x0A), carriage return (0x0D)
-            *c != '\0' && (*c >= ' ' || *c == '\t' || *c == '\n' || *c == '\r')
-        })
-        .collect()
+    prompt.chars().filter(|c| tokenizer_keeps(*c)).collect()
+}
+
+/// Whether the tokenizer step keeps `c` ([`sanitize_prompt_for_tokenizer`]): it
+/// deletes NUL (a C string terminator, NulError) and the other C0 control
+/// characters except tab (0x09), newline (0x0A) and carriage return (0x0D).
+/// Q4.6 (plan D9, D9a): message cleaning (`utils::context`) drops the same
+/// characters BEFORE it looks for special-token strings, through this one
+/// predicate, so that it sees what the tokenizer will see and the two cannot drift.
+pub fn tokenizer_keeps(c: char) -> bool {
+    c != '\0' && (c >= ' ' || c == '\t' || c == '\n' || c == '\r')
 }
 
 /// Clamp a requested `max_tokens` to the context room that actually remains.
@@ -1202,10 +1204,10 @@ impl LlmEngine {
                     stop_ids.iter().map(|t| t.0).collect::<Vec<_>>()
                 );
 
-                // U10: the turn marker, for ChatML only and only when it is
-                // exactly one token. Other templates take no snapshot.
+                // U10: the turn marker, for ChatML and Qwen4 (Q4, plan D8) and only
+                // when it is exactly one token. Other templates take no snapshot.
                 let turn_marker = if effective_owner.is_some()
-                    && matches!(template, crate::inference::ChatTemplate::ChatML)
+                    && crate::inference::chat_template::takes_turn_snapshots(template)
                 {
                     let marker = tokenize_like_0_1_154(&model.model, "<|im_start|>", false);
                     if marker.len() == 1 {
@@ -1590,8 +1592,7 @@ impl LlmEngine {
             // text, as when the model wrote it. 8.67.11: in the SAME frame, never a frame of
             // its own: the server bills one token per streamed frame, and an extra frame
             // billed every reply one token it never generated.
-            let mut think_opener = crate::utils::context::prompt_opens_think_block(&request.prompt)
-                .then_some(crate::utils::context::THINK_OPENER);
+            let mut think_opener = crate::utils::context::think_opener_for_prompt(&request.prompt);
             // NV2 (plan D5): `n_cur` counts CELLS (the limit and the counts);
             // a generated token's POSITION is `n_cur + gen_pos_offset`, which
             // is `n_cur` itself for a text prompt.
@@ -2311,6 +2312,23 @@ impl LlmEngine {
                 let sanitized = sanitize_prompt_for_tokenizer(text);
                 tokenize_like_0_1_154(&model.model, &sanitized, false).len()
             })
+            .collect())
+    }
+
+    /// The token ids of `text` with the loaded model's tokenizer, tokenised as
+    /// the engine tokenises a prompt (special tokens parsed) but WITHOUT the BOS
+    /// token. For probes and tests that compare with a model's published
+    /// reference ids (Q4, plan Q4.4). BLOCKING: waits for the models mutex.
+    #[doc(hidden)]
+    pub fn token_ids(&self, model_id: &str, text: &str) -> Result<Vec<i32>> {
+        let models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        let model = models
+            .get(model_id)
+            .ok_or_else(|| anyhow!("Model {} is not loaded in memory", model_id))?;
+        let sanitized = sanitize_prompt_for_tokenizer(text);
+        Ok(tokenize_like_0_1_154(&model.model, &sanitized, false)
+            .into_iter()
+            .map(|t| t.0)
             .collect())
     }
 

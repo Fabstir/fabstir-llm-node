@@ -16,6 +16,9 @@ pub const IMAGE_INPUT_FAILED: &str = "IMAGE_INPUT_FAILED";
 pub const IMAGE_INPUT_TOO_MANY: &str = "IMAGE_INPUT_TOO_MANY";
 /// NV1: the host is busy reading other images; try again in a moment.
 pub const IMAGE_INPUT_BUSY: &str = "IMAGE_INPUT_BUSY";
+/// Q4 (plan D10a, 8.70.0): a `qwen4` host and a client-held conversation that
+/// carries tool definitions, tool calls or tool results.
+pub const TOOL_CALLING_UNAVAILABLE: &str = "TOOL_CALLING_UNAVAILABLE";
 
 /// Images per message when `MAX_IMAGES_PER_MESSAGE` is unset (or not a whole
 /// number of at least 1).
@@ -32,6 +35,9 @@ pub fn max_images_per_message_from_env(raw: Option<String>) -> usize {
 }
 
 /// Why a message carrying images is refused. Nothing is billed for either.
+/// Q4 (plan D10a): also the one refusal that is not about images,
+/// [`ImageRefusal::ToolCallingUnavailable`], so that it is sent as the same frame
+/// pair by the same code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageRefusal {
     /// No vision path on this host (`capabilities.imageInput` false), or REST.
@@ -55,6 +61,9 @@ pub enum ImageRefusal {
     /// NV1 (D3): no decode slot came free in time (other chats' images are
     /// being read).
     Busy,
+    /// Q4 (plan D10a): a `qwen4` host was sent a client-held conversation that
+    /// carries tools ([`tool_calling_refusal`]).
+    ToolCallingUnavailable,
 }
 
 /// Bytes as decimal megabytes with one decimal place (the SDK's 10 MB is
@@ -76,6 +85,7 @@ impl ImageRefusal {
             | ImageRefusal::NotForAdapter { .. }
             | ImageRefusal::NotForModel { .. } => IMAGE_INPUT_UNAVAILABLE,
             ImageRefusal::Busy => IMAGE_INPUT_BUSY,
+            ImageRefusal::ToolCallingUnavailable => TOOL_CALLING_UNAVAILABLE,
         }
     }
 
@@ -125,6 +135,11 @@ impl ImageRefusal {
             ImageRefusal::Busy => "This host is busy reading other images. Nothing was billed. \
                  Try again in a moment."
                 .to_string(),
+            ImageRefusal::ToolCallingUnavailable => "This host's model does not take tools yet, \
+                 so a conversation that carries tool definitions, tool calls or tool results was \
+                 not run. Nothing was billed. Send it to a host that offers tool calling, or send \
+                 the conversation without tools."
+                .to_string(),
         }
     }
 
@@ -156,8 +171,15 @@ impl ImageRefusal {
     }
 
     /// The REST body (`POST /v1/inference`). That route never reads images,
-    /// on any host, so its message says where images are read.
+    /// on any host, so its message says where images are read. The tools
+    /// refusal (plan D10a) carries its own message.
     pub fn rest_body(&self) -> Value {
+        if *self == ImageRefusal::ToolCallingUnavailable {
+            return json!({
+                "error": self.code(),
+                "message": self.message(),
+            });
+        }
         json!({
             "error": self.code(),
             "message": "POST /v1/inference never reads images. Nothing was billed. Send them over \
@@ -165,6 +187,24 @@ impl ImageRefusal {
                         capabilities.imageInput is true.",
         })
     }
+}
+
+/// Q4 (plan D10a): the refusal for a turn that carries tools on a `qwen4` host:
+/// its prompt is a whole conversation that carries tools
+/// ([`crate::utils::context::qwen4_conversation_carries_tools`]), or (Q4.6 F3) the
+/// client-supplied `conversation_context` does
+/// ([`crate::utils::context::qwen4_context_carries_tools`]). `None` on every other
+/// template and for every other turn. Every chat entry point (encrypted and
+/// plaintext WebSocket, `POST /v1/inference`) asks this before it builds a prompt
+/// or reads an image; the encrypted WebSocket passes no context (its history is
+/// the node's own store, roles user and assistant only).
+pub fn tool_calling_refusal(
+    prompt: &str,
+    conversation_context: &[crate::job_processor::Message],
+) -> Option<ImageRefusal> {
+    (crate::utils::context::qwen4_conversation_carries_tools(prompt)
+        || crate::utils::context::qwen4_context_carries_tools(conversation_context))
+    .then_some(ImageRefusal::ToolCallingUnavailable)
 }
 
 fn is_blank(v: &Value) -> bool {

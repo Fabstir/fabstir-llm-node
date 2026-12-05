@@ -1,0 +1,23 @@
+<|im_start|>user
+Count item 2.<|im_end|>
+<|im_start|>assistant
+Item 3 counted.<|im_end|>
+<|im_start|>user
+Count item 4.<|im_end|>
+<|im_start|>assistant
+Item 5 counted.<|im_end|>
+<|im_start|>user
+Count item 6.<|im_end|>
+<|im_start|>assistant
+Item 7 counted.<|im_end|>
+<|im_start|>user
+Count item 8.<|im_end|>
+<|im_start|>assistant
+Item 9 counted.<|im_end|>
+<|im_start|>user
+Count item 10.<|im_end|>
+<|im_start|>assistant
+Item 11 counted.<|im_end|>
+<|im_start|>user
+Count item 12.<|im_end|>
+<|im_start|>assistant

@@ -3,25 +3,41 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.69.0-native-image-input-2026-12-03";
+pub const VERSION: &str = "v8.70.0-qwen4-llama-1.1.1-2026-12-05";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.69.0";
+pub const VERSION_NUMBER: &str = "8.70.0";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
 
 /// Minor version number
-pub const VERSION_MINOR: u32 = 69;
+pub const VERSION_MINOR: u32 = 70;
 
 /// Patch version number
 pub const VERSION_PATCH: u32 = 0;
 
 /// Build date
-pub const BUILD_DATE: &str = "2026-12-03";
+pub const BUILD_DATE: &str = "2026-12-05";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.70.0 (Q4): MODEL_CHAT_TEMPLATE=qwen4 renders Qwen4's own prompt layout (a first system turn with the
+    // reasoning effort, "<think>" with no newline, a think block on every earlier assistant turn). The node's thinking
+    // modes map to its efforts: disabled = off, low = low, medium / enabled / unset = high, high = xhigh. The reasoning
+    // opener such a host sends at the front of the first chunk is "<think>" (ChatML hosts: "<think>" and a newline).
+    "qwen4-chat-template",
+    // v8.70.0 (Q4): llama.cpp v1.1.1 (the first release that loads Qwen4-35B-A3B), through a fork of the Rust binding
+    // pinned by commit (llama-cpp-2 0.1.162 = upstream main + their open PR #1202 + the v1.1.1 bump). Every behaviour
+    // of the "llama-cpp-0.1.161" marker below still holds.
+    "llama-cpp-v1.1.1",
+    // v8.70.0 (Q4, D10a): a qwen4 host refuses a conversation that carries tool definitions, tool calls or tool
+    // results with TOOL_CALLING_UNAVAILABLE (an error frame, then stream_end with tokens_used 0; 400 on REST);
+    // nothing is billed. Hosts with other templates are unchanged.
+    "tool-calling-unavailable-code",
+    // v8.70.0 (Q4, D9a): message text is cleaned of chat markers AFTER the characters the tokenizer step deletes
+    // are taken into account, and nested markers are removed too, on every template. Ordinary text is unchanged.
+    "chat-marker-cleaning-hardened",
     // v8.69.0 (NV1): a host that sets LLAMA_MMPROJ_PATH reads chat images with the loaded model's own vision projector:
     // no sidecar, encrypted WebSocket chats only, images not billed, the proof commitment covers their digests, the
     // images stay with their message while it is in the window. Whether a host has it is capabilities.imageInput.
@@ -881,6 +897,8 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.70.0 - Qwen4 chat template, llama.cpp v1.1.1 (Dec 2026); additive on the wire
+    "v8.70.0: additive on the wire, and no change on a host that keeps its settings. llama.cpp is v1.1.1. New value MODEL_CHAT_TEMPLATE=qwen4 for Qwen4-35B-A3B: the thinking modes map to its efforts (disabled = off, low = low, medium, enabled and unset = high, high = xhigh), and the reasoning opener at the front of the first chunk is \"<think>\" with no newline (ChatML hosts still send \"<think>\" and a newline). New refusal code TOOL_CALLING_UNAVAILABLE, sent only by a qwen4 host: a conversation that carries tool definitions, tool calls or tool results (in a client-held prompt or in conversation_context) is not run; error frame then stream_end with tokens_used 0 on the WebSocket, 400 on REST; nothing is billed. Agents that write tools into the prompt keep working on ChatML hosts. On every template, chat markers hidden in message text behind control characters or nesting are now removed too; ordinary text is unchanged. Markers: qwen4-chat-template, llama-cpp-v1.1.1, tool-calling-unavailable-code, chat-marker-cleaning-hardened.",
     // v8.69.0 - native image input (Dec 3, 2026); additive, off unless the host sets LLAMA_MMPROJ_PATH
     "v8.69.0: additive on the wire. A host with LLAMA_MMPROJ_PATH (and LLAMA_MMPROJ_SHA256) reads images attached to an encrypted WebSocket chat message with the chat model itself; capabilities.imageInput is true. Images are not billed; stream_end.usage gains image_tokens and images_carried on a turn whose prompt holds images (vlm_tokens never appears on such a host). The prompt commitment of such a turn covers the images' SHA-256 digests (\"fabstir-prompt-images-v1\" format, docs/API.md); a text turn commits as before. New refusals: images on the plaintext WebSocket or in a LoRA session, or for another model, IMAGE_INPUT_UNAVAILABLE; a message over 40 MB of images, a chat or host over its image budget, IMAGE_INPUT_TOO_MANY. On every host, /v1/ws now accepts messages and frames up to WS_MAX_MESSAGE_BYTES (default 128 MiB; before 64 MiB per message and 16 MiB per frame). Marker: native-image-input.",
     // v8.68.1 - the summary's time limit on the progress frame (Dec 2, 2026); additive
@@ -1531,6 +1549,11 @@ mod tests {
         assert!(FEATURES.contains(&"session-history-compaction"));
         // v8.68.1
         assert!(FEATURES.contains(&"compaction-limit-on-frame"));
+        // v8.70.0
+        assert!(FEATURES.contains(&"qwen4-chat-template"));
+        assert!(FEATURES.contains(&"llama-cpp-v1.1.1"));
+        assert!(FEATURES.contains(&"tool-calling-unavailable-code"));
+        assert!(FEATURES.contains(&"chat-marker-cleaning-hardened"));
         // v8.69.0
         assert!(FEATURES.contains(&"native-image-input"));
         assert!(FEATURES.contains(&"ws-message-limit-128mib"));
@@ -1783,15 +1806,15 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.69.0"));
-        assert!(version.contains("2026-12-03"));
+        assert!(version.contains("8.70.0"));
+        assert!(version.contains("2026-12-05"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.69.0-native-image-input-2026-12-03");
-        assert_eq!(VERSION_NUMBER, "8.69.0");
-        assert_eq!(BUILD_DATE, "2026-12-03");
+        assert_eq!(VERSION, "v8.70.0-qwen4-llama-1.1.1-2026-12-05");
+        assert_eq!(VERSION_NUMBER, "8.70.0");
+        assert_eq!(BUILD_DATE, "2026-12-05");
     }
 
     #[test]

@@ -1,0 +1,11 @@
+<|im_start|>user
+[Summary of the earlier part of this conversation. The full text no longer fits in the context, so the host summarised it.]
+The user asked about colours; the assistant named red and blue.
+[End of summary. The conversation continues below.]
+
+Which one is warmer?<|im_end|>
+<|im_start|>assistant
+Red is the warmer colour.<|im_end|>
+<|im_start|>user
+And the cooler one?<|im_end|>
+<|im_start|>assistant

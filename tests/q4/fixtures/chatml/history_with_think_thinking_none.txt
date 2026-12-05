@@ -1,0 +1,19 @@
+<|im_start|>user
+Name a primary colour.<|im_end|>
+<|im_start|>assistant
+<think>
+The user wants one primary colour.
+</think>
+
+Red.<|im_end|>
+<|im_start|>user
+And another one?<|im_end|>
+<|im_start|>assistant
+<think>
+A different one.
+</think>
+
+Blue.<|im_end|>
+<|im_start|>user
+And a third?<|im_end|>
+<|im_start|>assistant

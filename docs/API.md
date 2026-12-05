@@ -495,6 +495,28 @@ followed by `{ "type": "stream_end", "reason": "error", "tokens_used": 0, "id": 
 other pre-inference refusals (the message never contains user content). The session stays open: resend without the images,
 or pick a host whose `capabilities.imageInput` is `true`.
 
+#### Tools on a `qwen4` host (v8.70.0+)
+
+From 8.70.0 a host whose `MODEL_CHAT_TEMPLATE` is `qwen4` does not take tools yet. A conversation that carries tool
+definitions, tool calls or tool results is refused BEFORE inference with `TOOL_CALLING_UNAVAILABLE`, and before any
+attached image is read. It is refused wherever the conversation comes from:
+
+- a client that sends the whole conversation itself as the prompt (8.67.9, for example the orchestrator's OpenAI daemon);
+- a `conversation_context` that the client sends with the request (`POST /v1/inference` and the plaintext WebSocket; the
+  encrypted WebSocket builds its history from the host's own store and takes no client context).
+
+A conversation carries tools when any one of these holds: a `system` message holds a `<tools>` ... `</tools>` block; a
+message has the role `tool` or `observation`; an `assistant` message holds a `<tool_call>`. A whole-conversation prompt
+that the host cannot split into turns (for example a tool result that itself contains `<|im_end|>`) is refused as well
+when it begins with `<|im_start|>` and either has a `tool` or `observation` turn or opens with a `system` turn that holds
+a `<tools>` ... `</tools>` block. The refusal is the image refusals' pair on the
+WebSocket, encrypted and plaintext: an `error` frame with the code, then `stream_end` with `tokens_used` 0. On
+`POST /v1/inference` it is `400 {"error":"TOOL_CALLING_UNAVAILABLE","message":...}`. Nothing is billed, nothing is
+stored in the session and nothing reaches the model. The message never contains user content and reads: "This host's
+model does not take tools yet, so a conversation that carries tool definitions, tool calls or tool results was not run.
+Nothing was billed. Send it to a host that offers tool calling, or send the conversation without tools." Only a `qwen4` host sends this code: a `chatml` host serves the same conversation exactly as before, and a
+`qwen4` conversation without tools is served as usual.
+
 An entry counts as an image unless it is `null`, an empty string, or an object whose fields other than `format` are all
 null or empty. An `images` value that is not an array but is not empty (for example one object) counts as one image.
 Where images go:
@@ -778,6 +800,10 @@ Submit a text generation request to a specific model.
 >
 > **Images (v8.67.2+).** This route never reads images. A body carrying a non-empty `images` field is refused with
 > `400 {"error":"IMAGE_INPUT_UNAVAILABLE"}` before inference, nothing billed (before 8.67.2 the field was ignored).
+>
+> **Tools on a `qwen4` host (v8.70.0+).** A `prompt` that is a whole conversation, or a `conversation_context`,
+> carrying tool definitions, tool calls or tool results is refused on a `qwen4` host with `400 {"error":"TOOL_CALLING_UNAVAILABLE"}` before inference,
+> nothing billed (see [Tools on a `qwen4` host](#tools-on-a-qwen4-host-v8700)).
 
 #### Request
 
@@ -819,7 +845,7 @@ Content-Type: application/json
 | `web_search` | Boolean | No | absent | Enable web search before inference. Works with both streaming and non-streaming modes (v8.7.0+, streaming support v8.7.5+). Opt-in since v8.66.0 (marker `web-search-opt-in`): only an explicit `true` searches; an absent field or `false` never does, on every path (REST and WebSocket, encrypted and plaintext). The node no longer detects search intent from the prompt. |
 | `max_searches` | Integer | No | 5 | Maximum number of search queries (1-20) |
 | `search_queries` | Array<String> | No | null | Custom search queries (if null, derived from prompt) |
-| `thinking` | String | No | null | Thinking/reasoning mode (v8.17.0+). Values: `"enabled"`, `"disabled"`, `"low"`, `"medium"`, `"high"`. Harmony template maps to `Reasoning: none/low/medium/high` in system prompt. GLM-4 template maps to `/think` prefix when explicitly enabled (v8.22.4: no longer auto-injected). ChatML template maps to Qwen's own reasoning-effort instruction at the head of the system message — `low` and `high` (= Qwen's `xhigh`) inject a sentence, `medium`/`enabled` inject nothing (matching Qwen's template, which sets no instruction for medium), and `disabled` prefills an empty `<think></think>` on the assistant turn (v8.46.0+). Can also set globally via `DEFAULT_THINKING_MODE` env var. |
+| `thinking` | String | No | null | Thinking/reasoning mode (v8.17.0+). Values: `"enabled"`, `"disabled"`, `"low"`, `"medium"`, `"high"`. Harmony template maps to `Reasoning: none/low/medium/high` in system prompt. GLM-4 template maps to `/think` prefix when explicitly enabled (v8.22.4: no longer auto-injected). ChatML template maps to Qwen's own reasoning-effort instruction at the head of the system message — `low` and `high` (= Qwen's `xhigh`) inject a sentence, `medium`/`enabled` inject nothing (matching Qwen's template, which sets no instruction for medium), and `disabled` prefills an empty `<think></think>` on the assistant turn (v8.46.0+). The `qwen4` template (v8.70.0+) states the effort in a system turn of its own, `Reasoning effort is set to {effort}.`, at the head of the prompt: `disabled` maps to `off` (the assistant turn then opens with an empty `<think></think>`), `low` to `low`, `medium`, `enabled` or no mode to `high` (the model's own default), and `high` to `xhigh`. On `qwen4` an unknown `thinking` string maps to effort `high`, whatever `DEFAULT_THINKING_MODE` is; where the value is not validated (the WebSocket) `xhigh` is accepted and means the top effort, as `high` does. With thinking on, the reasoning opener the client receives at the front of the first chunk is `<think>` with no newline on `qwen4` (a ChatML host sends `<think>` and a newline). Can also set globally via `DEFAULT_THINKING_MODE` env var. |
 | `repeat_penalty` | Float | No | 1.1 | Repetition penalty (v8.21.3+). 1.0 = disabled. Penalizes tokens already seen in the last `penalty_last_n` tokens. Also configurable via `REPEAT_PENALTY` env var. |
 | `frequency_penalty` | Float | No | 0.0 | Frequency-based penalty (v8.21.3+). Subtracts `frequency_penalty * token_count` from logits. Also configurable via `FREQUENCY_PENALTY` env var. |
 | `presence_penalty` | Float | No | 0.0 | Presence-based penalty (v8.21.3+). Subtracts a flat value for any previously seen token. Also configurable via `PRESENCE_PENALTY` env var. |
@@ -912,6 +938,29 @@ The node automatically formats prompts using model-specific chat templates to en
 | **ChatML** | GPT-style models | `<\|im_start\|>user\n{user}<\|im_end\|>\n<\|im_start\|>assistant\n` |
 | **Vicuna** | Vicuna models | `USER: {user}\nASSISTANT:` |
 | **Plain** | Fallback | No special formatting |
+| **Qwen4** (v8.70.0+) | Qwen4 models | `<\|im_start\|>system\nReasoning effort is set to {effort}.<\|im_end\|>\n<\|im_start\|>user\n{user}<\|im_end\|>\n<\|im_start\|>assistant\n<think>` |
+
+The host sets its template with `MODEL_CHAT_TEMPLATE`: `default`, `llama2`, `vicuna`, `harmony`, `chatml`, `glm4` or
+(v8.70.0+) `qwen4`.
+
+For `qwen4` user, system and tool text, and the history summary, lose the model's special-token strings (every token
+its tokenizer marks as special, among them `<|im_start|>`, `<|im_end|>`, `<|endoftext|>`, `<think>`, `</think>`,
+`<tool_call>` and `<tool_response>`) before the prompt is built, so message text can never become a control token. The
+cleaning first drops the control characters that the host deletes before tokenising (U+0000 to U+001F apart from tab,
+line feed and carriage return), so a token cannot be put together from pieces split by such a character, and it
+removes nested forms such as `<|im_<|im_start|>start|>` as well. Assistant replies held in the history keep only their
+own think block: a reply that begins with `<think>` keeps that tag and its first `</think>`, every other special-token
+string is removed from its reasoning and its answer, and whitespace is kept exactly; a reply without a think block gets
+an empty `<think></think>` in front. A message whose role the template does not know is left out, and the rest of the
+conversation is kept. A user who types such a string literally loses it: the model does not see it, where the model's
+own reference encoder would keep it as plain text.
+
+On every template (v8.70.0+) each of these chat markers is removed from message text wherever it appears: Harmony
+`<|start|>`, `<|message|>`, `<|end|>`, `<|channel|>`; ChatML `<|im_start|>`, `<|im_end|>`; GLM-4 `<|system|>`, `<|user|>`,
+`<|assistant|>`, `<|observation|>`. That includes forms that only become a marker once something else is removed: a
+marker nested inside another, or one split by a control character that the tokenizer step deletes. Before 8.70.0 such
+forms passed, and a lone `<|channel|>` or `<|assistant|>` was kept. Text that holds none of these markers is unchanged,
+byte for byte.
 
 #### Automatic Template Detection
 
@@ -3176,6 +3225,7 @@ After cancellation, the session is immediately ready for new prompts — the can
 | `IMAGE_INPUT_UNAVAILABLE` | The message carries images and this host has no vision path (v8.67.2+); nothing billed | Resend without images, or use a host with `capabilities.imageInput: true` |
 | `IMAGE_INPUT_FAILED` | The host's vision sidecar could not read an attached image (v8.67.2+); nothing billed | Retry later, or resend without that image |
 | `IMAGE_INPUT_TOO_MANY` | More images on one message than the host's `MAX_IMAGES_PER_MESSAGE` (default 8) (v8.67.2+); nothing billed | Split the images over several messages |
+| `TOOL_CALLING_UNAVAILABLE` | A `qwen4` host was sent a whole conversation that carries tool definitions, tool calls or tool results (v8.70.0+); followed by `stream_end` with `tokens_used` 0, 400 on REST; nothing billed | Send it to a host that offers tool calling, or send the conversation without tools |
 
 ---
 

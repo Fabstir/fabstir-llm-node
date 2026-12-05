@@ -1,0 +1,5 @@
+<|im_start|>system
+You are a helpful assistant.<|im_end|>
+<|im_start|>user
+Summarise the water cycle in one sentence.<|im_end|>
+<|im_start|>assistant

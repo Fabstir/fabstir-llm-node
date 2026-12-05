@@ -1,0 +1,13 @@
+<|im_start|>system
+You are a helpful assistant.<|im_end|>
+<|im_start|>user
+Name a fruit.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+An apple.<|im_end|>
+<|im_start|>user
+<__fabstir_media_FIXTURE__>And a vegetable?<|im_end|>
+<|im_start|>assistant

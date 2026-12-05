@@ -23,6 +23,10 @@ pub enum ChatTemplate {
     ChatML,
     /// GLM-4 format: "<|system|>\n...<|user|>\n...<|assistant|>\n"
     Glm4,
+    /// Qwen4 (Qwen4-35B-A3B): ChatML turns behind an effort system turn, with a
+    /// think block in every assistant turn (plan `IMPLEMENTATION-QWEN4-HOST2.md`
+    /// G4, D6). The full prompt is built by `utils::context::render_qwen4_prompt`.
+    Qwen4,
 }
 
 impl ChatTemplate {
@@ -35,6 +39,7 @@ impl ChatTemplate {
             "harmony" | "gpt-oss-20b" => Some(Self::Harmony), // GPT-OSS-20B REQUIRES Harmony format
             "chatml" | "chat-ml" => Some(Self::ChatML),
             "glm4" | "glm-4" | "glm4-flash" | "glm-4.7-flash" => Some(Self::Glm4),
+            "qwen4" => Some(Self::Qwen4),
             _ => None,
         }
     }
@@ -48,6 +53,7 @@ impl ChatTemplate {
             Self::Harmony => "harmony",
             Self::ChatML => "chatml",
             Self::Glm4 => "glm4",
+            Self::Qwen4 => "qwen4",
         }
     }
 
@@ -62,6 +68,7 @@ impl ChatTemplate {
             Self::Harmony => vec!["<|return|>", "<|end|>"],
             Self::ChatML => vec!["<|im_end|>"],
             Self::Glm4 => vec!["<|user|>", "<|observation|>", "<|endoftext|>", "</think>"],
+            Self::Qwen4 => vec!["<|im_end|>"],
         }
     }
 
@@ -95,6 +102,11 @@ impl ChatTemplate {
             Self::Harmony => self.format_harmony(messages),
             Self::ChatML => self.format_chatml(messages),
             Self::Glm4 => self.format_glm4_with_thinking(messages, thinking),
+            // The node's two prompt paths call `render_qwen4_prompt` themselves; this
+            // arm serves direct callers (tests, probes) with the same text.
+            Self::Qwen4 => {
+                crate::utils::context::render_qwen4_prompt_or_last_user(messages, thinking)
+            }
         }
     }
 
@@ -311,6 +323,149 @@ impl ChatTemplate {
         prompt.push_str("<|im_start|>assistant\n");
         prompt
     }
+
+    /// Qwen4's turns (plan D6, D7), ending with the open `<|im_start|>assistant\n`;
+    /// the effort turn in front and the think prefill behind are added by
+    /// `utils::context::render_qwen4_prompt`, which is what callers use.
+    ///
+    /// System and user turns as ChatML. An assistant turn that begins with `<think>`
+    /// is written verbatim: as stored, apart from special-token strings and
+    /// tokenizer-deleted characters removed by the caller's cleaning
+    /// (`utils::context::clean_qwen4_conversation`, plan D9, Q4.6 F2), which keeps
+    /// only the reply's own leading `<think>` and first `</think>`; whitespace is
+    /// kept byte for byte (it is what the model wrote and what the kept context
+    /// holds). Any other gets `<think></think>` in front, as the model's template
+    /// gives every earlier assistant turn a think block.
+    ///
+    /// A message whose role it does not know is dropped, alone, as
+    /// [`ChatTemplate::format_chatml`] drops it (Q4.6 F3). `tool`/`observation`
+    /// turns are [`Qwen4RenderError::CarriesTools`] (plan D10a: refused before
+    /// any prompt is built).
+    pub fn format_qwen4(messages: &[(String, String)]) -> Result<String, Qwen4RenderError> {
+        let mut prompt = String::new();
+        for (role, content) in messages {
+            match role.as_str() {
+                "system" | "user" => {
+                    prompt.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+                }
+                "assistant" if content.starts_with("<think>") => {
+                    prompt.push_str(&format!("<|im_start|>assistant\n{content}<|im_end|>\n"));
+                }
+                "assistant" => {
+                    prompt.push_str(&format!(
+                        "<|im_start|>assistant\n<think></think>{content}<|im_end|>\n"
+                    ));
+                }
+                "tool" | "observation" => return Err(Qwen4RenderError::CarriesTools),
+                _ => {}
+            }
+        }
+        prompt.push_str("<|im_start|>assistant\n");
+        Ok(prompt)
+    }
+}
+
+/// Why a conversation is not rendered for `qwen4`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Qwen4RenderError {
+    /// It has a `tool` or `observation` turn (plan D10a: refused with
+    /// `TOOL_CALLING_UNAVAILABLE`, Q4.3b).
+    CarriesTools,
+}
+
+impl Qwen4RenderError {
+    /// The variant's name, for logs (it never carries client text).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Qwen4RenderError::CarriesTools => "CarriesTools",
+        }
+    }
+}
+
+/// Every special token of Qwen4-35B-A3B: each `added_tokens_decoder` entry marked
+/// `"special": true` in `Qwen/Qwen4-35B-A3B` `tokenizer_config.json`
+/// (https://huggingface.co/Qwen/Qwen4-35B-A3B/raw/main/tokenizer_config.json, read
+/// 4 December 2026), ids 248044 to 248076 in id order. The engine tokenises with
+/// special tokens ON, so any of these left in user or system text would become a
+/// control token: `qwen4` removes them from that text (plan D9).
+///
+/// Six added tokens in that id range are NOT here, on purpose: `<|fim_prefix|>`
+/// (248060), `<|fim_middle|>` (248061), `<|fim_suffix|>` (248062), `<|fim_pad|>`
+/// (248063), `<|repo_name|>` (248064) and `<|file_sep|>` (248065), marked
+/// `"special": false`. The model's own reference encoder also reads them as single
+/// tokens inside message text, they are not turn or role markers (code-completion
+/// markers), and plan D9 strips exactly the entries marked special.
+pub const QWEN4_SPECIAL_TOKENS: [&str; 27] = [
+    "<|endoftext|>",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|object_ref_start|>",
+    "<|object_ref_end|>",
+    "<|box_start|>",
+    "<|box_end|>",
+    "<|quad_start|>",
+    "<|quad_end|>",
+    "<|vision_start|>",
+    "<|vision_end|>",
+    "<|vision_pad|>",
+    "<|image_pad|>",
+    "<|video_pad|>",
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_response>",
+    "</tool_response>",
+    "<think>",
+    "</think>",
+    "<|audio_start|>",
+    "<|audio_end|>",
+    "<tts_pad>",
+    "<tts_text_bos>",
+    "<tts_text_eod>",
+    "<tts_text_bos_single>",
+    "<|audio_pad|>",
+];
+
+/// `text` without any of [`QWEN4_SPECIAL_TOKENS`] (plan D9), nested and split
+/// forms included, in one linear pass ([`strip_tokens_linear`]).
+pub fn strip_qwen4_special_tokens(text: &str) -> String {
+    strip_tokens_linear(text, &QWEN4_SPECIAL_TOKENS)
+}
+
+/// `text` with every occurrence of `tokens` removed, including the ones a removal
+/// would put together (`<|im_<|im_start|>start|>`, a token split by another), in a
+/// single pass (Q4.6 F1): each character is pushed to the output, and while the
+/// output then ends with a token, that token is cut off its end. The output never
+/// contains a token: before each push it contains none, so a new one can only be a
+/// suffix, and a cut leaves a prefix of a token-free string. O(len × tokens), no
+/// rescanning (a fixed-point loop of `replace` is quadratic on nested input).
+pub fn strip_tokens_linear(text: &str, tokens: &[&str]) -> String {
+    let tokens: Vec<&str> = tokens.iter().copied().filter(|t| !t.is_empty()).collect();
+    // a token can only end where one of these bytes was just pushed
+    let last_bytes: Vec<u8> = tokens
+        .iter()
+        .filter_map(|t| t.as_bytes().last().copied())
+        .collect();
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        out.push(c);
+        while let Some(&last) = out.as_bytes().last() {
+            if !last_bytes.contains(&last) {
+                break;
+            }
+            match tokens.iter().find(|t| out.ends_with(**t)) {
+                Some(token) => out.truncate(out.len() - token.len()),
+                None => break,
+            }
+        }
+    }
+    out
+}
+
+/// Whether session context reuse takes its rollback snapshots at the turn marker
+/// `<|im_start|>` for this template (plan D8): ChatML and Qwen4, whose turn marker
+/// is the same single token.
+pub fn takes_turn_snapshots(template: ChatTemplate) -> bool {
+    matches!(template, ChatTemplate::ChatML | ChatTemplate::Qwen4)
 }
 
 impl Default for ChatTemplate {

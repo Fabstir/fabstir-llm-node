@@ -1,0 +1,3 @@
+<|im_start|>user
+<__fabstir_media_FIXTURE__><__fabstir_media_FIXTURE__><__fabstir_media_FIXTURE__><__fabstir_media_FIXTURE__><__fabstir_media_FIXTURE__><__fabstir_media_FIXTURE__><__fabstir_media_FIXTURE__><__fabstir_media_FIXTURE__>Describe what you see.<|im_end|>
+<|im_start|>assistant
