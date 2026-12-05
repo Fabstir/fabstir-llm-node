@@ -206,4 +206,22 @@ async fn g08_the_same_seed_repeats_its_reply_on_both_paths_with_context_reuse_on
     assert_eq!(m1.raw, m2.raw, "messages path: the same seed repeats");
     assert_ne!(m1.raw, m3.raw, "messages path: another seed differs");
     assert!(!warm.raw.is_empty() && !m0.raw.is_empty());
+
+    // The shape the orchestrator's daemon sends on the old path: a whole ChatML
+    // conversation held by the client (8.67.9), with a seed.
+    let held = |seed: u64| {
+        json!({"prompt": format!("<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n{ask}<|im_end|>\n<|im_start|>assistant\n"),
+            "max_tokens": 40, "temperature": 1.0, "seed": seed, "model": rig.model})
+    };
+    let h1 = send(&mut ws, &key, 9108, "seed-h1", &held(1234), false).await;
+    let h2 = send(&mut ws, &key, 9108, "seed-h2", &held(1234), false).await;
+    let h3 = send(&mut ws, &key, 9108, "seed-h3", &held(98765), false).await;
+    assert_eq!(
+        h1.raw, h2.raw,
+        "a client-held conversation: the same seed repeats"
+    );
+    assert_ne!(
+        h1.raw, h3.raw,
+        "a client-held conversation: another seed differs"
+    );
 }
