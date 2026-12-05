@@ -97,6 +97,9 @@ services:
       MAX_CONTEXT_LENGTH: "131072"
       # U10: keep a chat session's context between turns (a follow-up decodes only its new tokens); dropped when idle
       LLAMA_SESSION_CONTEXT_REUSE: "true"
+      # Tool calling by the model's own chat template (node 8.71.0+, docs/TOOL-CALLING-WIRE-CONTRACT.md).
+      # A node before 8.71.0 ignores it; from 8.71.0 the model must pass the load check or it is served as before.
+      LLAMA_TOOL_CALLING: "true"
       LLAMA_SESSION_CONTEXT_IDLE_SECS: ${LLAMA_SESSION_CONTEXT_IDLE_SECS:-600}
       # HC1 (8.68.0): when a chat no longer fits the window, the oldest messages are replaced in the model's input
       # by a summary the host writes (not billed) instead of being dropped. Written inside the turn that needs it,
