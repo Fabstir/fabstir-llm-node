@@ -166,3 +166,44 @@ async fn g04_a_conversation_longer_than_the_context_is_refused_before_anything_i
         "no tools in the request, no call read"
     );
 }
+
+#[tokio::test]
+#[ignore = "needs the GPU and models/qwen3vl-2b-test"]
+async fn g08_the_same_seed_repeats_its_reply_on_both_paths_with_context_reuse_on() {
+    // A seeded request is computed from scratch (8.67.12): on a host that keeps a
+    // session's context, the same seed must still give the same reply, on a
+    // `prompt` turn and on a `messages` turn alike, also right after other turns.
+    let rig = rig_opts(true, false, true).await;
+    let (mut ws, key) = session(&rig, 9108).await;
+    let ask = "Invent a name for a new colour and describe it in one sentence.";
+    let prompt = |seed: Option<u64>| {
+        let mut body =
+            json!({"prompt": ask, "max_tokens": 40, "temperature": 1.0, "model": rig.model});
+        if let Some(seed) = seed {
+            body["seed"] = json!(seed);
+        }
+        body
+    };
+    let messages = |seed: Option<u64>| {
+        let mut body = json!({"messages": [{"role": "user", "content": ask}], "max_tokens": 40,
+            "temperature": 1.0, "model": rig.model});
+        if let Some(seed) = seed {
+            body["seed"] = json!(seed);
+        }
+        body
+    };
+    // An unseeded turn first, so the session has a kept context to tempt reuse.
+    let warm = send(&mut ws, &key, 9108, "seed-warm", &prompt(None), false).await;
+    let p1 = send(&mut ws, &key, 9108, "seed-p1", &prompt(Some(1234)), false).await;
+    let p2 = send(&mut ws, &key, 9108, "seed-p2", &prompt(Some(1234)), false).await;
+    let p3 = send(&mut ws, &key, 9108, "seed-p3", &prompt(Some(98765)), false).await;
+    assert_eq!(p1.raw, p2.raw, "prompt path: the same seed repeats");
+    assert_ne!(p1.raw, p3.raw, "prompt path: another seed differs");
+    let m0 = send(&mut ws, &key, 9108, "seed-m0", &messages(None), true).await;
+    let m1 = send(&mut ws, &key, 9108, "seed-m1", &messages(Some(1234)), true).await;
+    let m2 = send(&mut ws, &key, 9108, "seed-m2", &messages(Some(1234)), true).await;
+    let m3 = send(&mut ws, &key, 9108, "seed-m3", &messages(Some(98765)), true).await;
+    assert_eq!(m1.raw, m2.raw, "messages path: the same seed repeats");
+    assert_ne!(m1.raw, m3.raw, "messages path: another seed differs");
+    assert!(!warm.raw.is_empty() && !m0.raw.is_empty());
+}
