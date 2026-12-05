@@ -1,0 +1,127 @@
+{
+  "name": "cut",
+  "about": "`max_tokens` 14: the reply is cut inside the call. `length`, `partial`, and the half-written call is not listed.",
+  "source": {
+    "what": "A real reply of Qwen4-35B-A3B, as a client received it from host2.",
+    "host": "host2",
+    "node": "8.71.0",
+    "model": "qwen4-35b-a3b",
+    "job": 1808,
+    "date": "2026-12-05",
+    "host_default_thinking": "low"
+  },
+  "request": {
+    "id": "tc-cut",
+    "payload": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Read the file /srv/projects/alpha/reports/2026/quarter-three/summary-of-findings.txt with the read_file tool."
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Returns the current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string",
+                  "description": "The city name"
+                },
+                "days": {
+                  "type": "integer",
+                  "description": "Days of forecast, 1 to 7"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "description": "Reads a text file and returns its content.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "thinking": "disabled",
+      "max_tokens": 14,
+      "temperature": 0,
+      "model": "0xc197dd0dbac80d5e322ed7571e5e2b34454f7b2c2da330f6efc5617c0b61b48d"
+    }
+  },
+  "generation": {
+    "note": "`raw_text` is every chunk's text joined, as the client received it (the think opener first, when the prompt opened the think block). The single tokens are not known for a live reply.",
+    "think_opener": "",
+    "raw_text": "I'll read the file you specified.<tool_call>\n<function=read_file",
+    "ended": "length"
+  },
+  "changes": {
+    "note": "The plaintexts of `parsed` as the host sent them in this run, in order. How the text is cut into changes depends on timing and is not part of the contract.",
+    "list": [
+      {
+        "content_delta": "I"
+      },
+      {
+        "content_delta": "'ll"
+      },
+      {
+        "content_delta": " read"
+      },
+      {
+        "content_delta": " the"
+      },
+      {
+        "content_delta": " file"
+      },
+      {
+        "content_delta": " you"
+      },
+      {
+        "content_delta": " specified"
+      },
+      {
+        "content_delta": "."
+      }
+    ]
+  },
+  "message": {
+    "role": "assistant",
+    "content": "I'll read the file you specified.",
+    "reasoning_content": "",
+    "tool_calls": [],
+    "finish_reason": "length",
+    "parse": "partial",
+    "deltas_match": true
+  },
+  "error": null,
+  "stream_end": {
+    "reason": "complete",
+    "finish_reason": "length",
+    "tokens_used": 14,
+    "usage": {
+      "prompt_tokens": 289,
+      "completion_tokens": 14,
+      "total_tokens": 303,
+      "context_window_size": 131072
+    }
+  }
+}

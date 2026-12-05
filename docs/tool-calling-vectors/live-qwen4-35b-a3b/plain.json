@@ -1,0 +1,49 @@
+{
+  "name": "plain",
+  "about": "A `prompt` turn on the same socket: no `parsed`, no `message`, AADs without the request id.",
+  "source": {
+    "what": "A real reply of Qwen4-35B-A3B, as a client received it from host2.",
+    "host": "host2",
+    "node": "8.71.0",
+    "model": "qwen4-35b-a3b",
+    "job": 1808,
+    "date": "2026-12-05",
+    "host_default_thinking": "low"
+  },
+  "request": {
+    "id": "tc-plain",
+    "payload": {
+      "prompt": "Say hello in exactly five words.",
+      "thinking": "disabled",
+      "max_tokens": 40,
+      "temperature": 0,
+      "model": "0xc197dd0dbac80d5e322ed7571e5e2b34454f7b2c2da330f6efc5617c0b61b48d"
+    }
+  },
+  "generation": {
+    "note": "`raw_text` is every chunk's text joined, as the client received it (the think opener first, when the prompt opened the think block). The single tokens are not known for a live reply.",
+    "think_opener": "",
+    "raw_text": "Hello there, nice to meet you.",
+    "ended": "stop"
+  },
+  "changes": {
+    "note": "The plaintexts of `parsed` as the host sent them in this run, in order. How the text is cut into changes depends on timing and is not part of the contract.",
+    "list": []
+  },
+  "message": null,
+  "error": null,
+  "stream_end": {
+    "reason": "complete",
+    "finish_reason": "stop",
+    "tokens_used": 8,
+    "usage": {
+      "prompt_tokens": 30,
+      "completion_tokens": 8,
+      "total_tokens": 38,
+      "context_window_size": 131072,
+      "history_messages_held": 0,
+      "history_messages_used": 0,
+      "history_messages_summarised": 0
+    }
+  }
+}

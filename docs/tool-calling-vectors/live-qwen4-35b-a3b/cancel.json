@@ -1,0 +1,176 @@
+{
+  "name": "cancel",
+  "about": "The client sent `stream_cancel` after 30 chunks: `stream_end` alone, no `encrypted_response`, no final message.",
+  "source": {
+    "what": "A real reply of Qwen4-35B-A3B, as a client received it from host2.",
+    "host": "host2",
+    "node": "8.71.0",
+    "model": "qwen4-35b-a3b",
+    "job": 1808,
+    "date": "2026-12-05",
+    "host_default_thinking": "low"
+  },
+  "request": {
+    "id": "tc-cancel",
+    "payload": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a detailed 600 word essay about the history of the bicycle."
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Returns the current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string",
+                  "description": "The city name"
+                },
+                "days": {
+                  "type": "integer",
+                  "description": "Days of forecast, 1 to 7"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "description": "Reads a text file and returns its content.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "thinking": "disabled",
+      "max_tokens": 1500,
+      "temperature": 0,
+      "model": "0xc197dd0dbac80d5e322ed7571e5e2b34454f7b2c2da330f6efc5617c0b61b48d"
+    }
+  },
+  "generation": {
+    "note": "`raw_text` is every chunk's text joined, as the client received it (the think opener first, when the prompt opened the think block). The single tokens are not known for a live reply.",
+    "think_opener": "",
+    "raw_text": "Here is an essay detailing the history of the bicycle, approximately 600 words in length.\n\n***\n\n### The Machine of Freedom: A History of",
+    "ended": "cancelled"
+  },
+  "changes": {
+    "note": "The plaintexts of `parsed` as the host sent them in this run, in order. How the text is cut into changes depends on timing and is not part of the contract.",
+    "list": [
+      {
+        "content_delta": "Here"
+      },
+      {
+        "content_delta": " is"
+      },
+      {
+        "content_delta": " an"
+      },
+      {
+        "content_delta": " essay"
+      },
+      {
+        "content_delta": " detailing"
+      },
+      {
+        "content_delta": " the"
+      },
+      {
+        "content_delta": " history"
+      },
+      {
+        "content_delta": " of"
+      },
+      {
+        "content_delta": " the"
+      },
+      {
+        "content_delta": " bicycle"
+      },
+      {
+        "content_delta": ","
+      },
+      {
+        "content_delta": " approximately"
+      },
+      {
+        "content_delta": " "
+      },
+      {
+        "content_delta": "6"
+      },
+      {
+        "content_delta": "0"
+      },
+      {
+        "content_delta": "0"
+      },
+      {
+        "content_delta": " words"
+      },
+      {
+        "content_delta": " in"
+      },
+      {
+        "content_delta": " length"
+      },
+      {
+        "content_delta": "."
+      },
+      {
+        "content_delta": "\n\n***"
+      },
+      {
+        "content_delta": "\n\n###"
+      },
+      {
+        "content_delta": " The"
+      },
+      {
+        "content_delta": " Machine"
+      },
+      {
+        "content_delta": " of"
+      },
+      {
+        "content_delta": " Freedom"
+      },
+      {
+        "content_delta": ":"
+      },
+      {
+        "content_delta": " A"
+      },
+      {
+        "content_delta": " History"
+      }
+    ]
+  },
+  "message": null,
+  "error": null,
+  "stream_end": {
+    "reason": "cancelled",
+    "finish_reason": "cancelled",
+    "tokens_used": 32
+  }
+}

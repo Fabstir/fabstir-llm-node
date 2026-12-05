@@ -1,0 +1,519 @@
+{
+  "name": "reasoning",
+  "about": "Thinking high: the reasoning arrives in its own field, then a sentence, then the call.",
+  "source": {
+    "what": "A real reply of Qwen4-35B-A3B, as a client received it from host2.",
+    "host": "host2",
+    "node": "8.71.0",
+    "model": "qwen4-35b-a3b",
+    "job": 1808,
+    "date": "2026-12-05",
+    "host_default_thinking": "low"
+  },
+  "request": {
+    "id": "tc-reasoning",
+    "payload": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Should I take an umbrella in Rome tomorrow? Think about what you need to know, then use the tool to find out."
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Returns the current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string",
+                  "description": "The city name"
+                },
+                "days": {
+                  "type": "integer",
+                  "description": "Days of forecast, 1 to 7"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "description": "Reads a text file and returns its content.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "thinking": "high",
+      "max_tokens": 1200,
+      "temperature": 0,
+      "model": "0xc197dd0dbac80d5e322ed7571e5e2b34454f7b2c2da330f6efc5617c0b61b48d"
+    }
+  },
+  "generation": {
+    "note": "`raw_text` is every chunk's text joined, as the client received it (the think opener first, when the prompt opened the think block). The single tokens are not known for a live reply.",
+    "think_opener": "<think>",
+    "raw_text": "<think>The user is asking whether they should bring an umbrella to Rome tomorrow. I need to check the weather forecast for Rome. Let me use the get_weather tool with the city name \"Rome\" and days set to 2 (or 1) to get tomorrow's forecast. Actually, days=1 might only give today's forecast. To be safe, let me request 2 days so I can see tomorrow's forecast.\n\nSince there are no dependencies, I can call the tool right away.</think>I'll check the weather forecast for Rome to see if rain is expected tomorrow.<tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call>",
+    "ended": "stop"
+  },
+  "changes": {
+    "note": "The plaintexts of `parsed` as the host sent them in this run, in order. How the text is cut into changes depends on timing and is not part of the contract.",
+    "list": [
+      {
+        "reasoning_content_delta": "The"
+      },
+      {
+        "reasoning_content_delta": " user"
+      },
+      {
+        "reasoning_content_delta": " is"
+      },
+      {
+        "reasoning_content_delta": " asking"
+      },
+      {
+        "reasoning_content_delta": " whether"
+      },
+      {
+        "reasoning_content_delta": " they"
+      },
+      {
+        "reasoning_content_delta": " should"
+      },
+      {
+        "reasoning_content_delta": " bring"
+      },
+      {
+        "reasoning_content_delta": " an"
+      },
+      {
+        "reasoning_content_delta": " umbrella"
+      },
+      {
+        "reasoning_content_delta": " to"
+      },
+      {
+        "reasoning_content_delta": " Rome"
+      },
+      {
+        "reasoning_content_delta": " tomorrow"
+      },
+      {
+        "reasoning_content_delta": "."
+      },
+      {
+        "reasoning_content_delta": " I"
+      },
+      {
+        "reasoning_content_delta": " need"
+      },
+      {
+        "reasoning_content_delta": " to"
+      },
+      {
+        "reasoning_content_delta": " check"
+      },
+      {
+        "reasoning_content_delta": " the"
+      },
+      {
+        "reasoning_content_delta": " weather"
+      },
+      {
+        "reasoning_content_delta": " forecast"
+      },
+      {
+        "reasoning_content_delta": " for"
+      },
+      {
+        "reasoning_content_delta": " Rome"
+      },
+      {
+        "reasoning_content_delta": "."
+      },
+      {
+        "reasoning_content_delta": " Let"
+      },
+      {
+        "reasoning_content_delta": " me"
+      },
+      {
+        "reasoning_content_delta": " use"
+      },
+      {
+        "reasoning_content_delta": " the"
+      },
+      {
+        "reasoning_content_delta": " get"
+      },
+      {
+        "reasoning_content_delta": "_weather"
+      },
+      {
+        "reasoning_content_delta": " tool"
+      },
+      {
+        "reasoning_content_delta": " with"
+      },
+      {
+        "reasoning_content_delta": " the"
+      },
+      {
+        "reasoning_content_delta": " city"
+      },
+      {
+        "reasoning_content_delta": " name"
+      },
+      {
+        "reasoning_content_delta": " \""
+      },
+      {
+        "reasoning_content_delta": "R"
+      },
+      {
+        "reasoning_content_delta": "ome"
+      },
+      {
+        "reasoning_content_delta": "\""
+      },
+      {
+        "reasoning_content_delta": " and"
+      },
+      {
+        "reasoning_content_delta": " days"
+      },
+      {
+        "reasoning_content_delta": " set"
+      },
+      {
+        "reasoning_content_delta": " to"
+      },
+      {
+        "reasoning_content_delta": " "
+      },
+      {
+        "reasoning_content_delta": "2"
+      },
+      {
+        "reasoning_content_delta": " ("
+      },
+      {
+        "reasoning_content_delta": "or"
+      },
+      {
+        "reasoning_content_delta": " "
+      },
+      {
+        "reasoning_content_delta": "1"
+      },
+      {
+        "reasoning_content_delta": ")"
+      },
+      {
+        "reasoning_content_delta": " to"
+      },
+      {
+        "reasoning_content_delta": " get"
+      },
+      {
+        "reasoning_content_delta": " tomorrow"
+      },
+      {
+        "reasoning_content_delta": "'s"
+      },
+      {
+        "reasoning_content_delta": " forecast"
+      },
+      {
+        "reasoning_content_delta": "."
+      },
+      {
+        "reasoning_content_delta": " Actually"
+      },
+      {
+        "reasoning_content_delta": ","
+      },
+      {
+        "reasoning_content_delta": " days"
+      },
+      {
+        "reasoning_content_delta": "="
+      },
+      {
+        "reasoning_content_delta": "1"
+      },
+      {
+        "reasoning_content_delta": " might"
+      },
+      {
+        "reasoning_content_delta": " only"
+      },
+      {
+        "reasoning_content_delta": " give"
+      },
+      {
+        "reasoning_content_delta": " today"
+      },
+      {
+        "reasoning_content_delta": "'s"
+      },
+      {
+        "reasoning_content_delta": " forecast"
+      },
+      {
+        "reasoning_content_delta": "."
+      },
+      {
+        "reasoning_content_delta": " To"
+      },
+      {
+        "reasoning_content_delta": " be"
+      },
+      {
+        "reasoning_content_delta": " safe"
+      },
+      {
+        "reasoning_content_delta": ","
+      },
+      {
+        "reasoning_content_delta": " let"
+      },
+      {
+        "reasoning_content_delta": " me"
+      },
+      {
+        "reasoning_content_delta": " request"
+      },
+      {
+        "reasoning_content_delta": " "
+      },
+      {
+        "reasoning_content_delta": "2"
+      },
+      {
+        "reasoning_content_delta": " days"
+      },
+      {
+        "reasoning_content_delta": " so"
+      },
+      {
+        "reasoning_content_delta": " I"
+      },
+      {
+        "reasoning_content_delta": " can"
+      },
+      {
+        "reasoning_content_delta": " see"
+      },
+      {
+        "reasoning_content_delta": " tomorrow"
+      },
+      {
+        "reasoning_content_delta": "'s"
+      },
+      {
+        "reasoning_content_delta": " forecast"
+      },
+      {
+        "reasoning_content_delta": "."
+      },
+      {
+        "reasoning_content_delta": "\n"
+      },
+      {
+        "reasoning_content_delta": "\nSince"
+      },
+      {
+        "reasoning_content_delta": " there"
+      },
+      {
+        "reasoning_content_delta": " are"
+      },
+      {
+        "reasoning_content_delta": " no"
+      },
+      {
+        "reasoning_content_delta": " dependencies"
+      },
+      {
+        "reasoning_content_delta": ","
+      },
+      {
+        "reasoning_content_delta": " I"
+      },
+      {
+        "reasoning_content_delta": " can"
+      },
+      {
+        "reasoning_content_delta": " call"
+      },
+      {
+        "reasoning_content_delta": " the"
+      },
+      {
+        "reasoning_content_delta": " tool"
+      },
+      {
+        "reasoning_content_delta": " right"
+      },
+      {
+        "reasoning_content_delta": " away"
+      },
+      {
+        "reasoning_content_delta": "."
+      },
+      {
+        "content_delta": "I"
+      },
+      {
+        "content_delta": "'ll"
+      },
+      {
+        "content_delta": " check"
+      },
+      {
+        "content_delta": " the"
+      },
+      {
+        "content_delta": " weather"
+      },
+      {
+        "content_delta": " forecast"
+      },
+      {
+        "content_delta": " for"
+      },
+      {
+        "content_delta": " Rome"
+      },
+      {
+        "content_delta": " to"
+      },
+      {
+        "content_delta": " see"
+      },
+      {
+        "content_delta": " if"
+      },
+      {
+        "content_delta": " rain"
+      },
+      {
+        "content_delta": " is"
+      },
+      {
+        "content_delta": " expected"
+      },
+      {
+        "content_delta": " tomorrow"
+      },
+      {
+        "content_delta": "."
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "id": "call_ZW1CizJpzldKzRnQuUrSF6Ko",
+          "name": "get_weather",
+          "arguments": ""
+        }
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "arguments": "{"
+        }
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "arguments": "\"city\":\""
+        }
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "arguments": "R"
+        }
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "arguments": "ome"
+        }
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "arguments": "\""
+        }
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "arguments": ",\"days\":"
+        }
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "arguments": "2"
+        }
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "arguments": "}"
+        }
+      }
+    ]
+  },
+  "message": {
+    "role": "assistant",
+    "content": "I'll check the weather forecast for Rome to see if rain is expected tomorrow.",
+    "reasoning_content": "The user is asking whether they should bring an umbrella to Rome tomorrow. I need to check the weather forecast for Rome. Let me use the get_weather tool with the city name \"Rome\" and days set to 2 (or 1) to get tomorrow's forecast. Actually, days=1 might only give today's forecast. To be safe, let me request 2 days so I can see tomorrow's forecast.\n\nSince there are no dependencies, I can call the tool right away.",
+    "tool_calls": [
+      {
+        "id": "call_ZW1CizJpzldKzRnQuUrSF6Ko",
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "arguments": "{\"city\":\"Rome\",\"days\":2}"
+        }
+      }
+    ],
+    "finish_reason": "tool_calls",
+    "parse": "ok",
+    "deltas_match": true
+  },
+  "error": null,
+  "stream_end": {
+    "reason": "complete",
+    "finish_reason": "stop",
+    "tokens_used": 156,
+    "usage": {
+      "prompt_tokens": 284,
+      "completion_tokens": 156,
+      "total_tokens": 440,
+      "context_window_size": 131072
+    }
+  }
+}

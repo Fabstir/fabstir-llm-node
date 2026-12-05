@@ -1,0 +1,40 @@
+{
+  "name": "refused-bridge-layout",
+  "about": "The older bridges' layout (a system turn that describes tools with `<tool_call>` and no `<tools>` block) sent as a `prompt`: refused.",
+  "source": {
+    "what": "A real reply of Qwen4-35B-A3B, as a client received it from host2.",
+    "host": "host2",
+    "node": "8.71.0",
+    "model": "qwen4-35b-a3b",
+    "job": 1810,
+    "date": "2026-12-05",
+    "host_default_thinking": "low"
+  },
+  "request": {
+    "id": "tc-bridge",
+    "payload": {
+      "prompt": "<|im_start|>system\nYou are a coding agent.\n\n# Tools\n\nTo call a tool, write:\n<tool_call>\n{\"name\": \"bash\", \"arguments\": {\"command\": \"...\"}}\n</tool_call>\n<|im_end|>\n<|im_start|>user\nList the files.<|im_end|>\n<|im_start|>assistant\n",
+      "max_tokens": 32,
+      "model": "0xc197dd0dbac80d5e322ed7571e5e2b34454f7b2c2da330f6efc5617c0b61b48d"
+    }
+  },
+  "generation": {
+    "note": "`raw_text` is every chunk's text joined, as the client received it (the think opener first, when the prompt opened the think block). The single tokens are not known for a live reply.",
+    "think_opener": "",
+    "raw_text": "",
+    "ended": "error"
+  },
+  "changes": {
+    "note": "The plaintexts of `parsed` as the host sent them in this run, in order. How the text is cut into changes depends on timing and is not part of the contract.",
+    "list": []
+  },
+  "message": null,
+  "error": {
+    "code": "TOOL_CALLING_UNAVAILABLE",
+    "message": "This host's model does not take tools written into a prompt, so a conversation that carries tool definitions, tool calls or tool results in that form was not run. Nothing was billed. Send the tools as `messages` and `tools` to a host whose /v1/version says capabilities.toolCalling is true, or send t"
+  },
+  "stream_end": {
+    "reason": "error",
+    "tokens_used": 0
+  }
+}

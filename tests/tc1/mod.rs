@@ -5,6 +5,7 @@ pub mod vocab;
 
 mod caller_text_tests;
 mod deltas_tests;
+mod live_vectors;
 mod model_tests;
 mod request_tests;
 mod serve_tests;

@@ -1,0 +1,224 @@
+{
+  "name": "result",
+  "about": "The tool result of `call` and the second turn: an answer in words, no call.",
+  "source": {
+    "what": "A real reply of Qwen4-35B-A3B, as a client received it from host2.",
+    "host": "host2",
+    "node": "8.71.0",
+    "model": "qwen4-35b-a3b",
+    "job": 1810,
+    "date": "2026-12-05",
+    "host_default_thinking": "low"
+  },
+  "request": {
+    "id": "tc-result",
+    "payload": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris right now? Use the get_weather tool."
+        },
+        {
+          "role": "assistant",
+          "content": "I'll check the current weather in Paris for you.",
+          "tool_calls": [
+            {
+              "id": "call_UMAzrxitdlwn0n0wuJp7qW99",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\":\"Paris\",\"days\":1}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_UMAzrxitdlwn0n0wuJp7qW99",
+          "content": "Sunny, 21 C, light wind."
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Returns the current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string",
+                  "description": "The city name"
+                },
+                "days": {
+                  "type": "integer",
+                  "description": "Days of forecast, 1 to 7"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "description": "Reads a text file and returns its content.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "thinking": "disabled",
+      "max_tokens": 200,
+      "temperature": 0,
+      "model": "0xc197dd0dbac80d5e322ed7571e5e2b34454f7b2c2da330f6efc5617c0b61b48d"
+    }
+  },
+  "generation": {
+    "note": "`raw_text` is every chunk's text joined, as the client received it (the think opener first, when the prompt opened the think block). The single tokens are not known for a live reply.",
+    "think_opener": "",
+    "raw_text": "The current weather in Paris is **sunny with a temperature of 21°C** and light winds. It looks like a beautiful day in the City of Light!",
+    "ended": "stop"
+  },
+  "changes": {
+    "note": "The plaintexts of `parsed` as the host sent them in this run, in order. How the text is cut into changes depends on timing and is not part of the contract.",
+    "list": [
+      {
+        "content_delta": "The"
+      },
+      {
+        "content_delta": " current"
+      },
+      {
+        "content_delta": " weather"
+      },
+      {
+        "content_delta": " in"
+      },
+      {
+        "content_delta": " Paris"
+      },
+      {
+        "content_delta": " is"
+      },
+      {
+        "content_delta": " **"
+      },
+      {
+        "content_delta": "s"
+      },
+      {
+        "content_delta": "unny"
+      },
+      {
+        "content_delta": " with"
+      },
+      {
+        "content_delta": " a"
+      },
+      {
+        "content_delta": " temperature"
+      },
+      {
+        "content_delta": " of"
+      },
+      {
+        "content_delta": " "
+      },
+      {
+        "content_delta": "2"
+      },
+      {
+        "content_delta": "1"
+      },
+      {
+        "content_delta": "°C"
+      },
+      {
+        "content_delta": "**"
+      },
+      {
+        "content_delta": " and"
+      },
+      {
+        "content_delta": " light"
+      },
+      {
+        "content_delta": " winds"
+      },
+      {
+        "content_delta": "."
+      },
+      {
+        "content_delta": " It"
+      },
+      {
+        "content_delta": " looks"
+      },
+      {
+        "content_delta": " like"
+      },
+      {
+        "content_delta": " a"
+      },
+      {
+        "content_delta": " beautiful"
+      },
+      {
+        "content_delta": " day"
+      },
+      {
+        "content_delta": " in"
+      },
+      {
+        "content_delta": " the"
+      },
+      {
+        "content_delta": " City"
+      },
+      {
+        "content_delta": " of"
+      },
+      {
+        "content_delta": " Light"
+      },
+      {
+        "content_delta": "!"
+      }
+    ]
+  },
+  "message": {
+    "role": "assistant",
+    "content": "The current weather in Paris is **sunny with a temperature of 21°C** and light winds. It looks like a beautiful day in the City of Light!",
+    "reasoning_content": "",
+    "tool_calls": [],
+    "finish_reason": "stop",
+    "parse": "ok",
+    "deltas_match": true
+  },
+  "error": null,
+  "stream_end": {
+    "reason": "complete",
+    "finish_reason": "stop",
+    "tokens_used": 34,
+    "usage": {
+      "prompt_tokens": 346,
+      "completion_tokens": 34,
+      "total_tokens": 380,
+      "context_window_size": 131072
+    }
+  }
+}

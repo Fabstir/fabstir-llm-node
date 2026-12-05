@@ -1,0 +1,195 @@
+{
+  "name": "call",
+  "about": "One tool call, thinking off. The model writes a sentence and then the call, with no line break between them.",
+  "source": {
+    "what": "A real reply of Qwen4-35B-A3B, as a client received it from host2.",
+    "host": "host2",
+    "node": "8.71.0",
+    "model": "qwen4-35b-a3b",
+    "job": 1810,
+    "date": "2026-12-05",
+    "host_default_thinking": "low"
+  },
+  "request": {
+    "id": "tc-call",
+    "payload": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris right now? Use the get_weather tool."
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Returns the current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string",
+                  "description": "The city name"
+                },
+                "days": {
+                  "type": "integer",
+                  "description": "Days of forecast, 1 to 7"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "description": "Reads a text file and returns its content.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "thinking": "disabled",
+      "max_tokens": 256,
+      "temperature": 0,
+      "model": "0xc197dd0dbac80d5e322ed7571e5e2b34454f7b2c2da330f6efc5617c0b61b48d"
+    }
+  },
+  "generation": {
+    "note": "`raw_text` is every chunk's text joined, as the client received it (the think opener first, when the prompt opened the think block). The single tokens are not known for a live reply.",
+    "think_opener": "",
+    "raw_text": "I'll check the current weather in Paris for you.<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n1\n</parameter>\n</function>\n</tool_call>",
+    "ended": "stop"
+  },
+  "changes": {
+    "note": "The plaintexts of `parsed` as the host sent them in this run, in order. How the text is cut into changes depends on timing and is not part of the contract.",
+    "list": [
+      {
+        "content_delta": "I"
+      },
+      {
+        "content_delta": "'ll"
+      },
+      {
+        "content_delta": " check"
+      },
+      {
+        "content_delta": " the"
+      },
+      {
+        "content_delta": " current"
+      },
+      {
+        "content_delta": " weather"
+      },
+      {
+        "content_delta": " in"
+      },
+      {
+        "content_delta": " Paris"
+      },
+      {
+        "content_delta": " for"
+      },
+      {
+        "content_delta": " you"
+      },
+      {
+        "content_delta": "."
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "id": "call_UMAzrxitdlwn0n0wuJp7qW99",
+          "name": "get_weather",
+          "arguments": ""
+        }
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "arguments": "{"
+        }
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "arguments": "\"city\":\""
+        }
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "arguments": "Paris"
+        }
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "arguments": "\""
+        }
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "arguments": ",\"days\":"
+        }
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "arguments": "1"
+        }
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "arguments": "}"
+        }
+      }
+    ]
+  },
+  "message": {
+    "role": "assistant",
+    "content": "I'll check the current weather in Paris for you.",
+    "reasoning_content": "",
+    "tool_calls": [
+      {
+        "id": "call_UMAzrxitdlwn0n0wuJp7qW99",
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "arguments": "{\"city\":\"Paris\",\"days\":1}"
+        }
+      }
+    ],
+    "finish_reason": "tool_calls",
+    "parse": "ok",
+    "deltas_match": true
+  },
+  "error": null,
+  "stream_end": {
+    "reason": "complete",
+    "finish_reason": "stop",
+    "tokens_used": 48,
+    "usage": {
+      "prompt_tokens": 274,
+      "completion_tokens": 48,
+      "total_tokens": 322,
+      "context_window_size": 131072
+    }
+  }
+}

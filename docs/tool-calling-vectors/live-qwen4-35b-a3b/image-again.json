@@ -1,0 +1,125 @@
+{
+  "name": "image-again",
+  "about": "The next request of the same conversation, the same photograph sent again on message 0.",
+  "source": {
+    "what": "A real reply of Qwen4-35B-A3B, as a client received it from host2.",
+    "host": "host2",
+    "node": "8.71.0",
+    "model": "qwen4-35b-a3b",
+    "job": 1810,
+    "date": "2026-12-05",
+    "host_default_thinking": "low"
+  },
+  "request": {
+    "id": "tc-image-2",
+    "payload": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What colour is the tote bag in this photo? Answer in one short sentence. Do not use a tool."
+        },
+        {
+          "role": "assistant",
+          "content": "The tote bag is blue with a teal trim and a large blue flower on the front."
+        },
+        {
+          "role": "user",
+          "content": "Is the photo taken indoors or outdoors? One word."
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Returns the current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string",
+                  "description": "The city name"
+                },
+                "days": {
+                  "type": "integer",
+                  "description": "Days of forecast, 1 to 7"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "description": "Reads a text file and returns its content.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "images": [
+        "(the test photo, message 0)"
+      ],
+      "thinking": "disabled",
+      "max_tokens": 40,
+      "temperature": 0,
+      "model": "0xc197dd0dbac80d5e322ed7571e5e2b34454f7b2c2da330f6efc5617c0b61b48d"
+    }
+  },
+  "generation": {
+    "note": "`raw_text` is every chunk's text joined, as the client received it (the think opener first, when the prompt opened the think block). The single tokens are not known for a live reply.",
+    "think_opener": "",
+    "raw_text": "Outdoors.",
+    "ended": "stop"
+  },
+  "changes": {
+    "note": "The plaintexts of `parsed` as the host sent them in this run, in order. How the text is cut into changes depends on timing and is not part of the contract.",
+    "list": [
+      {
+        "content_delta": "Out"
+      },
+      {
+        "content_delta": "doors"
+      },
+      {
+        "content_delta": "."
+      }
+    ]
+  },
+  "message": {
+    "role": "assistant",
+    "content": "Outdoors.",
+    "reasoning_content": "",
+    "tool_calls": [],
+    "finish_reason": "stop",
+    "parse": "ok",
+    "deltas_match": true
+  },
+  "error": null,
+  "stream_end": {
+    "reason": "complete",
+    "finish_reason": "stop",
+    "tokens_used": 3,
+    "usage": {
+      "prompt_tokens": 2359,
+      "completion_tokens": 3,
+      "total_tokens": 2362,
+      "context_window_size": 131072,
+      "image_tokens": 2037,
+      "images_carried": 0
+    }
+  }
+}

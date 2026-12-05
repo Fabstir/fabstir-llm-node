@@ -1,0 +1,203 @@
+{
+  "name": "two",
+  "about": "Two calls in one reply, written back to back.",
+  "source": {
+    "what": "A real reply of Qwen4-35B-A3B, as a client received it from host2.",
+    "host": "host2",
+    "node": "8.71.0",
+    "model": "qwen4-35b-a3b",
+    "job": 1808,
+    "date": "2026-12-05",
+    "host_default_thinking": "low"
+  },
+  "request": {
+    "id": "tc-two",
+    "payload": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the weather in Paris and in Rome? Call get_weather once for each city, both calls in this one reply."
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Returns the current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string",
+                  "description": "The city name"
+                },
+                "days": {
+                  "type": "integer",
+                  "description": "Days of forecast, 1 to 7"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "description": "Reads a text file and returns its content.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "parallel_tool_calls": true,
+      "thinking": "disabled",
+      "max_tokens": 400,
+      "temperature": 0,
+      "model": "0xc197dd0dbac80d5e322ed7571e5e2b34454f7b2c2da330f6efc5617c0b61b48d"
+    }
+  },
+  "generation": {
+    "note": "`raw_text` is every chunk's text joined, as the client received it (the think opener first, when the prompt opened the think block). The single tokens are not known for a live reply.",
+    "think_opener": "",
+    "raw_text": "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call>",
+    "ended": "stop"
+  },
+  "changes": {
+    "note": "The plaintexts of `parsed` as the host sent them in this run, in order. How the text is cut into changes depends on timing and is not part of the contract.",
+    "list": [
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "id": "call_woR3dxJMIpCqWdEEdH4dJRv5",
+          "name": "get_weather",
+          "arguments": ""
+        }
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "arguments": "{"
+        }
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "arguments": "\"city\":\""
+        }
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "arguments": "Paris"
+        }
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "arguments": "\""
+        }
+      },
+      {
+        "tool_call_index": 0,
+        "tool_call_delta": {
+          "arguments": "}"
+        }
+      },
+      {
+        "tool_call_index": 1,
+        "tool_call_delta": {
+          "id": "call_jx2MmbHmRDGa2weyzbFD4CPC",
+          "name": "get_weather",
+          "arguments": ""
+        }
+      },
+      {
+        "tool_call_index": 1,
+        "tool_call_delta": {
+          "arguments": "{"
+        }
+      },
+      {
+        "tool_call_index": 1,
+        "tool_call_delta": {
+          "arguments": "\"city\":\""
+        }
+      },
+      {
+        "tool_call_index": 1,
+        "tool_call_delta": {
+          "arguments": "R"
+        }
+      },
+      {
+        "tool_call_index": 1,
+        "tool_call_delta": {
+          "arguments": "ome"
+        }
+      },
+      {
+        "tool_call_index": 1,
+        "tool_call_delta": {
+          "arguments": "\""
+        }
+      },
+      {
+        "tool_call_index": 1,
+        "tool_call_delta": {
+          "arguments": "}"
+        }
+      }
+    ]
+  },
+  "message": {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "",
+    "tool_calls": [
+      {
+        "id": "call_woR3dxJMIpCqWdEEdH4dJRv5",
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "arguments": "{\"city\":\"Paris\"}"
+        }
+      },
+      {
+        "id": "call_jx2MmbHmRDGa2weyzbFD4CPC",
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "arguments": "{\"city\":\"Rome\"}"
+        }
+      }
+    ],
+    "finish_reason": "tool_calls",
+    "parse": "ok",
+    "deltas_match": true
+  },
+  "error": null,
+  "stream_end": {
+    "reason": "complete",
+    "finish_reason": "stop",
+    "tokens_used": 51,
+    "usage": {
+      "prompt_tokens": 284,
+      "completion_tokens": 51,
+      "total_tokens": 335,
+      "context_window_size": 131072
+    }
+  }
+}
