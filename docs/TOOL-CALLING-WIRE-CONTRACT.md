@@ -1,6 +1,6 @@
 # Tool calling: wire contract between a client and a Fabstir LLM node
 
-**Contract version 1, draft 0.9 (5 December 2026). Status: AGREED FOR CLIENT WORK, and LIVE on host2 (node 8.71.0, Qwen4-35B-A3B) since 5 December. The SDK developer agreed draft 0.3 on 5 December; 0.4 added the one thing he asked for with it, the image limits for a whole request (rule 5); 0.5 attached the first test vectors and named three more cases of a reply that does not read (4.2); 0.6 and 0.7 add what a review of the node's code found, and 0.8 settles rule 5 now that images are built (section 11). The UK host stays on 8.69.0 and does not offer it.** Marker in `/v1/version`: `tool-calling-v1`.
+**Contract version 1, FINAL (1.0, 5 December 2026). Declared final by its owner on 5 December 2026, after it ran live on host2 (node 8.71.0, Qwen4-35B-A3B), real replies of Qwen4 joined the test vectors, and the SDK's own client (sdk-core 1.39.48, orchestrator 0.10.0) ran against host2 and agreed with it. Nothing in version 1 changes from here: a later node may ADD to it, and each addition is listed in section 11 as version 1.1, 1.2 and so on; a change that would break a version 1 client would be version 2, with its own marker. The drafts' history is in section 11. The UK host stays on 8.69.0 and does not offer tool calling.** Marker in `/v1/version`: `tool-calling-v1`.
 
 This document is the whole agreement. It settles in two steps. When the SDK developer's review is answered it is "version 1, agreed for client work": the client side can be built against it. It becomes "version 1, final" when the node's tests exist and the test vectors of section 8 are attached; until then a change is made only together with the SDK developer and is listed in section 11. After that, changes are additive, or they are a new version with a new marker. Section 10 holds the questions put to the SDK developer and his answers.
 
@@ -229,7 +229,7 @@ A client that writes tools into a ChatML prompt itself (orchestrator 0.9.x) keep
 
 **Not in either set:** real replies of the UK host's model. That host stays on 8.69.0 and does not offer tool calling; its model is covered by the template set only until it does.
 
-**The condition this section set for a final contract is met** (the node's server path has run live, and real replies of Qwen4 have joined the vectors). The contract is declared final by its owner once the SDK's own client has run against host2; until then it stays a draft so that anything the client's first run shows can still be corrected in place.
+**The condition this section set for a final contract was met on 5 December 2026** (the node's server path ran live, real replies of Qwen4 joined the vectors, and the SDK's own client ran against host2), and the contract was declared final that day.
 
 ## 9. Security notes for a client
 
@@ -259,6 +259,7 @@ Kept for the record; each answer is worked into the sections above.
 
 ## 11. Changelog
 
+- **Version 1.0, FINAL (5 December 2026).** Draft 0.9 declared final without a change of rule. One sentence of section 4 describes node 8.71.0 and is expected to change by an addition: a cancelled turn today bills a token that was generated but not yet sent; a later node will bill, store and report only what was sent, and `stream_end.tokens_used` of a cancelled turn will then be the billed count (it will be listed here as version 1.1 when a node does it).
 - Draft 0.9 (5 December 2026), after the first live run on host2 (node 8.71.0, Qwen4) and the SDK developer's question about the vectors. Section 8 rewritten: it wrongly said the attached streams were real replies; the first set is in the templates' layout, and a second set of REAL Qwen4 replies from host2 is now attached (`live-qwen4-35b-a3b/`). Section 4: a token generated before a cancel took effect is billed although its frame was not sent (how `prompt` turns behave too). No rule changed.
 - Draft 0.8 (5 December 2026): rule 5 (images) is BUILT in 8.71.0 and its open sentences are settled: which hosts read images on a `messages` turn, the order of the checks, no billing and the two `usage` fields, what sending an image again costs and how the kept context reuses it, the proof. The rule itself and its limits are as agreed in 0.4.
 - Draft 0.7 (5 December 2026), after the check of the 0.6 fixes. Three sentences, no rule a client builds against changed. Section 3: an empty or null `tools` with no `prompt` at all is a `messages` request and is refused (0.6 spoke only of the case beside a `prompt`). Section 4.1: the changes never announce a call twice; in the rare case where the final message holds another call at an announced place, that call has its own `id`, found only in the final message. Section 5: an empty `model` is refused as on a `prompt` request.
