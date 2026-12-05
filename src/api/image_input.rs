@@ -135,10 +135,14 @@ impl ImageRefusal {
             ImageRefusal::Busy => "This host is busy reading other images. Nothing was billed. \
                  Try again in a moment."
                 .to_string(),
-            ImageRefusal::ToolCallingUnavailable => "This host's model does not take tools yet, \
-                 so a conversation that carries tool definitions, tool calls or tool results was \
-                 not run. Nothing was billed. Send it to a host that offers tool calling, or send \
-                 the conversation without tools."
+            // 8.71.0: true on a host that offers tool calling too (it takes tools
+            // as `messages` and `tools`, never as markup in a prompt), and it says
+            // where such a request goes.
+            ImageRefusal::ToolCallingUnavailable => "This host's model does not take tools written \
+                 into a prompt, so a conversation that carries tool definitions, tool calls or tool \
+                 results in that form was not run. Nothing was billed. Send the tools as `messages` \
+                 and `tools` to a host whose /v1/version says capabilities.toolCalling is true, or \
+                 send the conversation without tools."
                 .to_string(),
         }
     }

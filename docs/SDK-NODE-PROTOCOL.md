@@ -263,3 +263,13 @@ A node listing `"session-job-completion"` in `GET /v1/version` → `features` im
 3b. **Where images go.** On an encrypted session the `images` array must be inside the encrypted payload; an `images` field on the outer `encrypted_message` frame is ignored. On plaintext frames the frame's `images` is used, and the nested `request.images` only when the frame has none (never both).
 4. **REST.** `POST /v1/inference` never reads images; a body with a non-empty `images` field gets `400 {"error":"IMAGE_INPUT_UNAVAILABLE"}`.
 5. The session stays open after either refusal; resend without the images or choose a host advertising `imageInput: true`. See [API.md, Image input](./API.md#image-input-v8672) for what counts as an image.
+
+## Tool calling (v8.71.0+, feature `tool-calling-capability`; marker `tool-calling-v1` on a host that offers it)
+
+The whole of it is specified in [TOOL-CALLING-WIRE-CONTRACT.md](./TOOL-CALLING-WIRE-CONTRACT.md) (contract version 1), with test vectors in `docs/tool-calling-vectors/`. In short:
+
+1. **Advert.** `GET /v1/version` carries `capabilities.toolCalling` (boolean, on every host from 8.71.0). `true` only when the host turned the feature on and its loaded chat model passed the node's check at load; the `features` list then also carries `tool-calling-v1`.
+2. **Request.** Inside the encrypted payload of an `encrypted_message`: `messages` and optional `tools`, `tool_choice`, `parallel_tool_calls`, in place of `prompt`. The outer frame's `id` is required. Images belong to a user message by index (`images[].message`).
+3. **Response.** The raw stream is that of a `prompt` turn. Added: an encrypted `parsed` object on a chunk (changes to display) and an encrypted `message` object on the `encrypted_response` (the final message; act on tool calls only from it). Every encrypted object of such a turn is bound to the request id by its AAD.
+4. **Refusals** (an `error` frame, then `stream_end` with `tokens_used` 0; nothing billed): `TOOL_CALLING_UNAVAILABLE`, `TOOL_CALLING_INVALID_REQUEST`, the `IMAGE_INPUT_*` codes, and `TOKEN_LIMIT_EXCEEDED` for a conversation that no longer fits the context.
+5. A client that meets a host with `toolCalling: false` keeps its own way of working with that host, as before.

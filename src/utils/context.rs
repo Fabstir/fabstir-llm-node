@@ -202,8 +202,11 @@ pub fn client_held_conversation(prompt: &str) -> Option<Vec<(String, String)>> {
 
 /// Whether the PARSED turns of a client-held conversation carry tools (plan D10a,
 /// G16a): a turn of role `tool` or `observation`; an assistant turn containing
-/// `<tool_call>`; a system turn containing both `<tools>` and `</tools>`. Any one
-/// of them is enough. Pure: the caller decides when it applies (only for `qwen4`,
+/// `<tool_call>`; a system turn containing both `<tools>` and `</tools>`; and
+/// (8.71.0, plan TC1 D14a) a system turn containing `<tool_call>`, which is how
+/// the two older bridges describe tools: "# Tools" text with `<tool_call>`
+/// instructions and no `<tools>` block, so 8.70.0 served and billed their first
+/// agent turn. Any one of them is enough. Pure: the caller decides when it applies (only for `qwen4`,
 /// [`qwen4_conversation_carries_tools`]).
 pub fn conversation_carries_tools(turns: &[(String, String)]) -> bool {
     turns
@@ -216,7 +219,10 @@ fn message_carries_tools(role: &str, content: &str) -> bool {
     match role {
         "tool" | "observation" => true,
         "assistant" => content.contains("<tool_call>"),
-        "system" => content.contains("<tools>") && content.contains("</tools>"),
+        "system" => {
+            (content.contains("<tools>") && content.contains("</tools>"))
+                || content.contains("<tool_call>")
+        }
         _ => false,
     }
 }
@@ -246,7 +252,8 @@ pub fn qwen4_conversation_carries_tools(prompt: &str) -> bool {
 
 /// Q4.6 F3: a prompt that, trimmed at the start, begins with `<|im_start|>` and
 /// either has a `tool` or `observation` turn, or opens with a system turn whose
-/// text up to the first `<|im_end|>` holds both `<tools>` and `</tools>`. For a
+/// text up to the first `<|im_end|>` holds both `<tools>` and `</tools>`, or
+/// (8.71.0, D14a) holds `<tool_call>`. For a
 /// whole conversation the parser could not split (a tool result that contains
 /// `<|im_end|>`, a user turn that contains `<|im_start|>`). A prompt that does not
 /// begin with `<|im_start|>` never matches.
@@ -262,7 +269,9 @@ fn raw_conversation_carries_tools(prompt: &str) -> bool {
     match after_start.strip_prefix("system\n") {
         Some(system) => {
             let first_turn = system.split("<|im_end|>").next().unwrap_or(system);
-            first_turn.contains("<tools>") && first_turn.contains("</tools>")
+            (first_turn.contains("<tools>") && first_turn.contains("</tools>"))
+                // 8.71.0 (plan TC1 D14a): the older bridges' system turn
+                || first_turn.contains("<tool_call>")
         }
         None => false,
     }

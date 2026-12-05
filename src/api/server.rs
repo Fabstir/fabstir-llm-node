@@ -2585,13 +2585,35 @@ impl ApiServer {
         adapter_free: bool,
     ) -> Result<Vec<crate::api::native_vision::HeldImage>, crate::api::image_input::ImageRefusal>
     {
+        self.native_image_intake_capped(
+            requested_model,
+            entries,
+            adapter_free,
+            self.max_images_per_message,
+        )
+        .await
+    }
+
+    /// [`native_image_intake`](Self::native_image_intake) with the count limit
+    /// given by the caller. TC1 (plan D13): a `messages` request brings the
+    /// images of ALL its user messages in one intake, under the request's own
+    /// limit (the per-message limit was checked when the request was
+    /// validated); the decoded total is the same 40 MB, over the whole request.
+    pub async fn native_image_intake_capped(
+        &self,
+        requested_model: &str,
+        entries: Vec<serde_json::Value>,
+        adapter_free: bool,
+        max_images: usize,
+    ) -> Result<Vec<crate::api::native_vision::HeldImage>, crate::api::image_input::ImageRefusal>
+    {
         use crate::api::image_input::{refusal_from_intake, ImageRefusal};
         let count = entries.len();
         if let Some(refusal) = crate::api::native_turn::native_refusal_before_intake(
             self.native_image_model(requested_model).await,
             adapter_free,
             count,
-            self.max_images_per_message,
+            max_images,
         ) {
             return Err(refusal);
         }
@@ -3486,6 +3508,8 @@ impl ApiServer {
                             chain_id: request.chain_id,
                             chain_name: None,
                             native_token: None,
+                            parsed: None,
+                            message: None,
                         };
 
                         if tx.send(response).await.is_err() {
@@ -3502,6 +3526,8 @@ impl ApiServer {
                             chain_id: request.chain_id,
                             chain_name: None,
                             native_token: None,
+                            parsed: None,
+                            message: None,
                         };
                         let _ = tx.send(error_response).await;
                         break;
@@ -3555,6 +3581,8 @@ impl ApiServer {
                 chain_id: request.chain_id,
                 chain_name: None,
                 native_token: None,
+                parsed: None,
+                message: None,
             };
             let _ = tx.send(final_response).await;
         });
@@ -3563,6 +3591,441 @@ impl ApiServer {
         if self.config.enable_circuit_breaker {
             self.circuit_breaker.record_success().await;
         }
+
+        Ok((rx, result_rx))
+    }
+
+    // === TC1: tool calling by the model's own chat template ===
+
+    /// TC1 (plan D4): what the load check stored for the chat model a request
+    /// names, resolved as the request will be. `None` when the host does not
+    /// offer tool calling for it.
+    pub async fn tool_calling_for(
+        &self,
+        requested_model: &str,
+    ) -> Option<Arc<crate::api::tool_calling::model::ToolCallingModel>> {
+        let engine = self.engine.read().await.clone()?;
+        let model_id = self.resolve_model_id(&engine, requested_model).await;
+        engine.tool_calling_model(&model_id)
+    }
+
+    /// TC1 (plan D3a, D6): what a tool-calling turn is run with. The client holds
+    /// the conversation: no stored history, nothing stored afterwards, no
+    /// summary; context reuse by matching tokens, with the session's owner.
+    pub async fn tool_turn_inputs(
+        &self,
+        conn_id: &str,
+        session_id: Option<&str>,
+        job_id: Option<u64>,
+        session_key: Option<&[u8; 32]>,
+        adapter_free: bool,
+        reuse_alive: &Arc<std::sync::atomic::AtomicBool>,
+        // The request's images in the order its prompt shows them (plan D13).
+        // The client holds them as it holds the text: none is stored.
+        images: &[crate::api::native_vision::HeldImage],
+    ) -> TurnInputs {
+        let owner = match session_id {
+            Some(sid) => {
+                let reuse_enabled = self
+                    .engine
+                    .read()
+                    .await
+                    .as_ref()
+                    .is_some_and(|engine| engine.session_reuse_enabled());
+                reuse_owner(
+                    reuse_enabled,
+                    conn_id,
+                    sid,
+                    job_id,
+                    session_key,
+                    adapter_free,
+                    reuse_alive,
+                )
+            }
+            None => None,
+        };
+        TurnInputs {
+            latest: String::new(),
+            history: Vec::new(),
+            owner,
+            store_turn: false,
+            windowed: true,
+            held: None,
+            summary: None,
+            summarised: 0,
+            pending_summary: None,
+            native: if images.is_empty() {
+                None
+            } else {
+                Some(crate::api::native_turn::NativeTurn::new_only(images, false, 0))
+            },
+        }
+    }
+
+    /// TC1 (contract section 2): `capabilities.toolCalling`. True when the host
+    /// turned the feature on AND its loaded chat model passed the check at load.
+    pub async fn tool_calling_capability(&self) -> bool {
+        self.tool_calling_for("").await.is_some()
+    }
+
+    /// TC1 (plan D3a, D3b, D10, D11): run a tool-calling turn that was validated
+    /// and rendered (`tool_calling::serve::prepare`).
+    ///
+    /// Beside the stream a `prompt` turn gets, frame for frame, the responses
+    /// carry the parsed changes (`parsed`) and the last one the final message
+    /// (`message`). What a `prompt` turn does and this does not: web search, the
+    /// stored history, history compaction, and the checkpoint publisher's copy
+    /// of the conversation (plan D3b: nothing of a tool turn is handed to it).
+    /// Tokens are counted, the reply's bytes are appended for the proof and the
+    /// prompt's content is bound to the job exactly as for a `prompt` turn.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_tool_turn(
+        &self,
+        prepared: crate::api::tool_calling::serve::PreparedTurn,
+        requested_model: &str,
+        max_tokens: u32,
+        temperature: f32,
+        seed: Option<u64>,
+        job_id: Option<u64>,
+        session_id: Option<String>,
+        chain_id: Option<u64>,
+        client_ip: String,
+        cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+        reuse: Option<crate::inference::session_reuse::ReuseOwner>,
+        proof_session_key: Option<[u8; 32]>,
+        // The turn's images, read and measured, in the order of the prompt (plan
+        // D13); `None` on a turn without images.
+        native: Option<crate::api::native_turn::NativeTurn>,
+    ) -> Result<
+        (
+            mpsc::Receiver<StreamingResponse>,
+            tokio::sync::oneshot::Receiver<crate::inference::InferenceResult>,
+        ),
+        ApiError,
+    > {
+        use crate::api::tool_calling::serve::{spawn_parser, ParserHandle};
+        use crate::api::tool_calling::turn::End;
+
+        self.rate_limiter.check_rate_limit(&client_ip).await?;
+        if self.config.enable_circuit_breaker && self.circuit_breaker.is_open().await {
+            return Err(ApiError::CircuitBreakerOpen);
+        }
+        let engine = self.engine.read().await.clone().ok_or_else(|| {
+            ApiError::ServiceUnavailable("inference engine not initialized".to_string())
+        })?;
+        let model_id = self.resolve_model_id(&engine, requested_model).await;
+
+        // What the `prompt` path's own validation refuses (review, 5 December).
+        if requested_model.is_empty() {
+            return Err(ApiError::ValidationError {
+                field: "model".to_string(),
+                message: "Model name cannot be empty".to_string(),
+            });
+        }
+        if max_tokens == 0 {
+            return Err(ApiError::ValidationError {
+                field: "max_tokens".to_string(),
+                message: "max_tokens must be greater than 0".to_string(),
+            });
+        }
+        if !(0.0..=2.0).contains(&temperature) {
+            return Err(ApiError::ValidationError {
+                field: "temperature".to_string(),
+                message: "Temperature must be between 0 and 2".to_string(),
+            });
+        }
+
+        // The parse session and the prompt's token count come from the model's
+        // own vocabulary copy (kept by the load check): nothing here takes the
+        // engine's models mutex, which a generation holds from start to end, so
+        // this connection is never left unread behind another session's reply.
+        // The work itself (a template render, a tokeniser pass) runs off the
+        // async threads.
+        let (session, prompt_tokens) = {
+            let tool_model = prepared.tool_model.clone();
+            let request = prepared.request.clone();
+            let thinking = prepared.thinking;
+            let rendered = prepared.rendered.clone();
+            tokio::task::spawn_blocking(move || {
+                (
+                    tool_model.own_session(&request, thinking),
+                    tool_model.prompt_tokens(&rendered),
+                )
+            })
+            .await
+            .map_err(|_| {
+                ApiError::InternalError(crate::api::tool_calling::serve::PARSER_NOT_MADE.to_string())
+            })?
+        };
+        let session = session.and_then(Result::ok).ok_or_else(|| {
+            ApiError::InternalError(crate::api::tool_calling::serve::PARSER_NOT_MADE.to_string())
+        })?;
+        // A conversation longer than the context is refused HERE, with the
+        // existing refusal and before anything is generated or billed. Left to
+        // the engine it would fail inside the generation task and the client
+        // would see an empty turn (review, 5 December). An agent's conversation
+        // grows until it reaches this, so it is an ordinary ending, not an edge.
+        // An image counts with every cell it fills (its vision tokens included).
+        let turn_images: Vec<Arc<crate::api::native_vision::PreparedImage>> = native
+            .as_ref()
+            .map(|turn| turn.prompt.images.clone())
+            .unwrap_or_default();
+        if turn_images.len() != prepared.rendered.image_breaks.len() {
+            return Err(ApiError::InternalError(
+                "the turn's images could not be put in order".to_string(),
+            ));
+        }
+        let image_cells = native.as_ref().map(|turn| turn.image_tokens).unwrap_or(0);
+        let prompt_tokens = prompt_tokens.map(|tokens| tokens + image_cells);
+        if let (Some(tokens), Some(context)) = (prompt_tokens, engine.model_context_size(&model_id))
+        {
+            if tokens >= context {
+                return Err(ApiError::InternalError(format!(
+                    "Prompt ({tokens} tokens) exceeds context window ({context} tokens) by {} tokens",
+                    tokens - context
+                )));
+            }
+        }
+
+        let prompt = prepared.rendered.prompt();
+        let job_id = crate::api::session_settled::request_job(job_id, session_id.as_deref());
+        let checkpoint_manager = self.checkpoint_manager.read().await.clone();
+        if let Some(jid) = job_id {
+            if let Some(cm) = checkpoint_manager.as_ref() {
+                // The proof's input: the prompt as the node built it. With images
+                // it commits their digests too, in the `prompt` path's format
+                // (NV4, plan D11 there): an image's place is written `<image>`.
+                if turn_images.is_empty() {
+                    cm.set_prompt_content(jid, &prompt, proof_session_key.as_ref())
+                        .await;
+                } else {
+                    let marker = crate::api::native_vision::media_marker();
+                    let digests: Vec<[u8; 32]> =
+                        turn_images.iter().map(|i| *i.original_sha256).collect();
+                    let committed = crate::api::native_vision::proof_bytes(
+                        &prepared.rendered.prompt_with_images(marker),
+                        marker,
+                        &digests,
+                    );
+                    cm.set_prompt_content_bytes(jid, &committed, proof_session_key.as_ref())
+                        .await;
+                }
+            }
+        }
+        info!(
+            "Tool-calling turn: model={}, prompt_len={}, segments={}, images={}, max_tokens={}",
+            model_id,
+            prompt.len(),
+            prepared.rendered.segments.len(),
+            turn_images.len(),
+            max_tokens
+        );
+
+        let ParserHandle {
+            raw_sink,
+            changes,
+            end,
+            finished,
+        } = spawn_parser(&prepared, session);
+
+        let (repeat_pen, freq_pen, pres_pen, _) = crate::inference::get_penalty_defaults();
+        let engine_request = crate::inference::InferenceRequest {
+            model_id: model_id.clone(),
+            prompt,
+            max_tokens: max_tokens as usize,
+            temperature,
+            top_p: 0.9,
+            top_k: 40,
+            repeat_penalty: repeat_pen,
+            frequency_penalty: freq_pen,
+            presence_penalty: pres_pen,
+            min_p: 0.0,
+            seed,
+            stop_sequences: vec![],
+            stream: true,
+            cancel_flag,
+            token_sender: None,
+            result_sender: None,
+            images: turn_images,
+        };
+        let tool_turn = crate::inference::engine::ToolTurn {
+            segments: prepared
+                .rendered
+                .segments
+                .iter()
+                .map(|segment| (segment.text.clone(), segment.parse_special))
+                .collect(),
+            image_breaks: prepared.rendered.image_breaks.clone(),
+            think_opener: prepared.rendered.think_opener.clone(),
+            // The ONLY sender: the parser knows the reply has ended when the
+            // engine drops it.
+            raw_sink: Some(raw_sink),
+        };
+        let (token_stream, engine_result) = engine
+            .run_tool_turn_stream(engine_request, tool_turn, reuse)
+            .await
+            .map_err(|e| {
+                error!("Failed to start a tool-calling turn: {}", e);
+                ApiError::InternalError(format!("Streaming inference failed: {}", e))
+            })?;
+
+        let (tx, rx) = mpsc::channel(100);
+        // The engine's result is read here first (how the reply ended decides
+        // the final message), then handed on for `stream_end`, as before.
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let token_tracker = self.token_tracker.clone();
+
+        tokio::spawn(async move {
+            use futures::StreamExt;
+            futures::pin_mut!(token_stream);
+
+            let mut total_tokens = 0;
+            let mut got_any_tokens = false;
+            let mut failed = false;
+            // Changes the parser has ready ride on whichever frame goes out next.
+            let ready_changes = |changes: &std::sync::mpsc::Receiver<Vec<serde_json::Value>>| {
+                let mut ready: Vec<serde_json::Value> = Vec::new();
+                while let Ok(mut more) = changes.try_recv() {
+                    ready.append(&mut more);
+                }
+                if ready.is_empty() {
+                    None
+                } else {
+                    Some(ready)
+                }
+            };
+
+            while let Some(token_result) = token_stream.next().await {
+                match token_result {
+                    Ok(token_info) => {
+                        got_any_tokens = true;
+                        total_tokens += 1;
+                        // Skip empty tokens except for the first one
+                        if token_info.text.is_empty() && total_tokens > 1 {
+                            continue;
+                        }
+                        if let Some(jid) = job_id {
+                            if let Some(cm) = checkpoint_manager.as_ref() {
+                                cm.append_response(jid, &token_info.text).await;
+                                let _ = cm.track_tokens(jid, 1, session_id.clone()).await;
+                            } else {
+                                token_tracker
+                                    .track_tokens(Some(jid), 1, session_id.clone())
+                                    .await;
+                            }
+                        }
+                        let response = StreamingResponse {
+                            content: token_info.text.clone(),
+                            tokens: 1,
+                            finish_reason: None,
+                            chain_id,
+                            chain_name: None,
+                            native_token: None,
+                            parsed: ready_changes(&changes),
+                            message: None,
+                        };
+                        if tx.send(response).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        error!("Token stream error: {}", e);
+                        failed = true;
+                        // The node's own text: never given to the parser.
+                        let error_response = StreamingResponse {
+                            content: format!("Error: {}", e),
+                            tokens: 0,
+                            finish_reason: Some("error".to_string()),
+                            chain_id,
+                            chain_name: None,
+                            native_token: None,
+                            parsed: None,
+                            message: None,
+                        };
+                        let _ = tx.send(error_response).await;
+                        break;
+                    }
+                }
+            }
+
+            if !got_any_tokens {
+                error!("Tool-calling turn completed with no tokens generated");
+            }
+            if let Some(jid) = job_id {
+                if let Some(cm) = checkpoint_manager.as_ref() {
+                    let _ = cm.finalize_response_hash(jid).await;
+                    let _ = cm.force_checkpoint(jid).await;
+                } else {
+                    token_tracker.force_checkpoint(jid).await;
+                }
+            }
+
+            // How the reply ended (plan D10). Today this arrives too late for the
+            // last frame; here it is awaited first.
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), engine_result)
+                .await
+                .ok()
+                .and_then(Result::ok);
+            let how = if failed {
+                None
+            } else {
+                match result.as_ref().map(|r| r.finish_reason.as_str()) {
+                    Some("stop") => Some(End::Stopped),
+                    Some("length") => Some(End::Cut),
+                    // A cancel, or anything unknown: no final message.
+                    _ => None,
+                }
+            };
+            if let Some(result) = result {
+                let _ = result_tx.send(result);
+            }
+            let _ = end.send(how);
+            if failed {
+                // The error response above was the stream's last.
+                return;
+            }
+            let outcome = match how {
+                Some(_) => tokio::time::timeout(std::time::Duration::from_secs(60), finished)
+                    .await
+                    .ok()
+                    .and_then(Result::ok),
+                None => None,
+            };
+            let (last_changes, message) = match outcome {
+                Some((finished, counters)) => {
+                    // Counters without content (plan D10).
+                    info!(
+                        "Tool-calling turn parsed: outcome={}, parses={}, parse_ms={}, retried_for_case={}, deltas_match={}, changes_stopped_early={}",
+                        counters.outcome,
+                        counters.parses,
+                        counters.parse_time.as_millis(),
+                        counters.retried_for_case,
+                        counters.deltas_match,
+                        counters.changes_stopped_early
+                    );
+                    let mut last = ready_changes(&changes).unwrap_or_default();
+                    last.extend(finished.last_changes);
+                    (
+                        if last.is_empty() { None } else { Some(last) },
+                        Some(finished.message),
+                    )
+                }
+                None => (None, None),
+            };
+            // The stream's existing last response: empty text, no tokens. What
+            // the parser still had rides on it, and the final message with it.
+            let final_response = StreamingResponse {
+                content: String::new(),
+                tokens: 0,
+                finish_reason: Some("stop".to_string()),
+                chain_id,
+                chain_name: None,
+                native_token: None,
+                parsed: last_changes,
+                message,
+            };
+            let _ = tx.send(final_response).await;
+        });
 
         Ok((rx, result_rx))
     }
@@ -3944,7 +4407,23 @@ async fn active_sessions_handler(
 }
 
 async fn version_handler(State(server): State<Arc<ApiServer>>) -> impl IntoResponse {
-    axum::response::Json(version_body(&server))
+    axum::response::Json(version_body_with_tool_calling(&server).await)
+}
+
+/// TC1 (contract section 2): `/v1/version` with `capabilities.toolCalling`, and
+/// the marker `tool-calling-v1` in `features` ONLY when it is true: the host
+/// turned the feature on and its loaded chat model passed the check at load.
+/// A host that does not offer it says `false` and carries no marker.
+pub async fn version_body_with_tool_calling(server: &ApiServer) -> serde_json::Value {
+    let mut v = version_body(server);
+    let offered = server.tool_calling_capability().await;
+    v["capabilities"]["toolCalling"] = serde_json::json!(offered);
+    if offered {
+        if let Some(features) = v["features"].as_array_mut() {
+            features.push(serde_json::json!(crate::api::tool_calling::MARKER));
+        }
+    }
+    v
 }
 
 /// `/v1/version`: the version info plus the content checks' mode, pinned bundle hash and breaker state (D12).
@@ -4062,6 +4541,24 @@ async fn simple_inference_handler(
     // field of the request type and was dropped by deserialisation; now a body
     // carrying any is refused before inference (after the refusals that came
     // first before), nothing billed.
+    // TC1 (plan D5, contract section 5): tool definitions and tool results are
+    // user content, so `messages` and `tools` are taken only inside an encrypted
+    // WebSocket session. Refused before anything else reads the body.
+    if crate::api::tool_calling::request::is_messages_request(&body) {
+        let refusal = crate::api::tool_calling::serve::TurnRefusal::encrypted_sessions_only();
+        warn!(
+            "{}: POST /v1/inference with messages or tools; refused (encrypted sessions only)",
+            refusal.code
+        );
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::response::Json(serde_json::json!({
+                "error": refusal.code,
+                "message": refusal.message,
+            })),
+        )
+            .into_response();
+    }
     let carried_images = crate::api::image_input::carried_images(body.get("images")).len();
     // The same 422 as the former Json<InferenceRequest> extractor.
     let request: InferenceRequest = match serde_json::from_value(body) {
@@ -4562,6 +5059,36 @@ async fn read_images_and_bill(
 async fn send_image_refusal<S>(
     ws_sender: &mut S,
     refusal: &crate::api::image_input::ImageRefusal,
+    session_id: Option<&str>,
+    msg_id: Option<&serde_json::Value>,
+) -> bool
+where
+    S: futures::Sink<axum::extract::ws::Message> + Unpin,
+{
+    use futures::SinkExt;
+    if ws_sender
+        .send(axum::extract::ws::Message::Text(
+            refusal.error_frame(session_id, msg_id).to_string(),
+        ))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    ws_sender
+        .send(axum::extract::ws::Message::Text(
+            refusal.stream_end_frame(msg_id).to_string(),
+        ))
+        .await
+        .is_ok()
+}
+
+/// TC1 (contract section 5): the two frames of a refused tool-calling turn, in
+/// the shape of every refusal: `error` with the code, then `stream_end` with
+/// `tokens_used: 0`, both with the request's `id`. `false` when the client is gone.
+async fn send_tool_refusal<S>(
+    ws_sender: &mut S,
+    refusal: &crate::api::tool_calling::serve::TurnRefusal,
     session_id: Option<&str>,
     msg_id: Option<&serde_json::Value>,
 ) -> bool
@@ -6828,6 +7355,81 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                 // Q4 (plan D10a): on a `qwen4` host a client-held conversation that
                                                                 // carries tools is refused here, before any image is read (and billed)
                                                                 // and before turn planning builds a prompt; nothing stored or billed.
+                                                                // TC1 (plan D3a): a request that carries `messages` or `tools` leaves the
+                                                                // `prompt` path HERE, before the payload can become a prompt string. It
+                                                                // is validated and rendered with the model's own template; none of the
+                                                                // steps below that read the prompt's text (image routing, turn planning,
+                                                                // the stored history, compaction, web search) see it.
+                                                                let mut tool_prepared: Option<crate::api::tool_calling::serve::PreparedTurn> = None;
+// The turn's images (plan D13), held until the turn has ended; never stored.
+let mut tool_images: Vec<crate::api::native_vision::HeldImage> = Vec::new();
+                                                                if crate::api::tool_calling::request::is_messages_request(&decrypted_json) {
+                                                                    // A session with a LoRA adapter must be answered with THAT adapter (the
+                                                                    // `prompt` path resolves it and refuses if it cannot). The tool path
+                                                                    // runs the base model only, so such a session is refused here: never
+                                                                    // the wrong weights on a paid session (review, 5 December).
+                                                                    if !matches!(session_adapter, crate::training::serve::SessionAdapter::None) {
+                                                                        let refusal = crate::api::tool_calling::serve::TurnRefusal::not_with_an_adapter();
+                                                                        warn!("{}: tool-calling turn refused (the session has a LoRA adapter)", refusal.code);
+                                                                        if !send_tool_refusal(&mut ws_sender, &refusal, current_session_id.as_deref(), json_msg.get("id")).await {
+                                                                            break;
+                                                                        }
+                                                                        continue;
+                                                                    }
+                                                                    let chat_model = requested_chat_model(&decrypted_json, &json_msg);
+                                                                    let tool_model = server.tool_calling_for(&chat_model).await;
+                                                                    let limits = crate::api::tool_calling::request::Limits {
+    max_images_per_message: server.max_images_per_message,
+    max_images_per_request: crate::api::tool_calling::serve::max_images_per_request(),
+// The decoded total of the request: the host's LLAMA_IMAGE_MESSAGE_MAX_BYTES (contract rule 5).
+max_image_bytes_per_request: server.native_images.limits.max_decoded_bytes,
+    ..Default::default()
+};
+let max_images_per_request = limits.max_images_per_request;
+                                                                    let host_default = crate::utils::context::resolve_thinking_mode(None);
+                                                                    let (outer, payload) = (json_msg.clone(), decrypted_json.clone());
+                                                                    // Rendering runs a template: off the async threads.
+                                                                    let prepared = tokio::task::spawn_blocking(move || {
+                                                                        crate::api::tool_calling::serve::prepare(&outer, &payload, tool_model, &limits, host_default.as_deref())
+                                                                    })
+                                                                    .await
+                                                                    .unwrap_or_else(|_| Err(crate::api::tool_calling::serve::TurnRefusal::from_render(crate::api::tool_calling::model::RenderError::Internal)));
+                                                                    match prepared {
+                                                                        // Images (plan D13): read only now, AFTER the conversation was validated and
+// rendered, so a request the template rejects reads no image. All the request's
+// images in one intake, in the order the prompt shows them; nothing is billed.
+Ok(turn) if !turn.request.images.is_empty() => {
+    let entries = crate::api::tool_calling::serve::image_entries(&decrypted_json, &turn.rendered);
+    info!("Found {} image(s) on a tool-calling turn, reading them with the model's own projector", entries.len());
+    match server.native_image_intake_capped(&chat_model, entries, true, max_images_per_request).await {
+        Ok(held) => {
+            tool_images = held;
+            tool_prepared = Some(turn);
+        }
+        Err(refusal) => {
+            warn!("{}: a tool-calling turn's images were not read", refusal.code());
+            if !send_image_refusal(&mut ws_sender, &refusal, current_session_id.as_deref(), json_msg.get("id")).await {
+                break;
+            }
+            continue;
+        }
+    }
+}
+Ok(turn) => tool_prepared = Some(turn),
+                                                                        Err(refusal) => {
+                                                                            warn!("{}: tool-calling turn refused", refusal.code);
+                                                                            if !send_tool_refusal(&mut ws_sender, &refusal, current_session_id.as_deref(), json_msg.get("id")).await {
+                                                                                break;
+                                                                            }
+                                                                            continue;
+                                                                        }
+                                                                    }
+                                                                }
+                                                                // TC1 (contract 4.3): the request id that every encrypted object of a
+                                                                // tool-calling turn is bound to. `None` on a `prompt` turn.
+                                                                let tool_turn_id: Option<String> = tool_prepared.as_ref().map(|turn| turn.request.id.clone());
+                                                                // On a tool turn the steps below get an empty prompt and no images.
+                                                                let plaintext_prompt = if tool_prepared.is_some() { String::new() } else { plaintext_prompt };
                                                                 if let Some(refusal) = crate::api::image_input::tool_calling_refusal(&plaintext_prompt, &[]) {
                                                                     warn!("{}: encrypted chat turn refused (a qwen4 host, a client-held conversation that carries tools)", refusal.code());
                                                                     if !send_image_refusal(&mut ws_sender, &refusal, current_session_id.as_deref(), json_msg.get("id")).await {
@@ -6841,13 +7443,13 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                 // inference, with nothing billed.
                                                                 let mut vlm_tokens_used: u64 = 0;
                                                                 let mut carried_imgs = crate::api::image_input::carried_images(
-                                                                    decrypted_json.get("images"),
+                                                                    if tool_prepared.is_some() { None } else { decrypted_json.get("images") },
                                                                 );
                                                                 // NV3 (plan D1, D3, D10, D16): a host whose model reads images
                                                                 // itself takes them in here (nothing billed, the sidecar never
                                                                 // called); `native_new` is `Some` only for a model with a projector.
                                                                 let mut native_new: Option<Vec<crate::api::native_vision::HeldImage>> = None;
-                                                                let native_host = server.native_image_host().await;
+                                                                let native_host = tool_prepared.is_none() && server.native_image_host().await;
                                                                 if native_host {
                                                                     let chat_model = requested_chat_model(&decrypted_json, &json_msg);
                                                                     if !carried_imgs.is_empty() {
@@ -6905,7 +7507,7 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                     };
 
                                                                 // Auto-route image intent to diffusion sidecar (v8.16.1+)
-                                                                if server.auto_image_routing
+                                                                if tool_prepared.is_none() && server.auto_image_routing
                                                                     && server
                                                                         .get_diffusion_client()
                                                                         .await
@@ -7034,7 +7636,22 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                 // HC1 (8.68.0, plan D10): the client's per-prompt switch;
                                                                 // `false` = no summary for this turn, else the host's default.
                                                                 let history_compaction = crate::api::history_compaction::resolve_switch(&decrypted_json, &json_msg);
-                                                                let turn_inputs = match server
+                                                                // TC1 (plan D3a, D6): a tool turn is a conversation the client holds: nothing
+                                                                // is read from the stored history and nothing of it is stored.
+                                                                let turn_inputs = if tool_prepared.is_some() {
+                                                                    server
+                                                                        .tool_turn_inputs(
+                                                                            connection_keys.conn_id(),
+                                                                            current_session_id.as_deref(),
+                                                                            job_id,
+                                                                            Some(&session_key),
+                                                                            matches!(session_adapter, crate::training::serve::SessionAdapter::None),
+                                                                            &reuse_alive,
+&tool_images,
+                                                                        )
+                                                                        .await
+                                                                } else {
+                                                                match server
                                                                     .session_turn_native(
                                                                         connection_keys.conn_id(),
                                                                         current_session_id.as_deref(),
@@ -7065,6 +7682,7 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                         }
                                                                         continue;
                                                                     }
+                                                                }
                                                                 };
                                                                 // HC1 (plan D11): a summary this turn needs is written here, not
                                                                 // in the planning call, so the client is told first: the work can
@@ -7180,7 +7798,10 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                         .proof_session_key_for_request(connection_keys.conn_id(), &request)
                                                                         .await;
                                                                     // Handle streaming inference
-                                                                    match server
+                                                                    // TC1: a tool-calling turn takes its own handler (the other arm).
+                                                                    let stream_started = match tool_prepared.take() {
+                                                                        None => {
+                                                                            server
                                                                         .handle_streaming_request_with_images(
                                                                             request,
                                                                             "ws-client".to_string(),
@@ -7192,6 +7813,28 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                             native_turn.as_ref().map(|t| t.prompt.clone()),
                                                                         )
                                                                         .await
+                                                                        }
+                                                                        Some(prepared) => {
+                                                                            server
+                                                                                .handle_tool_turn(
+                                                                                    prepared,
+                                                                                    &model,
+                                                                                    max_tokens.min(u64::from(u32::MAX)) as u32,
+                                                                                    temperature as f32,
+                                                                                    crate::api::handlers::resolve_seed(&decrypted_json, &json_msg),
+                                                                                    job_id,
+                                                                                    current_session_id.clone(),
+                                                                                    request.chain_id,
+                                                                                    "ws-client".to_string(),
+                                                                                    cancel_flag.clone(),
+                                                                                    reuse_owner,
+                                                                                    proof_key,
+native_turn.clone(),
+                                                                                )
+                                                                                .await
+                                                                        }
+                                                                    };
+                                                                    match stream_started
                                                                     {
                                                                         Ok((
                                                                             mut receiver,
@@ -7284,10 +7927,11 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                                     );
 
                                                                                     // Prepare AAD with chunk index for ordering validation
-                                                                                    let aad = format!(
-                                                                                        "chunk_{}",
-                                                                                        chunk_index
-                                                                                    );
+                                                                                    let aad = match tool_turn_id.as_deref() {
+                                                                                            // TC1 (contract 4.3): bound to the request on a tool-calling turn
+                                                                                            Some(id) => crate::api::tool_calling::wire::aad_chunk(chunk_index, id),
+                                                                                            None => format!("chunk_{}", chunk_index),
+                                                                                        };
                                                                                     let aad_bytes =
                                                                                     aad.as_bytes();
 
@@ -7311,7 +7955,16 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                                             }
                                                                                         });
 
-                                                                                        // Include message ID for correlation
+                                                                                        // TC1 (plan D11): the parsed changes ride on this chunk, sealed
+                                                                                                // and bound to the request and the chunk.
+                                                                                                if let (Some(changes), Some(id)) = (response.parsed.as_ref(), tool_turn_id.as_deref()) {
+                                                                                                    match crate::api::tool_calling::wire::seal_changes(changes, chunk_index, id, &session_key) {
+                                                                                                        Ok(sealed) => ws_msg["payload"]["parsed"] = sealed,
+                                                                                                        Err(e) => error!("Failed to seal the parsed changes: {}", e),
+                                                                                                    }
+                                                                                                }
+
+                                                                                                // Include message ID for correlation
                                                                                         if let Some(ref msg_id) = message_id {
                                                                                             ws_msg["id"] = msg_id.clone();
                                                                                         }
@@ -7344,7 +7997,12 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                                             rand::thread_rng().fill_bytes(&mut final_nonce);
 
                                                                                             // AAD for final message
-                                                                                            let final_aad = b"encrypted_response_final";
+                                                                                            let final_aad_text = match tool_turn_id.as_deref() {
+                                                                                                        // TC1 (contract 4.3)
+                                                                                                        Some(id) => crate::api::tool_calling::wire::aad_response(id),
+                                                                                                        None => "encrypted_response_final".to_string(),
+                                                                                                    };
+                                                                                                    let final_aad = final_aad_text.as_bytes();
 
                                                                                             // Encrypt finish_reason
                                                                                             let finish_reason_str = response.finish_reason.as_ref().unwrap();
@@ -7364,7 +8022,15 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                                                         }
                                                                                                     });
 
-                                                                                                    // Include message ID
+                                                                                                    // TC1 (plan D11): the final parsed message, sealed and bound to the request.
+                                                                                                            if let (Some(message), Some(id)) = (response.message.as_ref(), tool_turn_id.as_deref()) {
+                                                                                                                match crate::api::tool_calling::wire::seal_message(message, id, &session_key) {
+                                                                                                                    Ok(sealed) => end_msg["payload"]["message"] = sealed,
+                                                                                                                    Err(e) => error!("Failed to seal the final message: {}", e),
+                                                                                                                }
+                                                                                                            }
+
+                                                                                                            // Include message ID
                                                                                                     if let Some(ref msg_id) = message_id {
                                                                                                         end_msg["id"] = msg_id.clone();
                                                                                                     }
@@ -7523,7 +8189,7 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                                     // customer as a bare "Request
                                                                                     // failed". `error` is kept for
                                                                                     // older clients.
-                                                                                    "code": "INFERENCE_FAILED",
+                                                                                    "code": if error_str.contains(crate::api::tool_calling::serve::PARSER_NOT_MADE) { crate::api::tool_calling::serve::CODE_UNAVAILABLE } else { "INFERENCE_FAILED" },
                                                                                     "message": error_str,
                                                                                     "error": error_str
                                                                                 })
@@ -7894,6 +8560,28 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                             carried_imgs.len(),
                         ) {
                             if !send_image_refusal(
+                                &mut ws_sender,
+                                &refusal,
+                                session_id.as_deref(),
+                                json_msg.get("id"),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        // TC1 (plan D5, contract section 5): `messages` and `tools`
+                        // are taken only inside an encrypted session.
+                        if crate::api::tool_calling::request::is_messages_request(&request_value)
+                            || crate::api::tool_calling::request::is_messages_request(&json_msg)
+                        {
+                            let refusal = crate::api::tool_calling::serve::TurnRefusal::encrypted_sessions_only();
+                            warn!(
+                                "{}: plaintext chat turn with messages or tools; refused (encrypted sessions only)",
+                                refusal.code
+                            );
+                            if !send_tool_refusal(
                                 &mut ws_sender,
                                 &refusal,
                                 session_id.as_deref(),

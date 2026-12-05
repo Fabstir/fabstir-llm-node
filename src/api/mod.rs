@@ -24,6 +24,7 @@ pub mod session_settled;
 pub mod session_auth;
 pub mod streaming;
 pub mod token_tracker;
+pub mod tool_calling;
 pub mod websocket;
 
 pub use describe_image::{describe_image_handler, DescribeImageRequest, DescribeImageResponse};

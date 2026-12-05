@@ -67,7 +67,7 @@ async fn capability_true_with_a_projector_and_with_a_sidecar_false_with_neither(
 fn version_lists_native_image_input() {
     use fabstir_llm_node::version::{FEATURES, VERSION_NUMBER};
     assert!(FEATURES.contains(&"native-image-input"));
-    assert_eq!(VERSION_NUMBER, "8.70.0");
+    assert_eq!(VERSION_NUMBER, "8.71.0");
     let v = version_body(&ApiServer::new_for_test());
     assert!(
         v.to_string().contains("native-image-input"),

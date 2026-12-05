@@ -195,6 +195,8 @@ mod tests {
             chain_id: None,
             chain_name: None,
             native_token: None,
+            parsed: None,
+            message: None,
         };
 
         let formatted = formatter.format_streaming_response(response);

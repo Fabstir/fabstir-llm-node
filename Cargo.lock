@@ -6009,7 +6009,7 @@ checksum = "241eaef5fd12c88705a01fc1066c48c4b36e0dd4377dcdc7ec3942cea7a69956"
 [[package]]
 name = "llama-cpp-2"
 version = "0.1.162"
-source = "git+https://github.com/Fabstir/llama-cpp-rs?rev=7a9e59bf8fb48ecb0b71806b74c785db97bfe71b#7a9e59bf8fb48ecb0b71806b74c785db97bfe71b"
+source = "git+https://github.com/Fabstir/llama-cpp-rs?rev=cb39dca3169704d629a82ee0722d11ac891672c3#cb39dca3169704d629a82ee0722d11ac891672c3"
 dependencies = [
  "enumflags2",
  "llama-cpp-sys-2",
@@ -6021,7 +6021,7 @@ dependencies = [
 [[package]]
 name = "llama-cpp-sys-2"
 version = "0.1.162"
-source = "git+https://github.com/Fabstir/llama-cpp-rs?rev=7a9e59bf8fb48ecb0b71806b74c785db97bfe71b#7a9e59bf8fb48ecb0b71806b74c785db97bfe71b"
+source = "git+https://github.com/Fabstir/llama-cpp-rs?rev=cb39dca3169704d629a82ee0722d11ac891672c3#cb39dca3169704d629a82ee0722d11ac891672c3"
 dependencies = [
  "cc",
  "cmake",

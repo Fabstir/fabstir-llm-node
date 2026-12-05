@@ -118,6 +118,124 @@ fn past_deadline(deadline: Option<Instant>) -> Result<()> {
     }
 }
 
+/// TC1 (plan D3a, D8, D9, D10): a turn whose prompt was rendered by the model's
+/// own chat template. Present only on a tool-calling (`messages`) turn; without
+/// it the engine does exactly what it did before.
+#[derive(Clone)]
+pub struct ToolTurn {
+    /// The prompt, cut for the tokeniser: each text with "parse special tokens"
+    /// (plan D8). A token never spans two segments.
+    pub segments: Vec<(String, bool)>,
+    /// Where the turn's images go (plan D13), one entry per image of the
+    /// request in order: the index of the segment the image comes before. Each
+    /// image is a part of the prompt of its own, so no token spans one.
+    pub image_breaks: Vec<usize>,
+    /// The think opener of the template's generation prompt, put in front of the
+    /// first generated piece (plan D9); not taken from `MODEL_CHAT_TEMPLATE`.
+    pub think_opener: Option<String>,
+    /// Every generated group of tokens, raw bytes with the id of each token, for
+    /// the turn's parser (plan D10). The frames' text is not what a parser needs:
+    /// it carries the opener and a normalised thought tag.
+    pub raw_sink: Option<std::sync::mpsc::Sender<Vec<(Vec<u8>, i32)>>>,
+}
+
+/// The token ids of a tool turn's prompt (plan D8): each segment tokenised on its
+/// own, special tokens parsed only where the segment says so, BOS as for a whole
+/// prompt (on the first segment). The tokeniser step's deletions apply to every
+/// segment, as to every prompt.
+pub fn tokenize_tool_turn(model: &LlamaModel, segments: &[(String, bool)]) -> Vec<i32> {
+    let mut ids = Vec::new();
+    for (i, (text, parse_special)) in segments.iter().enumerate() {
+        ids.extend(tokenize_tool_segment(model, i, text, *parse_special));
+    }
+    ids
+}
+
+/// One segment of a tool turn's prompt as token ids: BOS only on the first.
+fn tokenize_tool_segment(
+    model: &LlamaModel,
+    index: usize,
+    text: &str,
+    parse_special: bool,
+) -> Vec<i32> {
+    let clean = sanitize_prompt_for_tokenizer(text);
+    model
+        .vocab()
+        .tokenize(clean.as_bytes(), index == 0, parse_special)
+        .iter()
+        .map(|t| t.0)
+        .collect()
+}
+
+/// The parts of a tool turn's prompt with images (plan D13): the segments'
+/// tokens as text parts, each image where `image_breaks` puts it. `image` makes
+/// the layout part of image `k`. Pure but for `tokens_of`, so the order is
+/// tested without a model.
+pub fn tool_turn_parts<E>(
+    segments: usize,
+    image_breaks: &[usize],
+    mut tokens_of: impl FnMut(usize) -> Vec<i32>,
+    mut image: impl FnMut(usize) -> std::result::Result<LayoutPart, E>,
+) -> std::result::Result<Vec<LayoutPart>, E> {
+    let mut parts = Vec::new();
+    let mut text: Vec<i32> = Vec::new();
+    let mut next = 0;
+    for i in 0..segments {
+        while image_breaks.get(next) == Some(&i) {
+            if !text.is_empty() {
+                parts.push(LayoutPart::Text(std::mem::take(&mut text)));
+            }
+            parts.push(image(next)?);
+            next += 1;
+        }
+        text.extend(tokens_of(i));
+    }
+    if !text.is_empty() {
+        parts.push(LayoutPart::Text(text));
+    }
+    Ok(parts)
+}
+
+/// A tool turn's prompt with images as a layout, plus each image's chunks in
+/// order. Text is tokenised exactly as on a tool turn without images.
+fn build_tool_prompt_with_images(
+    model: &RealLlamaModel,
+    turn: &ToolTurn,
+    images: &[Arc<PreparedImage>],
+) -> Result<(PromptLayout, Vec<MtmdInputChunks>)> {
+    let in_order = turn.image_breaks.windows(2).all(|w| w[0] <= w[1]);
+    let in_range = turn.image_breaks.iter().all(|&at| at < turn.segments.len());
+    if turn.image_breaks.len() != images.len() || !in_order || !in_range {
+        return Err(anyhow!("the turn's images have no place in its prompt"));
+    }
+    let vision = model
+        .vision
+        .as_ref()
+        .ok_or_else(|| anyhow!("image input is not available for this model"))?;
+    let mut image_chunks = Vec::with_capacity(images.len());
+    let layout_parts = tool_turn_parts(
+        turn.segments.len(),
+        &turn.image_breaks,
+        |i| {
+            let (text, parse_special) = &turn.segments[i];
+            tokenize_tool_segment(&model.model, i, text, *parse_special)
+        },
+        |k| -> Result<LayoutPart> {
+            let (chunks, group) = tokenize_image(&vision.0, &images[k])?;
+            image_chunks.push(chunks);
+            Ok(LayoutPart::Image {
+                key: *images[k].key,
+                chunks: group,
+            })
+        },
+    )?;
+    let layout = PromptLayout::build(&layout_parts)?;
+    if layout.groups.len() != image_chunks.len() {
+        return Err(anyhow!("image groups and chunks disagree"));
+    }
+    Ok((layout, image_chunks))
+}
+
 /// NV2 (plan D4): the cancel flag, read between the parts of a prompt with
 /// images. A cancel there ends the request as a cancel between generated
 /// tokens does (finish reason `cancelled`, no tokens), not as an error; the
@@ -804,6 +922,11 @@ pub struct LlmEngine {
     /// NV2: the loaded models that have a projector, readable without the
     /// models mutex.
     vision_models: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
+    /// TC1 (plan D4): the loaded models that passed the tool-calling check at
+    /// load, with what the check found. Readable without the models mutex.
+    tool_models: Arc<
+        std::sync::RwLock<HashMap<String, Arc<crate::api::tool_calling::model::ToolCallingModel>>>,
+    >,
     /// NV2 test hooks.
     probe: Arc<EngineTestProbe>,
 }
@@ -835,6 +958,7 @@ impl LlmEngine {
             context_sizes: Arc::new(std::sync::RwLock::new(HashMap::new())),
             reuse_stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             vision_models: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
+            tool_models: Arc::new(std::sync::RwLock::new(HashMap::new())),
             probe: Arc::new(EngineTestProbe::default()),
         })
     }
@@ -952,6 +1076,49 @@ impl LlmEngine {
         };
         let has_vision = vision.is_some();
 
+        // TC1 (plan D4): with LLAMA_TOOL_CALLING=true, the model's own template
+        // and vocabulary must pass the check; a model that fails is served as
+        // before, without tool calling. No GPU work; the step number is all
+        // that is logged.
+        let tool_model = if self.tuning.tool_calling {
+            let started = Instant::now();
+            // The check runs on a vocabulary-only copy of the same file (its
+            // tokeniser and template, no weights), which the result keeps: the
+            // request path then needs nothing under the models mutex, which a
+            // generation holds from start to end.
+            let vocab_params = LlamaModelParams::default().with_vocab_only(true);
+            let checked = LlamaModel::load_from_file(&backend, &config.model_path, &vocab_params)
+                .map_err(|_| crate::api::tool_calling::model::CheckFailure::VocabularyCopy)
+                .and_then(|copy| {
+                    // The copy is compared with the served model before it is used.
+                    crate::api::tool_calling::model::ToolCallingModel::load_owned(copy, &model)
+                });
+            match checked {
+                Ok(checked) => {
+                    tracing::info!(
+                        "🧰 tool calling: the model's template passed the load check (5 steps) in {} ms",
+                        started.elapsed().as_millis()
+                    );
+                    Some(Arc::new(checked))
+                }
+                Err(crate::api::tool_calling::model::CheckFailure::VocabularyCopy) => {
+                    tracing::warn!(
+                        "🧰 tool calling: NOT offered for this model, the vocabulary-only copy of the model file did not load or is not the served model's (step 0)"
+                    );
+                    None
+                }
+                Err(failure) => {
+                    tracing::warn!(
+                        "🧰 tool calling: NOT offered for this model, the load check failed at step {}",
+                        failure.step()
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let real_model = RealLlamaModel {
             kept: None,
             vision,
@@ -970,6 +1137,12 @@ impl LlmEngine {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(model_id.clone(), config.context_size);
+        if let Some(tool_model) = tool_model {
+            self.tool_models
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(model_id.clone(), tool_model);
+        }
         if has_vision {
             self.vision_models
                 .write()
@@ -1056,7 +1229,7 @@ impl LlmEngine {
         adapter_path: Option<std::path::PathBuf>,
         owner: Option<ReuseOwner>,
     ) -> Result<InferenceResult> {
-        self.run_inference_inner(request, adapter_path, owner, None)
+        self.run_inference_inner(request, adapter_path, owner, None, None)
             .await
     }
 
@@ -1074,7 +1247,7 @@ impl LlmEngine {
         request: InferenceRequest,
         deadline: Instant,
     ) -> Result<InferenceResult> {
-        self.run_inference_inner(request, None, None, Some(deadline))
+        self.run_inference_inner(request, None, None, Some(deadline), None)
             .await
     }
 
@@ -1087,6 +1260,7 @@ impl LlmEngine {
         adapter_path: Option<std::path::PathBuf>,
         owner: Option<ReuseOwner>,
         deadline: Option<Instant>,
+        tool_turn: Option<ToolTurn>,
     ) -> Result<InferenceResult> {
         let start_time = Instant::now();
         let effective_owner = if self.tuning.session_context_reuse && adapter_path.is_none() {
@@ -1102,7 +1276,19 @@ impl LlmEngine {
 
         // NV2 (plan D4, D12): one image per marker, and images only for a
         // model with a projector, both before any engine work.
-        check_marker_count(&request.prompt, media_marker(), request.images.len())?;
+        // TC1 (plan D13): a tool turn's images are placed by `image_breaks`, never
+        // by a marker in the text.
+        match tool_turn.as_ref() {
+            Some(turn) if turn.image_breaks.len() != request.images.len() => {
+                return Err(anyhow!(
+                    "the turn has {} image place(s) for {} image(s)",
+                    turn.image_breaks.len(),
+                    request.images.len()
+                ));
+            }
+            Some(_) => {}
+            None => check_marker_count(&request.prompt, media_marker(), request.images.len())?,
+        }
         if !request.images.is_empty() && !self.image_input_model(&request.model_id) {
             return Err(anyhow!(
                 "image input is not available for model {}",
@@ -1159,7 +1345,17 @@ impl LlmEngine {
                 // tokenised whole, exactly as before.
                 let split =
                     !request.images.is_empty() || self.probe.force_split.load(Ordering::Relaxed);
-                let (layout, image_chunks) = if split {
+                let (layout, image_chunks) = if let Some(turn) = tool_turn.as_ref() {
+                    // TC1 (plan D8): the template's prompt, segment by segment.
+                    // With images (plan D13), each is a part of its own between
+                    // the segments.
+                    if request.images.is_empty() {
+                        let ids = tokenize_tool_turn(&model.model, &turn.segments);
+                        (PromptLayout::text_only(&ids), Vec::new())
+                    } else {
+                        build_tool_prompt_with_images(model, turn, &request.images)?
+                    }
+                } else if split {
                     build_prompt_with_images(model, &sanitized_prompt, &request.images)?
                 } else {
                     let tokens_list = tokenize_like_0_1_154(&model.model, &sanitized_prompt, true);
@@ -1189,6 +1385,14 @@ impl LlmEngine {
                 };
 
                 let mut stop_ids: Vec<llama_cpp_2::token::LlamaToken> = Vec::new();
+                // TC1 (plan D9): a tool turn stops on the vocabulary's own
+                // end-of-generation tokens (checked in the loop), never on the
+                // stop set of `MODEL_CHAT_TEMPLATE`.
+                let stop_token_strings = if tool_turn.is_some() {
+                    Vec::new()
+                } else {
+                    stop_token_strings
+                };
                 for token_str in &stop_token_strings {
                     let tokens = tokenize_like_0_1_154(&model.model, token_str, false);
                     if let Some(&tok) = tokens.first() {
@@ -1592,7 +1796,18 @@ impl LlmEngine {
             // text, as when the model wrote it. 8.67.11: in the SAME frame, never a frame of
             // its own: the server bills one token per streamed frame, and an extra frame
             // billed every reply one token it never generated.
-            let mut think_opener = crate::utils::context::think_opener_for_prompt(&request.prompt);
+            let mut think_opener = match tool_turn.as_ref() {
+                Some(_) => None,
+                None => crate::utils::context::think_opener_for_prompt(&request.prompt),
+            };
+            // TC1 (plan D9): on a tool turn the opener is the template's own.
+            let mut tool_opener: Option<String> = tool_turn
+                .as_ref()
+                .and_then(|turn| turn.think_opener.clone());
+            // TC1 (plan D10): the raw bytes and ids of the group being assembled.
+            let mut raw_group: Vec<(Vec<u8>, i32)> = Vec::new();
+            let raw_sink = tool_turn.as_ref().and_then(|turn| turn.raw_sink.clone());
+            let stop_on_vocab_end_tokens = tool_turn.is_some();
             // NV2 (plan D5): `n_cur` counts CELLS (the limit and the counts);
             // a generated token's POSITION is `n_cur + gen_pos_offset`, which
             // is `n_cur` itself for a text prompt.
@@ -1685,11 +1900,16 @@ impl LlmEngine {
                 let new_token_id = sampler.sample(&context, -1);
 
                 let tokens_so_far = n_cur - prompt_cells;
-                let is_special =
-                    new_token_id == eos_token || stop_token_ids.contains(&new_token_id);
+                // TC1 (plan D9): on a tool turn every end-of-generation token of the
+                // vocabulary ends the reply, as the model's own end of turn.
+                let vocab_end_token =
+                    stop_on_vocab_end_tokens && model.model.vocab().is_eog(new_token_id);
+                let is_special = new_token_id == eos_token
+                    || vocab_end_token
+                    || stop_token_ids.contains(&new_token_id);
 
                 // Stop on EOS token
-                if new_token_id == eos_token {
+                if new_token_id == eos_token || vocab_end_token {
                     stop_reason = "eos_token";
                     tracing::info!(
                         "🛑 EOS token after {} chars, {} tokens",
@@ -1716,12 +1936,28 @@ impl LlmEngine {
                     Ok(bytes) => {
                         utf8_buf.extend_from_slice(&bytes);
                         utf8_token_ids.push(new_token_id.0 as i32);
+                        if raw_sink.is_some() {
+                            raw_group.push((bytes.clone(), new_token_id.0 as i32));
+                        }
                         let flush = flush_utf8_buffer(&mut utf8_buf, false);
                         if !flush.text.is_empty() {
+                            // TC1 (plan D10): the parser gets the raw group, before
+                            // the opener and the thought tag change the frame's text;
+                            // and only when no part of a character is still held
+                            // back, so that a parse never sees half a character.
+                            if let Some(sink) = raw_sink.as_ref() {
+                                if utf8_buf.is_empty() {
+                                    let _ = sink.send(std::mem::take(&mut raw_group));
+                                }
+                            }
                             let text = with_opener(
                                 &mut think_opener,
                                 normalize_thought_token(&flush.text).to_string(),
                             );
+                            let text = match tool_opener.take() {
+                                Some(opener) => format!("{opener}{text}"),
+                                None => text,
+                            };
                             output.push_str(&text);
 
                             // v8.22.3: Reset sampler after thinking block
@@ -1801,6 +2037,10 @@ impl LlmEngine {
                         &mut think_opener,
                         normalize_thought_token(&flush.text).to_string(),
                     );
+                    let text = match tool_opener.take() {
+                        Some(opener) => format!("{opener}{text}"),
+                        None => text,
+                    };
                     output.push_str(&text);
                     let last_id = utf8_token_ids.last().copied().unwrap_or(0);
                     let token_info = TokenInfo {
@@ -1821,6 +2061,15 @@ impl LlmEngine {
                     );
                 }
             }
+
+            // TC1 (plan D10): whatever raw bytes are left go to the parser too.
+            if let Some(sink) = raw_sink.as_ref() {
+                if !raw_group.is_empty() {
+                    let _ = sink.send(std::mem::take(&mut raw_group));
+                }
+            }
+            // Dropping the sink tells the parser that the reply has ended.
+            drop(raw_sink);
 
             let tokens_generated = n_cur - prompt_cells;
             let generation_time = start_time.elapsed();
@@ -1919,6 +2168,10 @@ impl LlmEngine {
             finish_reason: match stop_reason {
                 "cancelled" => "cancelled".to_string(),
                 "loop_condition" => "length".to_string(),
+                // TC1 (review, 5 December): on a tool turn only the model's own
+                // end token is a stop. A reply the engine broke off is a cut one,
+                // read with the partial parse and never with the complete one.
+                "invalid_utf8" if tool_turn.is_some() => "length".to_string(),
                 _ => "stop".to_string(),
             },
             token_info: token_info_list,
@@ -1972,6 +2225,31 @@ impl LlmEngine {
         adapter_path: Option<std::path::PathBuf>,
         owner: Option<ReuseOwner>,
     ) -> Result<(TokenStream, tokio::sync::oneshot::Receiver<InferenceResult>)> {
+        self.run_stream_inner(request, adapter_path, owner, None)
+            .await
+    }
+
+    /// TC1: stream a tool-calling turn. `request.prompt` is the joined text of
+    /// the turn's segments (what the proof's input hash covers); the engine
+    /// tokenises the segments, stops on the vocabulary's end tokens and hands the
+    /// raw token groups to `tool_turn.raw_sink`.
+    pub async fn run_tool_turn_stream(
+        &self,
+        request: InferenceRequest,
+        tool_turn: ToolTurn,
+        owner: Option<ReuseOwner>,
+    ) -> Result<(TokenStream, tokio::sync::oneshot::Receiver<InferenceResult>)> {
+        self.run_stream_inner(request, None, owner, Some(tool_turn))
+            .await
+    }
+
+    async fn run_stream_inner(
+        &self,
+        request: InferenceRequest,
+        adapter_path: Option<std::path::PathBuf>,
+        owner: Option<ReuseOwner>,
+        tool_turn: Option<ToolTurn>,
+    ) -> Result<(TokenStream, tokio::sync::oneshot::Receiver<InferenceResult>)> {
         // Check if model exists
         if !self.model_info.read().await.contains_key(&request.model_id) {
             return Err(anyhow!("Model not found: {}", request.model_id));
@@ -2007,7 +2285,7 @@ impl LlmEngine {
                     // this result to a terminal frame. Log it loudly meanwhile,
                     // so an operator can tell a hang from a silent success.
                     if let Err(error) = engine
-                        .run_inference_for_session(inference_request, adapter_path, owner)
+                        .run_inference_inner(inference_request, adapter_path, owner, None, tool_turn)
                         .await
                     {
                         tracing::error!(
@@ -2049,12 +2327,40 @@ impl LlmEngine {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(model_id);
+        self.tool_models
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(model_id);
         self.context_sizes
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(model_id);
         self.model_info.write().await.remove(model_id);
         Ok(())
+    }
+
+    // === TC1: tool calling by the model's own template (plan D4, D8, D10) ===
+
+    /// What the load check found for `model_id`, when that model passed it.
+    /// Never takes the models mutex.
+    pub fn tool_calling_model(
+        &self,
+        model_id: &str,
+    ) -> Option<Arc<crate::api::tool_calling::model::ToolCallingModel>> {
+        self.tool_models
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(model_id)
+            .cloned()
+    }
+
+    /// Whether any loaded model offers tool calling.
+    pub fn tool_calling_any(&self) -> bool {
+        !self
+            .tool_models
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 
     // === NV2: native image input (plan D1, D5) ===

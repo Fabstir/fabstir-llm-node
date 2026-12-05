@@ -512,10 +512,41 @@ when it begins with `<|im_start|>` and either has a `tool` or `observation` turn
 a `<tools>` ... `</tools>` block. The refusal is the image refusals' pair on the
 WebSocket, encrypted and plaintext: an `error` frame with the code, then `stream_end` with `tokens_used` 0. On
 `POST /v1/inference` it is `400 {"error":"TOOL_CALLING_UNAVAILABLE","message":...}`. Nothing is billed, nothing is
-stored in the session and nothing reaches the model. The message never contains user content and reads: "This host's
-model does not take tools yet, so a conversation that carries tool definitions, tool calls or tool results was not run.
-Nothing was billed. Send it to a host that offers tool calling, or send the conversation without tools." Only a `qwen4` host sends this code: a `chatml` host serves the same conversation exactly as before, and a
+stored in the session and nothing reaches the model. The message never contains user content and reads (from 8.71.0; 8.70.0 said "does not take tools yet" and named no form): "This host's model does not take tools written into a prompt, so a conversation that carries tool definitions, tool calls or tool results in that form was not run. Nothing was billed. Send the tools as `messages` and `tools` to a host whose /v1/version says capabilities.toolCalling is true, or send the conversation without tools." Only a `qwen4` host sends this code: a `chatml` host serves the same conversation exactly as before, and a
 `qwen4` conversation without tools is served as usual.
+
+#### Tool calling (v8.71.0+)
+
+From 8.71.0 a host can offer tool calling for its chat model, by the model's own chat template. The whole of it is
+specified in **`docs/TOOL-CALLING-WIRE-CONTRACT.md`** (contract version 1), with test vectors in
+`docs/tool-calling-vectors/`. In short:
+
+- **Discovery.** `GET /v1/version` carries `capabilities.toolCalling` (always present, `true` or `false`) and, when it
+  is `true`, the feature marker `tool-calling-v1`. It is `true` only when the host set `LLAMA_TOOL_CALLING=true` AND
+  the loaded chat model passed the node's check at load (its file has a chat template of its own, the template
+  supports tools, a call written by the template is read back token by token, the turn ends on an end token, and text
+  from a caller cannot become one of the model's control tokens). A model that fails is served as before, without
+  tool calling.
+- **Request.** Inside the encrypted payload of an `encrypted_message`: `messages` (OpenAI chat messages) and optional
+  `tools`, `tool_choice`, `parallel_tool_calls`, in place of `prompt`. The outer frame's `id` is required. Not taken
+  on the plaintext WebSocket or `POST /v1/inference` (400 there), and not in a session opened with a LoRA adapter.
+- **Response.** The raw stream is exactly today's (same frames, same billing, same `output_hash`). Two encrypted
+  objects are added: `payload.parsed` on a chunk (changes to show: reasoning, content, tool calls being written) and
+  `payload.message` on the `encrypted_response` (the final message: `content`, `reasoning_content`, `tool_calls`,
+  `finish_reason`, `parse`, `deltas_match`). A client acts on a tool call only when it is in the final message.
+- **Refusals.** `TOOL_CALLING_UNAVAILABLE` (this host or this session does not take the request) and
+  `TOOL_CALLING_INVALID_REQUEST` (the request breaks a rule of the contract; the message names the field), each
+  followed by `stream_end` with `tokens_used` 0; nothing is billed and nothing reaches the model. A conversation that
+  no longer fits the model's context is refused with `TOKEN_LIMIT_EXCEEDED` before anything is generated.
+- **Images.** On a host where `capabilities.imageInput` is also `true` and the model reads images itself, each entry
+  of the payload's `images` array may carry `"message": N`, the index of the `user` message it belongs to (without it:
+  the last `user` message). The client sends every image on every request, as it does the text. Limits: 8 per message
+  (`MAX_IMAGES_PER_MESSAGE`), 16 per request (`MAX_IMAGES_PER_REQUEST`), 40 MB decoded per request
+  (`LLAMA_IMAGE_MESSAGE_MAX_BYTES`). Images are not billed; `usage.image_tokens` says how many context cells they fill.
+  Any other host refuses a `messages` request with images with `IMAGE_INPUT_UNAVAILABLE`.
+
+The refusal of the section above stays as it is: a whole conversation with tool markup sent AS A `prompt` to a `qwen4`
+host is still refused, also on a host that offers tool calling. Tools go in `messages` and `tools`.
 
 An entry counts as an image unless it is `null`, an empty string, or an object whose fields other than `format` are all
 null or empty. An `images` value that is not an array but is not empty (for example one object) counts as one image.
@@ -3226,6 +3257,8 @@ After cancellation, the session is immediately ready for new prompts — the can
 | `IMAGE_INPUT_FAILED` | The host's vision sidecar could not read an attached image (v8.67.2+); nothing billed | Retry later, or resend without that image |
 | `IMAGE_INPUT_TOO_MANY` | More images on one message than the host's `MAX_IMAGES_PER_MESSAGE` (default 8) (v8.67.2+); nothing billed | Split the images over several messages |
 | `TOOL_CALLING_UNAVAILABLE` | A `qwen4` host was sent a whole conversation that carries tool definitions, tool calls or tool results (v8.70.0+); followed by `stream_end` with `tokens_used` 0, 400 on REST; nothing billed | Send it to a host that offers tool calling, or send the conversation without tools |
+| `TOOL_CALLING_UNAVAILABLE` (v8.71.0+) | Also: `messages` or `tools` sent to a host whose `capabilities.toolCalling` is not `true`, in a session opened with a LoRA adapter, or outside an encrypted WebSocket session; nothing billed | Send it to a host whose `/v1/version` says `capabilities.toolCalling: true` |
+| `TOOL_CALLING_INVALID_REQUEST` | A `messages` request breaks a rule of `docs/TOOL-CALLING-WIRE-CONTRACT.md` (v8.71.0+); the message names the field and quotes no content; nothing billed | Correct the request |
 
 ---
 

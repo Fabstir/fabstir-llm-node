@@ -3,16 +3,16 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.70.0-qwen4-llama-1.1.1-2026-12-05";
+pub const VERSION: &str = "v8.71.0-tool-calling-2026-12-05";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.70.0";
+pub const VERSION_NUMBER: &str = "8.71.0";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
 
 /// Minor version number
-pub const VERSION_MINOR: u32 = 70;
+pub const VERSION_MINOR: u32 = 71;
 
 /// Patch version number
 pub const VERSION_PATCH: u32 = 0;
@@ -22,6 +22,10 @@ pub const BUILD_DATE: &str = "2026-12-05";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.71.0 (TC1): every host states capabilities.toolCalling on /v1/version. A host that set
+    // LLAMA_TOOL_CALLING=true and whose chat model passed the load check takes `messages` and `tools` in encrypted
+    // sessions and adds the marker "tool-calling-v1" to this list at run time (docs/TOOL-CALLING-WIRE-CONTRACT.md).
+    "tool-calling-capability",
     // v8.70.0 (Q4): MODEL_CHAT_TEMPLATE=qwen4 renders Qwen4's own prompt layout (a first system turn with the
     // reasoning effort, "<think>" with no newline, a think block on every earlier assistant turn). The node's thinking
     // modes map to its efforts: disabled = off, low = low, medium / enabled / unset = high, high = xhigh. The reasoning
@@ -897,6 +901,8 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.71.0 - tool calling by the model's own chat template (Dec 2026); additive, off unless LLAMA_TOOL_CALLING=true
+    "v8.71.0: additive on the wire, and no change on a host that keeps its settings. Every host now states capabilities.toolCalling on /v1/version (false unless the host set LLAMA_TOOL_CALLING=true AND its chat model passed the node's load check; then the features list also carries tool-calling-v1). Such a host takes `messages` (OpenAI chat messages) with optional `tools`, `tool_choice` and `parallel_tool_calls` inside the encrypted payload of an encrypted WebSocket message, renders them with the model file's own chat template and reads the reply with the same template's parser. The raw stream, the frame count, the billing and the output hash are those of a `prompt` turn; two encrypted objects are added: payload.parsed on a chunk (changes to display) and payload.message on encrypted_response (the final message with tool_calls, finish_reason, parse and deltas_match). On such a turn the AADs carry the request id, which is required. New refusal code TOOL_CALLING_INVALID_REQUEST; TOOL_CALLING_UNAVAILABLE now also answers `messages` or `tools` sent to a host that does not offer them, in a LoRA session, on the plaintext WebSocket and on REST (400). A conversation longer than the context is refused with TOKEN_LIMIT_EXCEEDED before anything is generated. Images on a `messages` request: on a host that also reads images with the chat model itself (capabilities.imageInput), each entry of `images` may carry `message`, the index of the user message it belongs to (the last user message without it); up to MAX_IMAGES_PER_REQUEST (16) over the request, not billed, usage.image_tokens as on a prompt turn; any other host refuses them with IMAGE_INPUT_UNAVAILABLE. A qwen4 host still refuses tool markup sent as a `prompt` (the refusal's sentence now says to send tools as `messages` and `tools`), now also when its system turn holds a <tool_call> (how the older bridges describe their tools, without a <tools> block). The contract is docs/TOOL-CALLING-WIRE-CONTRACT.md (version 1). Markers: tool-calling-capability, and tool-calling-v1 on a host that offers it.",
     // v8.70.0 - Qwen4 chat template, llama.cpp v1.1.1 (Dec 2026); additive on the wire
     "v8.70.0: additive on the wire, and no change on a host that keeps its settings. llama.cpp is v1.1.1. New value MODEL_CHAT_TEMPLATE=qwen4 for Qwen4-35B-A3B: the thinking modes map to its efforts (disabled = off, low = low, medium, enabled and unset = high, high = xhigh), and the reasoning opener at the front of the first chunk is \"<think>\" with no newline (ChatML hosts still send \"<think>\" and a newline). New refusal code TOOL_CALLING_UNAVAILABLE, sent only by a qwen4 host: a conversation that carries tool definitions, tool calls or tool results (in a client-held prompt or in conversation_context) is not run; error frame then stream_end with tokens_used 0 on the WebSocket, 400 on REST; nothing is billed. Agents that write tools into the prompt keep working on ChatML hosts. On every template, chat markers hidden in message text behind control characters or nesting are now removed too; ordinary text is unchanged. Markers: qwen4-chat-template, llama-cpp-v1.1.1, tool-calling-unavailable-code, chat-marker-cleaning-hardened.",
     // v8.69.0 - native image input (Dec 3, 2026); additive, off unless the host sets LLAMA_MMPROJ_PATH
@@ -1549,6 +1555,9 @@ mod tests {
         assert!(FEATURES.contains(&"session-history-compaction"));
         // v8.68.1
         assert!(FEATURES.contains(&"compaction-limit-on-frame"));
+        // v8.71.0 (the run-time marker tool-calling-v1 is NOT in this list: a host adds it when it offers tools)
+        assert!(FEATURES.contains(&"tool-calling-capability"));
+        assert!(!FEATURES.contains(&"tool-calling-v1"));
         // v8.70.0
         assert!(FEATURES.contains(&"qwen4-chat-template"));
         assert!(FEATURES.contains(&"llama-cpp-v1.1.1"));
@@ -1806,14 +1815,14 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.70.0"));
+        assert!(version.contains("8.71.0"));
         assert!(version.contains("2026-12-05"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.70.0-qwen4-llama-1.1.1-2026-12-05");
-        assert_eq!(VERSION_NUMBER, "8.70.0");
+        assert_eq!(VERSION, "v8.71.0-tool-calling-2026-12-05");
+        assert_eq!(VERSION_NUMBER, "8.71.0");
         assert_eq!(BUILD_DATE, "2026-12-05");
     }
 

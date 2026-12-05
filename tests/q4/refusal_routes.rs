@@ -176,6 +176,44 @@ async fn a_conversation_context_that_carries_tools_is_refused() {
     assert_ne!(reply["code"], TOOL_CALLING_UNAVAILABLE, "{reply}");
 }
 
+/// TC1 (plan D5, contract section 5): `messages` and `tools` are taken only
+/// inside an encrypted session. On REST and on the plaintext WebSocket they are
+/// refused with TOOL_CALLING_UNAVAILABLE, on every template, before anything
+/// reads the body; nothing is billed and the text names no content.
+#[tokio::test]
+async fn messages_and_tools_are_refused_outside_an_encrypted_session() {
+    let _lock = env_lock();
+    let _env = template_env("chatml");
+    let bodies = [
+        json!({"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "S3CR3T-MARKER"}]}),
+        json!({"model": "m", "max_tokens": 8, "prompt": "hi", "tools": [{"type": "function", "function": {"name": "S3CR3T-MARKER"}}]}),
+    ];
+    for body in &bodies {
+        let (status, answer) =
+            rest_inference(Arc::new(ApiServer::new_for_test()), body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["error"], TOOL_CALLING_UNAVAILABLE, "{answer}");
+        assert!(!answer.to_string().contains("S3CR3T-MARKER"));
+    }
+    let (_server, port) = serve(ApiServer::new_for_test()).await;
+    let mut ws = connect(port).await;
+    plaintext_init(&mut ws, 5403).await;
+    for (i, body) in bodies.iter().enumerate() {
+        let id = format!("t-{i}");
+        ws.send(WsMessage::Text(
+            json!({"type": "prompt", "id": id, "request": body}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let refused = expect_refusal(&mut ws, &id, TOOL_CALLING_UNAVAILABLE).await;
+        assert!(!refused.to_string().contains("S3CR3T-MARKER"));
+    }
+    // An ordinary prompt on the same socket is still answered.
+    plaintext_with_context(&mut ws, "t-plain", &plain_context()).await;
+    let reply = reply_to(&mut ws, "t-plain").await;
+    assert_ne!(reply["code"], TOOL_CALLING_UNAVAILABLE, "{reply}");
+}
+
 const SYSTEM_PLAIN: &str = "<|im_start|>system\nYou are a filing assistant.<|im_end|>\n";
 const SYSTEM_TOOLS: &str = "<|im_start|>system\nYou file things.\n\n<tools>\n{\"name\":\"list_files\"}\n</tools><|im_end|>\n";
 const USER_1: &str = "<|im_start|>user\nWhat is in the notes folder?<|im_end|>\n";

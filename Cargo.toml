@@ -52,7 +52,7 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 # bindings regenerated). 0.1.162 is the fork's version; crates.io has no 0.1.162.
 # Exit rule: when crates.io carries a llama-cpp-2 with llama.cpp >= v1.1.1, drop
 # the patch section at the end of this file and pin that version.
-llama-cpp-2 = { version = "=0.1.162", features = ["cuda", "mtmd"] }
+llama-cpp-2 = { version = "=0.1.162", features = ["cuda", "mtmd", "chat"] }
 # Exact pin of the sys crate too, UKH1 D1
 llama-cpp-sys-2 = "=0.1.162"
 
@@ -258,5 +258,8 @@ opt-level = 3
 # (llama.cpp v1.1.0) + one commit of ours (submodule to llama.cpp v1.1.1, bindings
 # regenerated). Offered upstream. Exit rule: see the comment at the dependency above.
 [patch.crates-io]
-llama-cpp-2 = { git = "https://github.com/Fabstir/llama-cpp-rs", rev = "7a9e59bf8fb48ecb0b71806b74c785db97bfe71b" }
-llama-cpp-sys-2 = { git = "https://github.com/Fabstir/llama-cpp-rs", rev = "7a9e59bf8fb48ecb0b71806b74c785db97bfe71b" }
+# TC1 (8.71.0): branch fabstir/chat = fabstir/llama-v1.1.1 + one commit of ours, the
+# `chat` feature (llama.cpp's own chat templates and tool-call parsers behind a C
+# interface, wrapper_chat). Offered upstream.
+llama-cpp-2 = { git = "https://github.com/Fabstir/llama-cpp-rs", rev = "cb39dca3169704d629a82ee0722d11ac891672c3" }
+llama-cpp-sys-2 = { git = "https://github.com/Fabstir/llama-cpp-rs", rev = "cb39dca3169704d629a82ee0722d11ac891672c3" }

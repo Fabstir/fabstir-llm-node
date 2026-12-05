@@ -17,6 +17,15 @@ pub struct StreamingResponse {
     pub chain_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_token: Option<String>,
+    /// TC1 (plan D11): the parsed changes that ride on this frame, on a
+    /// tool-calling (`messages`) turn. Never serialised from here: the encrypted
+    /// WebSocket path seals them into `payload.parsed`.
+    #[serde(skip)]
+    pub parsed: Option<Vec<serde_json::Value>>,
+    /// TC1 (plan D11): the final parsed message, on the last response of a
+    /// tool-calling turn. Sealed into the `encrypted_response`'s `payload.message`.
+    #[serde(skip)]
+    pub message: Option<serde_json::Value>,
 }
 
 pub struct StreamingHandler {

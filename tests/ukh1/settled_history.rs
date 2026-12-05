@@ -149,6 +149,6 @@ async fn the_version_route_carries_session_context_reuse() {
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
         v["capabilities"],
-        json!({"imageInput": false, "sessionContextReuse": true, "sessionHistoryCompaction": false})
+        json!({"imageInput": false, "sessionContextReuse": true, "sessionHistoryCompaction": false, "toolCalling": false})
     );
 }

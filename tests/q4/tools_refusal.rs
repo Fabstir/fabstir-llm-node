@@ -40,7 +40,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tower::ServiceExt;
 
 /// The client-facing text of the refusal, fixed (plan D10a).
-const REFUSAL_TEXT: &str = "This host's model does not take tools yet, so a conversation that carries tool definitions, tool calls or tool results was not run. Nothing was billed. Send it to a host that offers tool calling, or send the conversation without tools.";
+const REFUSAL_TEXT: &str = "This host's model does not take tools written into a prompt, so a conversation that carries tool definitions, tool calls or tool results in that form was not run. Nothing was billed. Send the tools as `messages` and `tools` to a host whose /v1/version says capabilities.toolCalling is true, or send the conversation without tools.";
 
 // ---- the daemon's turns (G16a) ----
 
@@ -119,6 +119,47 @@ fn a_qwen4_conversation_that_carries_tools_is_refused() {
         SYSTEM_PLAIN.replace("assistant.", "assistant. Mention <tools> freely.")
     );
     assert_eq!(tool_calling_refusal(&half, &[]), None);
+}
+
+/// How the two older bridges (openai-bridge, claude-bridge) describe tools: "# Tools"
+/// text with `<tool_call>` instructions in the system turn and NO `<tools>` block.
+const SYSTEM_BRIDGE: &str = "<|im_start|>system\nYou are a filing assistant.\n\n# Tools\n\nYou may call functions. For each function call, return a JSON object within <tool_call></tool_call> tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>\n\n- list_files(folder): lists a folder<|im_end|>\n";
+
+/// 8.71.0 (plan TC1 D14a): 8.70.0 looked for a `<tools>` block, so it served and
+/// billed a bridge's FIRST agent turn on a qwen4 host and refused only from the
+/// second. A system turn that contains `<tool_call>` is now a mark of its own.
+#[test]
+fn a_bridge_style_first_turn_is_refused_on_qwen4() {
+    let _lock = env_lock();
+    let first = format!("{SYSTEM_BRIDGE}{USER_1}{OPEN}");
+    // one the parser cannot split: a user turn that quotes a turn header
+    let unparseable =
+        format!("{SYSTEM_BRIDGE}<|im_start|>user\nWhat does <|im_start|> mean?<|im_end|>\n{OPEN}");
+    {
+        let _env = template_env("qwen4");
+        assert!(client_held_conversation(&first).is_some());
+        assert_eq!(
+            tool_calling_refusal(&first, &[]),
+            Some(ImageRefusal::ToolCallingUnavailable),
+            "the first turn, parsed"
+        );
+        assert!(client_held_conversation(&unparseable).is_none());
+        assert_eq!(
+            tool_calling_refusal(&unparseable, &[]),
+            Some(ImageRefusal::ToolCallingUnavailable),
+            "the first turn, unparseable"
+        );
+        // a system turn that only talks about tools in words is still served
+        let words = format!(
+            "{}{USER_1}{OPEN}",
+            SYSTEM_PLAIN.replace("assistant.", "assistant. You have no tools to call.")
+        );
+        assert_eq!(tool_calling_refusal(&words, &[]), None);
+    }
+    // on ChatML both are served as before
+    let _env = template_env("chatml");
+    assert_eq!(tool_calling_refusal(&first, &[]), None);
+    assert_eq!(tool_calling_refusal(&unparseable, &[]), None);
 }
 
 #[test]

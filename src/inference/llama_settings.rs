@@ -45,6 +45,10 @@ pub struct LlamaTuning {
     /// Native image input (NV1, plan D1 and D14). Off unless
     /// `LLAMA_MMPROJ_PATH` is set.
     pub vision: VisionSettings,
+    /// `LLAMA_TOOL_CALLING=true` (TC1, plan D4): offer tool calling by the
+    /// loaded model's own chat template, when that model passes the check at
+    /// load. Unset, empty or `false` = off = the behaviour before 8.71.0.
+    pub tool_calling: bool,
 }
 
 impl Default for LlamaTuning {
@@ -60,6 +64,7 @@ impl Default for LlamaTuning {
             session_context_reuse: false,
             session_context_idle_secs: DEFAULT_SESSION_CONTEXT_IDLE_SECS,
             vision: VisionSettings::default(),
+            tool_calling: false,
         }
     }
 }
@@ -127,7 +132,18 @@ impl LlamaTuning {
                 ))
             }
         };
+        let tool_calling = match non_empty(get("LLAMA_TOOL_CALLING")) {
+            None => false,
+            Some(s) if s.eq_ignore_ascii_case("true") => true,
+            Some(s) if s.eq_ignore_ascii_case("false") => false,
+            Some(s) => {
+                return Err(anyhow!(
+                    "LLAMA_TOOL_CALLING must be true or false, got {s:?}"
+                ))
+            }
+        };
         Ok(Self {
+            tool_calling,
             cpu_moe_layers,
             disable_mmap,
             n_threads: parse_positive("LLAMA_THREADS", get("LLAMA_THREADS"))?,

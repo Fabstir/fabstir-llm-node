@@ -146,6 +146,8 @@ fn test_streaming_response_with_chain() {
         chain_id: Some(84532),
         chain_name: Some("Base Sepolia".to_string()),
         native_token: Some("ETH".to_string()),
+        parsed: None,
+        message: None,
     };
 
     // Serialize and verify
