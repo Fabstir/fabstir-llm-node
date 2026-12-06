@@ -3,25 +3,32 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.71.0-tool-calling-2026-12-05";
+pub const VERSION: &str = "v8.72.0-cancel-bills-sent-client-held-2026-12-06";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.71.0";
+pub const VERSION_NUMBER: &str = "8.72.0";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
 
 /// Minor version number
-pub const VERSION_MINOR: u32 = 71;
+pub const VERSION_MINOR: u32 = 72;
 
 /// Patch version number
 pub const VERSION_PATCH: u32 = 0;
 
 /// Build date
-pub const BUILD_DATE: &str = "2026-12-05";
+pub const BUILD_DATE: &str = "2026-12-06";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.72.0 (CC1): a cancelled turn bills, stores and reports only the frames that were written to the client
+    // (stream_end.tokens_used of a cancelled turn is the billed count); on a tool-calling turn the parsed changes
+    // never run ahead of the text sent.
+    "cancelled-turn-bills-sent",
+    // v8.72.0 (CC1): `client_held_conversation: true` in the encrypted payload of a `prompt` request: the client
+    // holds the whole conversation; no stored history is put in front and nothing of the turn is stored.
+    "client-held-conversation-mark",
     // v8.71.0 (TC1): every host states capabilities.toolCalling on /v1/version. A host that set
     // LLAMA_TOOL_CALLING=true and whose chat model passed the load check takes `messages` and `tools` in encrypted
     // sessions and adds the marker "tool-calling-v1" to this list at run time (docs/TOOL-CALLING-WIRE-CONTRACT.md).
@@ -901,6 +908,8 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.72.0 - a cancelled turn bills what was sent; the client-held mark (Dec 2026); additive on the wire
+    "v8.72.0: additive on the wire. BILLING CHANGE on a cancelled turn only: what was sent, what the host stores and what is billed now end at the same frame, and tokens_used in the cancelled stream_end is the billed count for the reply (before, a token generated just before the cancel took effect was billed although its frame was never sent). A frame counts as sent when the host's write to the socket returned without error. A turn that runs to its end is billed exactly as before. The cancelled stream_end carries vlm_tokens where image reading was billed before generation. A closed socket stops generation, as stream_cancel does. On a tool-calling turn a parsed change never describes text that has not been sent (tool calling wire contract version 1.1). New optional boolean client_held_conversation in the encrypted payload of a prompt request: true means the client holds the whole conversation, so the host puts no stored history in front of it and stores nothing of the turn (until now only a conversation with a system message or an earlier assistant turn was recognised, by its shape; a single user message was taken as the next turn of the host-held chat). Absent or false: unchanged. Not a boolean: INVALID_REQUEST, nothing billed. Markers: cancelled-turn-bills-sent, client-held-conversation-mark.",
     // v8.71.0 - tool calling by the model's own chat template (Dec 2026); additive, off unless LLAMA_TOOL_CALLING=true
     "v8.71.0: additive on the wire, and no change on a host that keeps its settings. Every host now states capabilities.toolCalling on /v1/version (false unless the host set LLAMA_TOOL_CALLING=true AND its chat model passed the node's load check; then the features list also carries tool-calling-v1). Such a host takes `messages` (OpenAI chat messages) with optional `tools`, `tool_choice` and `parallel_tool_calls` inside the encrypted payload of an encrypted WebSocket message, renders them with the model file's own chat template and reads the reply with the same template's parser. The raw stream, the frame count, the billing and the output hash are those of a `prompt` turn; two encrypted objects are added: payload.parsed on a chunk (changes to display) and payload.message on encrypted_response (the final message with tool_calls, finish_reason, parse and deltas_match). On such a turn the AADs carry the request id, which is required. New refusal code TOOL_CALLING_INVALID_REQUEST; TOOL_CALLING_UNAVAILABLE now also answers `messages` or `tools` sent to a host that does not offer them, in a LoRA session, on the plaintext WebSocket and on REST (400). A conversation longer than the context is refused with TOKEN_LIMIT_EXCEEDED before anything is generated. Images on a `messages` request: on a host that also reads images with the chat model itself (capabilities.imageInput), each entry of `images` may carry `message`, the index of the user message it belongs to (the last user message without it); up to MAX_IMAGES_PER_REQUEST (16) over the request, not billed, usage.image_tokens as on a prompt turn; any other host refuses them with IMAGE_INPUT_UNAVAILABLE. A qwen4 host still refuses tool markup sent as a `prompt` (the refusal's sentence now says to send tools as `messages` and `tools`), now also when its system turn holds a <tool_call> (how the older bridges describe their tools, without a <tools> block). The contract is docs/TOOL-CALLING-WIRE-CONTRACT.md (version 1). Markers: tool-calling-capability, and tool-calling-v1 on a host that offers it.",
     // v8.70.0 - Qwen4 chat template, llama.cpp v1.1.1 (Dec 2026); additive on the wire
@@ -1555,6 +1564,9 @@ mod tests {
         assert!(FEATURES.contains(&"session-history-compaction"));
         // v8.68.1
         assert!(FEATURES.contains(&"compaction-limit-on-frame"));
+        // v8.72.0
+        assert!(FEATURES.contains(&"cancelled-turn-bills-sent"));
+        assert!(FEATURES.contains(&"client-held-conversation-mark"));
         // v8.71.0 (the run-time marker tool-calling-v1 is NOT in this list: a host adds it when it offers tools)
         assert!(FEATURES.contains(&"tool-calling-capability"));
         assert!(!FEATURES.contains(&"tool-calling-v1"));
@@ -1815,15 +1827,15 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.71.0"));
-        assert!(version.contains("2026-12-05"));
+        assert!(version.contains("8.72.0"));
+        assert!(version.contains("2026-12-06"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.71.0-tool-calling-2026-12-05");
-        assert_eq!(VERSION_NUMBER, "8.71.0");
-        assert_eq!(BUILD_DATE, "2026-12-05");
+        assert_eq!(VERSION, "v8.72.0-cancel-bills-sent-client-held-2026-12-06");
+        assert_eq!(VERSION_NUMBER, "8.72.0");
+        assert_eq!(BUILD_DATE, "2026-12-06");
     }
 
     #[test]

@@ -197,6 +197,7 @@ mod tests {
             native_token: None,
             parsed: None,
             message: None,
+            receipt: None,
         };
 
         let formatted = formatter.format_streaming_response(response);

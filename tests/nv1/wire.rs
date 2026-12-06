@@ -67,7 +67,7 @@ async fn capability_true_with_a_projector_and_with_a_sidecar_false_with_neither(
 fn version_lists_native_image_input() {
     use fabstir_llm_node::version::{FEATURES, VERSION_NUMBER};
     assert!(FEATURES.contains(&"native-image-input"));
-    assert_eq!(VERSION_NUMBER, "8.71.0");
+    assert_eq!(VERSION_NUMBER, "8.72.0");
     let v = version_body(&ApiServer::new_for_test());
     assert!(
         v.to_string().contains("native-image-input"),
@@ -404,7 +404,8 @@ fn encrypted_chat_path_reads_renders_and_stores_in_that_order() {
         .map(|i| intake + i)
         .expect("the sidecar path stays after it");
     let plan = src[intake..]
-        .find(".session_turn_native(")
+        // CC1: the planning call carries the client-held mark
+        .find(".session_turn_marked(")
         .map(|i| intake + i)
         .expect("planned");
     let render = src[plan..]

@@ -988,7 +988,8 @@ async fn t15_streaming_request_renders_last_ten_without_an_owner_and_all_with_on
             )
             .await
             .expect("stream starts");
-        while rx.recv().await.is_some() {}
+        // CC1: a frame counts once it is confirmed as written
+        while rx.recv_as_written().await.is_some() {}
         result_rx
             .await
             .expect("result")

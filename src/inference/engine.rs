@@ -133,10 +133,12 @@ pub struct ToolTurn {
     /// The think opener of the template's generation prompt, put in front of the
     /// first generated piece (plan D9); not taken from `MODEL_CHAT_TEMPLATE`.
     pub think_opener: Option<String>,
-    /// Every generated group of tokens, raw bytes with the id of each token, for
-    /// the turn's parser (plan D10). The frames' text is not what a parser needs:
-    /// it carries the opener and a normalised thought tag.
-    pub raw_sink: Option<std::sync::mpsc::Sender<Vec<(Vec<u8>, i32)>>>,
+    /// Every stream item carries the raw bytes and token ids it stands for
+    /// ([`TokenInfo::raw`]), for the turn's parser (plan D10; CC1 D5). The
+    /// frames' text is not what a parser needs: it carries the opener and a
+    /// normalised thought tag. The producer hands a group to the parser when
+    /// its frame has been written to the client, never before.
+    pub carry_raw: bool,
 }
 
 /// The token ids of a tool turn's prompt (plan D8): each segment tokenised on its
@@ -859,6 +861,13 @@ pub struct TokenInfo {
     pub text: String,
     pub logprob: Option<f32>,
     pub timestamp: Option<f32>,
+    /// CC1 (plan D5), tool turns only: the raw bytes and ids of the tokens this
+    /// item releases to the parser. `None` on any other turn, and on an item
+    /// whose bytes are still held back with part of a character (they ride on
+    /// the later item that releases them). An item with EMPTY text and a group
+    /// is the remainder at the end of the reply.
+    #[serde(skip)]
+    pub raw: Option<Vec<(Vec<u8>, i32)>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1806,7 +1815,7 @@ impl LlmEngine {
                 .and_then(|turn| turn.think_opener.clone());
             // TC1 (plan D10): the raw bytes and ids of the group being assembled.
             let mut raw_group: Vec<(Vec<u8>, i32)> = Vec::new();
-            let raw_sink = tool_turn.as_ref().and_then(|turn| turn.raw_sink.clone());
+            let carry_raw = tool_turn.as_ref().is_some_and(|turn| turn.carry_raw);
             let stop_on_vocab_end_tokens = tool_turn.is_some();
             // NV2 (plan D5): `n_cur` counts CELLS (the limit and the counts);
             // a generated token's POSITION is `n_cur + gen_pos_offset`, which
@@ -1936,20 +1945,21 @@ impl LlmEngine {
                     Ok(bytes) => {
                         utf8_buf.extend_from_slice(&bytes);
                         utf8_token_ids.push(new_token_id.0 as i32);
-                        if raw_sink.is_some() {
+                        if carry_raw {
                             raw_group.push((bytes.clone(), new_token_id.0 as i32));
                         }
                         let flush = flush_utf8_buffer(&mut utf8_buf, false);
                         if !flush.text.is_empty() {
-                            // TC1 (plan D10): the parser gets the raw group, before
-                            // the opener and the thought tag change the frame's text;
-                            // and only when no part of a character is still held
-                            // back, so that a parse never sees half a character.
-                            if let Some(sink) = raw_sink.as_ref() {
-                                if utf8_buf.is_empty() {
-                                    let _ = sink.send(std::mem::take(&mut raw_group));
-                                }
-                            }
+                            // TC1 (plan D10), CC1 (plan D5): the raw group rides on
+                            // this item, as it was before the opener and the thought
+                            // tag change the frame's text; and only when no part of a
+                            // character is still held back, so that a parse never
+                            // sees half a character.
+                            let raw = if carry_raw && utf8_buf.is_empty() {
+                                Some(std::mem::take(&mut raw_group))
+                            } else {
+                                None
+                            };
                             let text = with_opener(
                                 &mut think_opener,
                                 normalize_thought_token(&flush.text).to_string(),
@@ -1978,11 +1988,16 @@ impl LlmEngine {
                                 text,
                                 logprob: None,
                                 timestamp: None,
+                                raw,
                             };
                             if let Some(ref tx) = request.token_sender {
                                 let _ = tx.try_send(Ok(token_info.clone()));
                             }
-                            token_info_list.push(token_info);
+                            // the result's list keeps the text, not the raw bytes
+                            token_info_list.push(TokenInfo {
+                                raw: None,
+                                ..token_info
+                            });
                             utf8_token_ids.clear();
                             consecutive_invalid_utf8 = 0;
                         }
@@ -2048,11 +2063,20 @@ impl LlmEngine {
                         text,
                         logprob: None,
                         timestamp: None,
+                        // the last bytes of the reply ride on its last item
+                        raw: if carry_raw && !raw_group.is_empty() {
+                            Some(std::mem::take(&mut raw_group))
+                        } else {
+                            None
+                        },
                     };
                     if let Some(ref tx) = request.token_sender {
                         let _ = tx.try_send(Ok(token_info.clone()));
                     }
-                    token_info_list.push(token_info);
+                    token_info_list.push(TokenInfo {
+                        raw: None,
+                        ..token_info
+                    });
                 }
                 if flush.invalid_bytes_discarded > 0 {
                     tracing::warn!(
@@ -2062,14 +2086,21 @@ impl LlmEngine {
                 }
             }
 
-            // TC1 (plan D10): whatever raw bytes are left go to the parser too.
-            if let Some(sink) = raw_sink.as_ref() {
-                if !raw_group.is_empty() {
-                    let _ = sink.send(std::mem::take(&mut raw_group));
+            // TC1 (plan D10), CC1 (plan D5): raw bytes that no item carried (tokens
+            // that gave no text of their own) go out as a last item with EMPTY
+            // text. It is no frame and no token of the bill: the producer hands
+            // its group to the parser when every frame before it was written.
+            if carry_raw && !raw_group.is_empty() {
+                if let Some(ref tx) = request.token_sender {
+                    let _ = tx.try_send(Ok(TokenInfo {
+                        token_id: 0,
+                        text: String::new(),
+                        logprob: None,
+                        timestamp: None,
+                        raw: Some(std::mem::take(&mut raw_group)),
+                    }));
                 }
             }
-            // Dropping the sink tells the parser that the reply has ended.
-            drop(raw_sink);
 
             let tokens_generated = n_cur - prompt_cells;
             let generation_time = start_time.elapsed();
@@ -2232,7 +2263,7 @@ impl LlmEngine {
     /// TC1: stream a tool-calling turn. `request.prompt` is the joined text of
     /// the turn's segments (what the proof's input hash covers); the engine
     /// tokenises the segments, stops on the vocabulary's end tokens and hands the
-    /// raw token groups to `tool_turn.raw_sink`.
+    /// raw token groups on the stream's items (`TokenInfo::raw`).
     pub async fn run_tool_turn_stream(
         &self,
         request: InferenceRequest,

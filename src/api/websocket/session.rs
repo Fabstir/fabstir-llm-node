@@ -8,8 +8,8 @@ use crate::vector::hnsw::HnswIndex;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::RwLock;
@@ -132,6 +132,44 @@ impl std::fmt::Debug for PendingCarry {
     }
 }
 
+/// The cancel flags of a session's RUNNING turns (CC1, review of 6 December).
+///
+/// A cancel belongs to ONE turn. Up to 8.71.0 a session had a single flag that
+/// every turn shared and that each new turn reset to false, so a new turn could
+/// take back the cancel of a turn that had not yet read it (that turn then ran
+/// on to `max_tokens` with nobody reading), and a store made late for one turn
+/// could stop the next. Now every turn gets its own flag: it starts false, it
+/// is never reset, and nothing done for another turn reaches it.
+///
+/// The session keeps the flags only weakly: a flag lives as long as its turn's
+/// socket loop or its generation holds it.
+#[derive(Debug, Clone, Default)]
+pub struct TurnCancel(Arc<Mutex<Vec<Weak<AtomicBool>>>>);
+
+impl TurnCancel {
+    /// A turn begins: its own flag, false. Flags of turns that have ended are
+    /// forgotten here.
+    pub fn begin_turn(&self) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut turns = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        turns.retain(|turn| turn.strong_count() > 0);
+        turns.push(Arc::downgrade(&flag));
+        flag
+    }
+
+    /// A `stream_cancel` for the session that no turn's own socket loop read
+    /// (it came on another connection, or between turns): every turn of the
+    /// session that is still running is told to stop. Returns how many.
+    pub fn cancel_running(&self) -> usize {
+        let turns = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let running: Vec<Arc<AtomicBool>> = turns.iter().filter_map(Weak::upgrade).collect();
+        for flag in &running {
+            flag.store(true, Ordering::Release);
+        }
+        running.len()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WebSocketSession {
     pub id: String,
@@ -184,8 +222,9 @@ pub struct WebSocketSession {
     /// Encryption key for this session (extracted from session_init)
     /// Used to decrypt vector_database paths if encryption is enabled
     pub encryption_key: Option<Vec<u8>>,
-    /// Cancellation flag for active inference — shared with generation loop
-    pub inference_cancel_flag: Arc<AtomicBool>,
+    /// The cancel flags of this session's running turns: one flag per TURN
+    /// (CC1), shared with that turn's generation loop.
+    pub turn_cancel: TurnCancel,
     /// Cancellation token for background vector loading task
     /// Used to gracefully cancel loading when session disconnects
     pub cancel_token: CancellationToken,
@@ -224,7 +263,7 @@ impl WebSocketSession {
             vector_loading_status: VectorLoadingStatus::NotStarted,
             vector_index: None,
             encryption_key: None,
-            inference_cancel_flag: Arc::new(AtomicBool::new(false)),
+            turn_cancel: TurnCancel::default(),
             cancel_token: CancellationToken::new(),
             tx: None,
         }

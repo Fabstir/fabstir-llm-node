@@ -32,6 +32,23 @@ pub fn resolve_seed(payload: &serde_json::Value, outer: &serde_json::Value) -> O
         .or_else(|| outer.get("seed").and_then(|v| v.as_u64()))
 }
 
+/// The code of a request field that has the wrong type (the existing invalid-request pair).
+pub const INVALID_REQUEST: &str = "INVALID_REQUEST";
+
+/// CC1 (plan D7): the payload's `client_held_conversation`. The client says that
+/// its `prompt` is the whole conversation and that it holds it: the host adds no
+/// stored history and stores nothing of the turn. Absent or `false`: today's
+/// behaviour. Read from the encrypted payload only. Any value that is not a
+/// boolean is an error, never a guess: a client that meant "yes" must not be
+/// answered with someone else's history in front of its message.
+pub fn client_held_mark(payload: &serde_json::Value) -> Result<bool, &'static str> {
+    match payload.get("client_held_conversation") {
+        None => Ok(false),
+        Some(serde_json::Value::Bool(held)) => Ok(*held),
+        Some(_) => Err("The field client_held_conversation must be true or false."),
+    }
+}
+
 /// A turn's context reuse, unless the request carries a seed (8.67.12): reuse restores a
 /// cached state and decodes only the new tokens, which gives slightly different numbers
 /// from a full prefill, so a seeded request would not repeat its reply. Seeds ask for

@@ -273,3 +273,10 @@ The whole of it is specified in [TOOL-CALLING-WIRE-CONTRACT.md](./TOOL-CALLING-W
 3. **Response.** The raw stream is that of a `prompt` turn. Added: an encrypted `parsed` object on a chunk (changes to display) and an encrypted `message` object on the `encrypted_response` (the final message; act on tool calls only from it). Every encrypted object of such a turn is bound to the request id by its AAD.
 4. **Refusals** (an `error` frame, then `stream_end` with `tokens_used` 0; nothing billed): `TOOL_CALLING_UNAVAILABLE`, `TOOL_CALLING_INVALID_REQUEST`, the `IMAGE_INPUT_*` codes, and `TOKEN_LIMIT_EXCEEDED` for a conversation that no longer fits the context.
 5. A client that meets a host with `toolCalling: false` keeps its own way of working with that host, as before.
+
+## Cancelled turns and the client-held mark (v8.72.0+, features `cancelled-turn-bills-sent`, `client-held-conversation-mark`)
+
+1. **A cancelled turn bills what was sent.** After `stream_cancel`, what was sent, what is stored and what is billed end at the same frame, and `tokens_used` in the cancelled `stream_end` is the billed count for the reply (plus `vlm_tokens` where image reading was billed before generation). Read that frame: it is the true figure for a stopped reply.
+2. **`client_held_conversation: true`** in the encrypted payload of a `prompt` request says the client holds the whole conversation: no stored history is added and nothing of the turn is stored. Absent or `false`: unchanged. Not a boolean: `INVALID_REQUEST`, nothing billed. A host without the marker ignores the field.
+3. Detail: [API.md](./API.md), "Stream Cancellation" and "A conversation the client holds"; [TOOL-CALLING-WIRE-CONTRACT.md](./TOOL-CALLING-WIRE-CONTRACT.md) version 1.1.
+

@@ -634,11 +634,39 @@ impl CheckpointManager {
     }
 
     /// Track tokens generated for a specific job
+    /// CC1 (plan D1): the proofInterval the job's tracker will need when its
+    /// first tokens are counted, read from the chain AHEAD of that count; `None`
+    /// when the tracker exists already. A turn's producer calls this before its
+    /// first frame goes out, so that the chain read (which has no time limit)
+    /// happens before anything is sent, as it did when a frame was counted
+    /// before it was sent, and hands the value to `track_tokens_ahead`. Nothing
+    /// is created or kept here: a turn that sends no frame leaves no tracker,
+    /// exactly as before.
+    pub async fn proof_interval_ahead(&self, job_id: u64) -> Option<u64> {
+        if self.job_trackers.read().await.contains_key(&job_id) {
+            return None;
+        }
+        Some(self.query_session_proof_interval(job_id).await)
+    }
+
     pub async fn track_tokens(
         &self,
         job_id: u64,
         tokens: u64,
         session_id: Option<String>,
+    ) -> Result<()> {
+        self.track_tokens_ahead(job_id, tokens, session_id, None)
+            .await
+    }
+
+    /// `track_tokens`, with the proofInterval already read by
+    /// `proof_interval_ahead` (used only if this count creates the tracker).
+    pub async fn track_tokens_ahead(
+        &self,
+        job_id: u64,
+        tokens: u64,
+        session_id: Option<String>,
+        interval_ahead: Option<u64>,
     ) -> Result<()> {
         // Check if we need to create a new tracker (requires async contract query)
         let needs_new_tracker = {
@@ -648,7 +676,10 @@ impl CheckpointManager {
 
         // If new tracker needed, query contract for proofInterval BEFORE acquiring write lock
         let proof_interval = if needs_new_tracker {
-            self.query_session_proof_interval(job_id).await
+            match interval_ahead {
+                Some(interval) => interval,
+                None => self.query_session_proof_interval(job_id).await,
+            }
         } else {
             0 // Will be ignored, existing tracker has its own value
         };

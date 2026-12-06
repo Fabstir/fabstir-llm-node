@@ -515,6 +515,28 @@ WebSocket, encrypted and plaintext: an `error` frame with the code, then `stream
 stored in the session and nothing reaches the model. The message never contains user content and reads (from 8.71.0; 8.70.0 said "does not take tools yet" and named no form): "This host's model does not take tools written into a prompt, so a conversation that carries tool definitions, tool calls or tool results in that form was not run. Nothing was billed. Send the tools as `messages` and `tools` to a host whose /v1/version says capabilities.toolCalling is true, or send the conversation without tools." Only a `qwen4` host sends this code: a `chatml` host serves the same conversation exactly as before, and a
 `qwen4` conversation without tools is served as usual.
 
+#### A conversation the client holds: `client_held_conversation` (v8.72.0+, feature `client-held-conversation-mark`)
+
+On the encrypted WebSocket the host keeps a chat's history and puts it in front of each new message, unless the
+`prompt` is a conversation the client holds. Since 8.67.9 the host recognises that by shape (a ChatML conversation with
+a system message or an earlier assistant turn). A client whose whole conversation is ONE user message, or plain text,
+cannot be recognised that way: its independent requests would be answered as one growing chat. From 8.72.0 it can say so.
+
+- **The field.** `client_held_conversation`, a boolean, in the ENCRYPTED PAYLOAD (never the outer frame).
+- **`true`.** The `prompt` is the whole conversation. The host puts no stored history in front of the turn and stores
+  nothing of the turn in the session history afterwards. A prompt already recognised by shape is handled as before. A
+  single ChatML user turn or plain text is rendered exactly as the first message of a new chat. Asides, going back and
+  summaries do not apply; images on the request belong to that message and are not kept; context reuse is unchanged (by
+  token match); the user message still goes to the session's encrypted recovery record. On a host whose template is
+  neither ChatML nor Qwen4 the prompt is one user message, as every prompt is there.
+- **`false` or absent.** Today's behaviour, unchanged.
+- **Not a boolean.** Refused before anything is read or billed: an `error` frame with the code `INVALID_REQUEST`, then
+  `stream_end` with `tokens_used` 0.
+- **Where.** Read on the encrypted WebSocket only. On a `messages` request a boolean is accepted and changes nothing
+  (such a request is client-held by contract). The plaintext WebSocket and `POST /v1/inference` take the conversation
+  from the client already and ignore the field.
+- **Older hosts** ignore the field: check the feature marker before relying on it.
+
 #### Tool calling (v8.71.0+)
 
 From 8.71.0 a host can offer tool calling for its chat model, by the model's own chat template. The whole of it is
@@ -3221,7 +3243,7 @@ Search error codes:
 
 - **Always plaintext** — never encrypted, even during encrypted sessions
 - Processed before other message types in the WebSocket handler
-- Sets an `AtomicBool` cancel flag that stops the generation loop between tokens
+- Sets the turn's cancel flag (an `AtomicBool`), which stops the generation loop between tokens. From 8.72.0 every turn has its own flag: a cancel reaches the turn it was sent for and no later one
 - Safe to send when no stream is active (no-op)
 - Safe to send multiple times (idempotent)
 
@@ -3240,7 +3262,9 @@ Search error codes:
 | `"cancelled"` | Stopped by `stream_cancel` message |
 | `"error"` | Inference encountered an error |
 
-After cancellation, the session is immediately ready for new prompts — the cancel flag resets automatically.
+After cancellation the session is ready for new prompts — the next turn starts with its own cancel flag. From 8.72.0 the host first finishes counting the cancelled turn (normally at once, a few seconds at most) before it reads the next message on that connection.
+
+**What a cancelled turn is billed (v8.72.0+, feature `cancelled-turn-bills-sent`).** What was sent, what the host stores of the reply and what is billed end at the same frame, and `tokens_used` in the cancelled `stream_end` is the billed count for the reply. A frame counts as sent when the host's write to the socket returned without error, which means the host's network stack took it: tokens written to a client that has stopped reading are billed, and a peer that vanished without closing is found when a write reaches its time limit. A turn cancelled before its first frame bills nothing for the reply (the session's first-proof minimum is unchanged). On a host that reads images with a sidecar, image reading billed before generation stays billed, and the cancelled `stream_end` carries `vlm_tokens` as the complete one does. A closed socket stops generation as `stream_cancel` does. Before 8.72.0 a token was counted when it was generated: one in flight at the cancel was billed although its frame was not sent.
 
 ### Error Codes (WebSocket)
 
@@ -3259,6 +3283,7 @@ After cancellation, the session is immediately ready for new prompts — the can
 | `TOOL_CALLING_UNAVAILABLE` | A `qwen4` host was sent a whole conversation that carries tool definitions, tool calls or tool results (v8.70.0+); followed by `stream_end` with `tokens_used` 0, 400 on REST; nothing billed | Send it to a host that offers tool calling, or send the conversation without tools |
 | `TOOL_CALLING_UNAVAILABLE` (v8.71.0+) | Also: `messages` or `tools` sent to a host whose `capabilities.toolCalling` is not `true`, in a session opened with a LoRA adapter, or outside an encrypted WebSocket session; nothing billed | Send it to a host whose `/v1/version` says `capabilities.toolCalling: true` |
 | `TOOL_CALLING_INVALID_REQUEST` | A `messages` request breaks a rule of `docs/TOOL-CALLING-WIRE-CONTRACT.md` (v8.71.0+); the message names the field and quotes no content; nothing billed | Correct the request |
+| `INVALID_REQUEST` | A request field has the wrong type: on the encrypted WebSocket, `client_held_conversation` that is not `true` or `false` (v8.72.0+); followed by `stream_end` with `tokens_used` 0; nothing billed | Correct the request |
 
 ---
 

@@ -1407,6 +1407,44 @@ impl ApiServer {
         history_compaction: Option<bool>,
         new_images: Option<Vec<crate::api::native_vision::HeldImage>>,
     ) -> Result<TurnInputs, crate::api::image_input::ImageRefusal> {
+        self.session_turn_marked(
+            conn_id,
+            session_id,
+            job_id,
+            session_key,
+            adapter_free,
+            requested_model,
+            plaintext_prompt,
+            reuse_alive,
+            reserve_tokens,
+            history_compaction,
+            new_images,
+            false,
+        )
+        .await
+    }
+
+    /// [`session_turn_native`](Self::session_turn_native) with the request's
+    /// `client_held_conversation` mark (plan CC1 D7). `client_holds`: the client
+    /// said that its prompt is the whole conversation. The turn then gets no
+    /// stored history and nothing of it is stored, whatever the prompt's shape;
+    /// the session's stored history is left exactly as it was.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn session_turn_marked(
+        &self,
+        conn_id: &str,
+        session_id: Option<&str>,
+        job_id: Option<u64>,
+        session_key: Option<&[u8; 32]>,
+        adapter_free: bool,
+        requested_model: &str,
+        plaintext_prompt: &str,
+        reuse_alive: &Arc<std::sync::atomic::AtomicBool>,
+        reserve_tokens: usize,
+        history_compaction: Option<bool>,
+        new_images: Option<Vec<crate::api::native_vision::HeldImage>>,
+        client_holds: bool,
+    ) -> Result<TurnInputs, crate::api::image_input::ImageRefusal> {
         use crate::api::native_turn as nt;
         let native_on = new_images.is_some();
         let new_images = new_images.unwrap_or_default();
@@ -1439,8 +1477,15 @@ impl ApiServer {
             }
             turn
         };
+        // CC1 (plan D7): a turn the client holds is never stored.
+        let unstored = |mut turn: TurnInputs| {
+            if client_holds {
+                turn.store_turn = false;
+            }
+            turn
+        };
         let Some(sid) = session_id else {
-            return Ok(new_only(plain(None), false, 0));
+            return Ok(new_only(unstored(plain(None)), false, 0));
         };
         // HC1 (plan D2): the epoch and the summary come from the SAME
         // snapshot as the messages, so a summary is only ever planned from,
@@ -1469,7 +1514,7 @@ impl ApiServer {
                         },
                     )
                 }
-                None => return Ok(new_only(plain(Some(0)), false, 0)),
+                None => return Ok(new_only(unstored(plain(Some(0))), false, 0)),
             }
         };
         let epoch_at_read = summary_state.as_ref().map_or(0, |(epoch, _)| *epoch);
@@ -1480,10 +1525,18 @@ impl ApiServer {
         // the stored history went in front, the client's own copy of it followed,
         // and the model saw every turn again on every request. Context reuse still
         // applies: it matches on tokens, and each request extends the one before.
-        if crate::utils::context::client_held_conversation(plaintext_prompt).is_some() {
+        // CC1 (plan D7): the same when the client SAYS so (`client_held_conversation`),
+        // whatever the prompt's shape: one user message from a client that holds
+        // its conversation cannot be told from the next turn of a host-held chat
+        // by its shape. Such a prompt is rendered as a first message is; it is
+        // planned as holding no images of the host's (they are not shown to it).
+        let shaped = crate::utils::context::client_held_conversation(plaintext_prompt).is_some();
+        if shaped || client_holds {
+            let holds_images = shaped && holds_images;
             info!(
-                "📝 Client sent its whole conversation ({} chars): rendered on its own, stored history not used",
-                plaintext_prompt.len()
+                "📝 Client holds its whole conversation ({} chars, {}): rendered on its own, stored history not used",
+                plaintext_prompt.len(),
+                if shaped { "by its shape" } else { "by its mark" }
             );
             let reuse_enabled = self
                 .engine
@@ -3142,7 +3195,7 @@ impl ApiServer {
         proof_session_key: Option<[u8; 32]>,
     ) -> Result<
         (
-            mpsc::Receiver<StreamingResponse>,
+            crate::api::turn_producer::TurnFrames,
             tokio::sync::oneshot::Receiver<crate::inference::InferenceResult>,
         ),
         ApiError,
@@ -3181,7 +3234,7 @@ impl ApiServer {
         images: Option<crate::api::native_turn::ImagePrompt>,
     ) -> Result<
         (
-            mpsc::Receiver<StreamingResponse>,
+            crate::api::turn_producer::TurnFrames,
             tokio::sync::oneshot::Receiver<crate::inference::InferenceResult>,
         ),
         ApiError,
@@ -3457,142 +3510,41 @@ impl ApiServer {
             })?;
 
         let (tx, rx) = mpsc::channel(100);
+        // CC1 (plan D1a): fired by the producer when the turn has been counted.
+        let (counted_tx, counted_rx) = tokio::sync::oneshot::channel();
 
         // Log job tracking once at start
         if let Some(jid) = job_id {
             info!("📝 Streaming job {} started", jid);
         }
 
-        let session_id = request.session_id.clone();
-        let token_tracker = self.token_tracker.clone();
-
-        // Spawn task to convert token stream to streaming responses
-        tokio::spawn(async move {
-            use futures::StreamExt;
-            futures::pin_mut!(token_stream);
-
-            let mut accumulated_text = String::new();
-            let mut total_tokens = 0;
-            let mut got_any_tokens = false;
-
-            while let Some(token_result) = token_stream.next().await {
-                match token_result {
-                    Ok(token_info) => {
-                        got_any_tokens = true;
-                        accumulated_text.push_str(&token_info.text);
-                        total_tokens += 1;
-
-                        // Skip empty tokens except for the first one
-                        if token_info.text.is_empty() && total_tokens > 1 {
-                            continue;
-                        }
-
-                        // Track tokens for checkpoint submission (silent - logs only on checkpoint trigger)
-                        // Phase 4: Also append token to response buffer for hash computation (v8.10.0+)
-                        if let Some(jid) = job_id {
-                            if let Some(cm) = checkpoint_manager.as_ref() {
-                                // Append token to response buffer for proof binding
-                                cm.append_response(jid, &token_info.text).await;
-                                let _ = cm.track_tokens(jid, 1, session_id.clone()).await;
-                            } else {
-                                token_tracker
-                                    .track_tokens(Some(jid), 1, session_id.clone())
-                                    .await;
-                            }
-                        }
-
-                        let response = StreamingResponse {
-                            content: token_info.text.clone(),
-                            tokens: 1,
-                            finish_reason: None,
-                            chain_id: request.chain_id,
-                            chain_name: None,
-                            native_token: None,
-                            parsed: None,
-                            message: None,
-                        };
-
-                        if tx.send(response).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        error!("Token stream error: {}", e);
-                        // Send error message to client
-                        let error_response = StreamingResponse {
-                            content: format!("Error: {}", e),
-                            tokens: 0,
-                            finish_reason: Some("error".to_string()),
-                            chain_id: request.chain_id,
-                            chain_name: None,
-                            native_token: None,
-                            parsed: None,
-                            message: None,
-                        };
-                        let _ = tx.send(error_response).await;
-                        break;
-                    }
-                }
-            }
-
-            // Log completion
-            if !got_any_tokens {
-                error!("Stream completed with no tokens generated");
-            } else if let Some(jid) = job_id {
-                eprintln!(
-                    "✅ Streaming job {} completed: {} tokens",
-                    jid, total_tokens
-                );
-            }
-
-            // Try to submit checkpoint if we have enough tokens
-            // BUT DON'T CLEANUP - the session might continue!
-            if let Some(jid) = job_id {
-                if let Some(cm) = checkpoint_manager.as_ref() {
-                    // Phase 4: Finalize response hash before checkpoint (v8.10.0+)
-                    let _ = cm.finalize_response_hash(jid).await;
-                    let _ = cm.force_checkpoint(jid).await;
-                    // DON'T cleanup here - session continues across multiple prompts!
-                    // Cleanup should only happen when websocket disconnects
-                } else {
-                    token_tracker.force_checkpoint(jid).await;
-                    // DON'T cleanup here either
-                }
-            }
-
-            // Phase 4.2: Track assistant response for checkpoint publishing (v8.11.0)
-            if let Some(ref session_id) = session_id {
-                if let Some(cm) = checkpoint_manager.as_ref() {
-                    cm.track_conversation_message(
-                        session_id,
-                        "assistant",
-                        &accumulated_text,
-                        false,
-                    )
-                    .await;
-                }
-            }
-
-            // Send final message with finish reason
-            let final_response = StreamingResponse {
-                content: String::new(),
-                tokens: 0,
-                finish_reason: Some("stop".to_string()),
-                chain_id: request.chain_id,
-                chain_name: None,
-                native_token: None,
-                parsed: None,
-                message: None,
-            };
-            let _ = tx.send(final_response).await;
-        });
+        // CC1 (plan D1): the producer counts a frame when its consumer has
+        // written it (`turn_producer`); the billing calls and their order are
+        // those this task made itself up to 8.71.0.
+        let billing = crate::api::turn_producer::JobBilling {
+            job_id,
+            session_id: request.session_id.clone(),
+            checkpoint_manager,
+            token_tracker: self.token_tracker.clone(),
+ proof_interval: Default::default(),
+        };
+        tokio::spawn(crate::api::turn_producer::run_prompt_producer(
+            token_stream,
+            tx,
+            billing,
+            request.chain_id,
+            counted_tx,
+        ));
 
         // Record success
         if self.config.enable_circuit_breaker {
             self.circuit_breaker.record_success().await;
         }
 
-        Ok((rx, result_rx))
+        Ok((
+            crate::api::turn_producer::TurnFrames::new(rx, counted_rx),
+            result_rx,
+        ))
     }
 
     // === TC1: tool calling by the model's own chat template ===
@@ -3698,13 +3650,12 @@ impl ApiServer {
         native: Option<crate::api::native_turn::NativeTurn>,
     ) -> Result<
         (
-            mpsc::Receiver<StreamingResponse>,
+            crate::api::turn_producer::TurnFrames,
             tokio::sync::oneshot::Receiver<crate::inference::InferenceResult>,
         ),
         ApiError,
     > {
-        use crate::api::tool_calling::serve::{spawn_parser, ParserHandle};
-        use crate::api::tool_calling::turn::End;
+        use crate::api::tool_calling::serve::spawn_parser;
 
         self.rate_limiter.check_rate_limit(&client_ip).await?;
         if self.config.enable_circuit_breaker && self.circuit_breaker.is_open().await {
@@ -3821,12 +3772,9 @@ impl ApiServer {
             max_tokens
         );
 
-        let ParserHandle {
-            raw_sink,
-            changes,
-            end,
-            finished,
-        } = spawn_parser(&prepared, session);
+        // The parser's handle goes to the producer whole: the producer feeds it
+        // (CC1 plan D5) and ends it.
+        let parser = spawn_parser(&prepared, session);
 
         let (repeat_pen, freq_pen, pres_pen, _) = crate::inference::get_penalty_defaults();
         let engine_request = crate::inference::InferenceRequest {
@@ -3857,9 +3805,8 @@ impl ApiServer {
                 .collect(),
             image_breaks: prepared.rendered.image_breaks.clone(),
             think_opener: prepared.rendered.think_opener.clone(),
-            // The ONLY sender: the parser knows the reply has ended when the
-            // engine drops it.
-            raw_sink: Some(raw_sink),
+            // Each stream item carries its raw group (CC1 plan D5).
+            carry_raw: true,
         };
         let (token_stream, engine_result) = engine
             .run_tool_turn_stream(engine_request, tool_turn, reuse)
@@ -3870,164 +3817,35 @@ impl ApiServer {
             })?;
 
         let (tx, rx) = mpsc::channel(100);
-        // The engine's result is read here first (how the reply ended decides
-        // the final message), then handed on for `stream_end`, as before.
+        // CC1 (plan D1a): fired by the producer when the turn has been counted.
+        let (counted_tx, counted_rx) = tokio::sync::oneshot::channel();
+        // The engine's result is read by the producer first (how the reply ended
+        // decides the final message), then handed on for `stream_end`, as before.
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-        let token_tracker = self.token_tracker.clone();
+        // CC1 (plan D1, D5): the producer counts a frame, and feeds the parser
+        // with it, when its consumer has written it (`turn_producer`).
+        let billing = crate::api::turn_producer::JobBilling {
+            job_id,
+            session_id,
+            checkpoint_manager,
+            token_tracker: self.token_tracker.clone(),
+ proof_interval: Default::default(),
+        };
+        tokio::spawn(crate::api::turn_producer::run_tool_producer(
+            token_stream,
+            tx,
+            billing,
+            chain_id,
+            counted_tx,
+            parser,
+            engine_result,
+            result_tx,
+        ));
 
-        tokio::spawn(async move {
-            use futures::StreamExt;
-            futures::pin_mut!(token_stream);
-
-            let mut total_tokens = 0;
-            let mut got_any_tokens = false;
-            let mut failed = false;
-            // Changes the parser has ready ride on whichever frame goes out next.
-            let ready_changes = |changes: &std::sync::mpsc::Receiver<Vec<serde_json::Value>>| {
-                let mut ready: Vec<serde_json::Value> = Vec::new();
-                while let Ok(mut more) = changes.try_recv() {
-                    ready.append(&mut more);
-                }
-                if ready.is_empty() {
-                    None
-                } else {
-                    Some(ready)
-                }
-            };
-
-            while let Some(token_result) = token_stream.next().await {
-                match token_result {
-                    Ok(token_info) => {
-                        got_any_tokens = true;
-                        total_tokens += 1;
-                        // Skip empty tokens except for the first one
-                        if token_info.text.is_empty() && total_tokens > 1 {
-                            continue;
-                        }
-                        if let Some(jid) = job_id {
-                            if let Some(cm) = checkpoint_manager.as_ref() {
-                                cm.append_response(jid, &token_info.text).await;
-                                let _ = cm.track_tokens(jid, 1, session_id.clone()).await;
-                            } else {
-                                token_tracker
-                                    .track_tokens(Some(jid), 1, session_id.clone())
-                                    .await;
-                            }
-                        }
-                        let response = StreamingResponse {
-                            content: token_info.text.clone(),
-                            tokens: 1,
-                            finish_reason: None,
-                            chain_id,
-                            chain_name: None,
-                            native_token: None,
-                            parsed: ready_changes(&changes),
-                            message: None,
-                        };
-                        if tx.send(response).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        error!("Token stream error: {}", e);
-                        failed = true;
-                        // The node's own text: never given to the parser.
-                        let error_response = StreamingResponse {
-                            content: format!("Error: {}", e),
-                            tokens: 0,
-                            finish_reason: Some("error".to_string()),
-                            chain_id,
-                            chain_name: None,
-                            native_token: None,
-                            parsed: None,
-                            message: None,
-                        };
-                        let _ = tx.send(error_response).await;
-                        break;
-                    }
-                }
-            }
-
-            if !got_any_tokens {
-                error!("Tool-calling turn completed with no tokens generated");
-            }
-            if let Some(jid) = job_id {
-                if let Some(cm) = checkpoint_manager.as_ref() {
-                    let _ = cm.finalize_response_hash(jid).await;
-                    let _ = cm.force_checkpoint(jid).await;
-                } else {
-                    token_tracker.force_checkpoint(jid).await;
-                }
-            }
-
-            // How the reply ended (plan D10). Today this arrives too late for the
-            // last frame; here it is awaited first.
-            let result = tokio::time::timeout(std::time::Duration::from_secs(10), engine_result)
-                .await
-                .ok()
-                .and_then(Result::ok);
-            let how = if failed {
-                None
-            } else {
-                match result.as_ref().map(|r| r.finish_reason.as_str()) {
-                    Some("stop") => Some(End::Stopped),
-                    Some("length") => Some(End::Cut),
-                    // A cancel, or anything unknown: no final message.
-                    _ => None,
-                }
-            };
-            if let Some(result) = result {
-                let _ = result_tx.send(result);
-            }
-            let _ = end.send(how);
-            if failed {
-                // The error response above was the stream's last.
-                return;
-            }
-            let outcome = match how {
-                Some(_) => tokio::time::timeout(std::time::Duration::from_secs(60), finished)
-                    .await
-                    .ok()
-                    .and_then(Result::ok),
-                None => None,
-            };
-            let (last_changes, message) = match outcome {
-                Some((finished, counters)) => {
-                    // Counters without content (plan D10).
-                    info!(
-                        "Tool-calling turn parsed: outcome={}, parses={}, parse_ms={}, retried_for_case={}, deltas_match={}, changes_stopped_early={}",
-                        counters.outcome,
-                        counters.parses,
-                        counters.parse_time.as_millis(),
-                        counters.retried_for_case,
-                        counters.deltas_match,
-                        counters.changes_stopped_early
-                    );
-                    let mut last = ready_changes(&changes).unwrap_or_default();
-                    last.extend(finished.last_changes);
-                    (
-                        if last.is_empty() { None } else { Some(last) },
-                        Some(finished.message),
-                    )
-                }
-                None => (None, None),
-            };
-            // The stream's existing last response: empty text, no tokens. What
-            // the parser still had rides on it, and the final message with it.
-            let final_response = StreamingResponse {
-                content: String::new(),
-                tokens: 0,
-                finish_reason: Some("stop".to_string()),
-                chain_id,
-                chain_name: None,
-                native_token: None,
-                parsed: last_changes,
-                message,
-            };
-            let _ = tx.send(final_response).await;
-        });
-
-        Ok((rx, result_rx))
+        Ok((
+            crate::api::turn_producer::TurnFrames::new(rx, counted_rx),
+            result_rx,
+        ))
     }
 
     pub async fn get_available_models(&self) -> Result<ModelsResponse, ApiError> {
@@ -5430,10 +5248,8 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                         if let Some(sid) = &cancel_sid {
                             let store = server.session_store.read().await;
                             if let Some(session) = store.get_session(sid).await {
-                                session
-                                    .inference_cancel_flag
-                                    .store(true, std::sync::atomic::Ordering::Release);
-                                info!("🛑 stream_cancel received for session {}", sid);
+                                let stopped = session.turn_cancel.cancel_running();
+info!("🛑 stream_cancel received for session {} ({} running turn(s) told to stop)", sid, stopped);
                             } else {
                                 debug!("stream_cancel for unknown session {}, ignoring", sid);
                             }
@@ -7360,6 +7176,20 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                                                                 // is validated and rendered with the model's own template; none of the
                                                                 // steps below that read the prompt's text (image routing, turn planning,
                                                                 // the stored history, compaction, web search) see it.
+                                                                // CC1 (plan D7): the client's own word that it holds the conversation. Read from the
+                                                                // encrypted payload, and a value that is not a boolean is refused HERE, before any
+                                                                // image is read and before a tool turn is prepared: nothing is read, billed or stored.
+                                                                let client_holds = match crate::api::handlers::client_held_mark(&decrypted_json) {
+                                                                    Ok(held) => held,
+                                                                    Err(message) => {
+                                                                        let refusal = crate::api::tool_calling::serve::TurnRefusal { code: crate::api::handlers::INVALID_REQUEST, message: message.to_string() };
+                                                                        warn!("{}: client_held_conversation is not a boolean", refusal.code);
+                                                                        if !send_tool_refusal(&mut ws_sender, &refusal, current_session_id.as_deref(), json_msg.get("id")).await {
+                                                                            break;
+                                                                        }
+                                                                        continue;
+                                                                    }
+                                                                };
                                                                 let mut tool_prepared: Option<crate::api::tool_calling::serve::PreparedTurn> = None;
 // The turn's images (plan D13), held until the turn has ended; never stored.
 let mut tool_images: Vec<crate::api::native_vision::HeldImage> = Vec::new();
@@ -7652,7 +7482,7 @@ Ok(turn) => tool_prepared = Some(turn),
                                                                         .await
                                                                 } else {
                                                                 match server
-                                                                    .session_turn_native(
+                                                                    .session_turn_marked(
                                                                         connection_keys.conn_id(),
                                                                         current_session_id.as_deref(),
                                                                         job_id,
@@ -7671,6 +7501,7 @@ Ok(turn) => tool_prepared = Some(turn),
                                                                         },
                                                                         history_compaction,
                                                                         native_new,
+                                                                        client_holds,
                                                                     )
                                                                     .await
                                                                 {
@@ -7769,7 +7600,7 @@ Ok(turn) => tool_prepared = Some(turn),
                                                                         request_value
                                                                     )
                                                                 {
-                                                                    // Reset and clone cancel flag for this inference
+                                                                    // The cancel flag of this turn
                                                                     let cancel_flag = if let Some(
                                                                         ref sid,
                                                                     ) =
@@ -7783,8 +7614,8 @@ Ok(turn) => tool_prepared = Some(turn),
                                                                             .get_session(sid)
                                                                             .await
                                                                         {
-                                                                            session.inference_cancel_flag.store(false, std::sync::atomic::Ordering::Release);
-                                                                            Some(session.inference_cancel_flag.clone())
+                                                                            // CC1: this turn's OWN flag (never the previous turn's, never reset).
+Some(session.turn_cancel.begin_turn())
                                                                         } else {
                                                                             None
                                                                         }
@@ -7875,6 +7706,8 @@ native_turn.clone(),
                                                                                                         }
                                                                                                         info!("🛑 stream_cancel during encrypted streaming");
                                                                                                         let mut end_msg = json!({"type": "stream_end", "reason": "cancelled", "tokens_used": total_tokens, "finish_reason": "cancelled"});
+// CC1 (plan D2): image reading billed before generation stays billed; say so here too.
+if vlm_tokens_used > 0 { end_msg["vlm_tokens"] = json!(vlm_tokens_used); }
                                                                                                         if let Some(ref msg_id) = message_id { end_msg["id"] = msg_id.clone(); }
                                                                                                         if let Some(ref sid) = current_session_id { end_msg["session_id"] = json!(sid); }
                                                                                                         crate::api::websocket::chat_write::send_chat_frame(&mut ws_sender, axum::extract::ws::Message::Text(end_msg.to_string()), crate::api::websocket::chat_write::chat_ws_write_timeout(), &mut liveness, cancel_flag.as_deref()).await;
@@ -7885,6 +7718,8 @@ native_turn.clone(),
                                                                                             }
                                                                                             Some(Ok(axum::extract::ws::Message::Close(_))) | None => {
                                                                                                 liveness.mark_dead();
+// CC1 (plan D3): a closed socket stops generation, as stream_cancel does.
+if let Some(ref flag) = cancel_flag { flag.store(true, std::sync::atomic::Ordering::Release); }
                                                                                                 break;
                                                                                             }
                                                                                             _ => continue,
@@ -7903,18 +7738,7 @@ native_turn.clone(),
                                                                                     }
                                                                                 };
                                                                                 {
-                                                                                    // Count tokens for logging only - producer already tracks for checkpoints
-                                                                                    if response
-                                                                                        .tokens
-                                                                                        > 0
-                                                                                    {
-                                                                                        total_tokens +=
-                                                                                        response
-                                                                                            .tokens
-                                                                                            as u64;
-                                                                                    }
-                                                                                    // Accumulate text for session history (v8.22.5+)
-                                                                                    accumulated_text.push_str(&response.content);
+                                                                                    // CC1 (plan D3): a frame is counted and stored AFTER it was written (below).
 
                                                                                     // Encrypt response chunks with session key
                                                                                     // Generate random 24-byte nonce using CSPRNG
@@ -7988,6 +7812,18 @@ native_turn.clone(),
                                                                                         }
 
                                                                                         chunk_index += 1;
+
+// CC1 (plan D1, D3): the frame was written. Only now does it count here
+// (`stream_end.tokens_used`, the stored reply) and for the producer, which
+// bills it when this receipt is confirmed. The node's own error text
+// (no tokens) is never stored.
+if response.tokens > 0 {
+    total_tokens += response.tokens as u64;
+    accumulated_text.push_str(&response.content);
+}
+if let Some(receipt) = response.receipt.as_ref() {
+    receipt.confirm();
+}
 
                                                                                         // Handle streaming completion
                                                                                         if response.finish_reason.is_some() {
@@ -8080,6 +7916,8 @@ native_turn.clone(),
                                                                                     }
                                                                                     Err(e) => {
                                                                                         error!("Failed to encrypt response chunk: {}", e);
+// CC1 (review): nothing more can be sent on this turn, so generation stops, as at every other exit of this loop.
+if let Some(ref flag) = cancel_flag { flag.store(true, std::sync::atomic::Ordering::Release); }
                                                                                         // Send error message
                                                                                         let mut error_msg = json!({
                                                                                             "type": "error",
@@ -8104,6 +7942,9 @@ native_turn.clone(),
                                                                                 }
                                                                                 // close tokio::select! response block
                                                                             } // close loop
+// CC1 (plan D1a): frames still queued lose their receipts, and the turn is counted
+// before anything else (a stored turn, a completion) can follow.
+receiver.settle().await;
 
                                                                             info!(
                                                                                 "📊 Encrypted session complete - Total tokens: {}",
@@ -8729,14 +8570,12 @@ native_turn.clone(),
                                 }
                             }
 
-                            // Reset and clone cancel flag for this inference
+                            // The cancel flag of this turn
                             let cancel_flag = if let Some(ref sid) = session_id {
                                 let store = server.session_store.read().await;
                                 if let Some(session) = store.get_session(sid).await {
-                                    session
-                                        .inference_cancel_flag
-                                        .store(false, std::sync::atomic::Ordering::Release);
-                                    Some(session.inference_cancel_flag.clone())
+                                    // CC1: this turn's OWN flag (never the previous turn's, never reset).
+Some(session.turn_cancel.begin_turn())
                                 } else {
                                     None
                                 }
@@ -8791,6 +8630,8 @@ native_turn.clone(),
                                                                 }
                                                                 info!("🛑 stream_cancel during plaintext streaming");
                                                                 let mut end_msg = json!({"type": "stream_end", "reason": "cancelled", "tokens_used": total_tokens, "finish_reason": "cancelled"});
+// CC1 (plan D2): image reading billed before generation stays billed; say so here too.
+if vlm_tokens_used > 0 { end_msg["vlm_tokens"] = json!(vlm_tokens_used); }
                                                                 if let Some(ref sid) = session_id { end_msg["session_id"] = json!(sid); }
                                                                 crate::api::websocket::chat_write::send_chat_frame(&mut ws_sender, axum::extract::ws::Message::Text(end_msg.to_string()), crate::api::websocket::chat_write::chat_ws_write_timeout(), &mut liveness, cancel_flag.as_deref()).await;
                                                                 break;
@@ -8800,6 +8641,8 @@ native_turn.clone(),
                                                     }
                                                     Some(Ok(axum::extract::ws::Message::Close(_))) | None => {
                                                         liveness.mark_dead();
+// CC1 (plan D3): a closed socket stops generation, as stream_cancel does.
+if let Some(ref flag) = cancel_flag { flag.store(true, std::sync::atomic::Ordering::Release); }
                                                         break;
                                                     }
                                                     _ => continue,
@@ -8818,10 +8661,7 @@ native_turn.clone(),
                                             }
                                         };
                                         {
-                                            // Count tokens for logging - producer already tracks for checkpoints
-                                            if response.tokens > 0 {
-                                                total_tokens += response.tokens as u64;
-                                            }
+                                            // CC1 (plan D3): a frame is counted AFTER it was written (below).
 
                                             let mut ws_msg = json!({
                                                 "type": "stream_chunk",
@@ -8837,6 +8677,14 @@ native_turn.clone(),
                                             if !crate::api::websocket::chat_write::send_chat_frame(&mut ws_sender, axum::extract::ws::Message::Text(ws_msg.to_string()), crate::api::websocket::chat_write::chat_ws_write_timeout(), &mut liveness, cancel_flag.as_deref()).await {
                                                 break;
                                             }
+
+// CC1 (plan D1, D3): written, so counted here and confirmed to the producer.
+if response.tokens > 0 {
+    total_tokens += response.tokens as u64;
+}
+if let Some(receipt) = response.receipt.as_ref() {
+    receipt.confirm();
+}
 
                                             if response.finish_reason.is_some() {
                                                 let mut end_msg = json!({"type": "stream_end", "reason": "complete", "tokens_used": total_tokens});
@@ -8867,6 +8715,9 @@ native_turn.clone(),
                                             }
                                         } // close tokio::select! response block
                                     } // close loop
+// CC1 (plan D1a): frames still queued lose their receipts, and the turn is counted
+// before anything else (a stored turn, a completion) can follow.
+receiver.settle().await;
 
                                     // Log total tokens tracked for this session
                                     if total_tokens > 0 {

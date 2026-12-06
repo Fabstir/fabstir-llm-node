@@ -148,6 +148,7 @@ fn test_streaming_response_with_chain() {
         native_token: Some("ETH".to_string()),
         parsed: None,
         message: None,
+        receipt: None,
     };
 
     // Serialize and verify

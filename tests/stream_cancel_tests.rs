@@ -70,6 +70,7 @@ fn test_inference_result_cancelled_finish_reason() {
         finish_reason: "cancelled".to_string(),
         token_info: vec![],
         was_cancelled: true,
+        context_usage: None,
     };
     assert!(result.was_cancelled);
     assert_eq!(result.finish_reason, "cancelled");
@@ -83,22 +84,20 @@ fn test_inference_result_cancelled_finish_reason() {
 fn test_session_has_cancel_flag() {
     let session = WebSocketSession::new("test-session-1");
     assert!(
-        !session.inference_cancel_flag.load(Ordering::Relaxed),
-        "cancel flag should be false on new session"
+        !session.turn_cancel.begin_turn().load(Ordering::Relaxed),
+        "a turn's cancel flag starts false"
     );
 }
 
 #[test]
 fn test_session_cancel_flag_set_and_reset() {
     let session = WebSocketSession::new("test-session-2");
-    // Set to true
-    session.inference_cancel_flag.store(true, Ordering::Release);
-    assert!(session.inference_cancel_flag.load(Ordering::Acquire));
-    // Reset to false
-    session
-        .inference_cancel_flag
-        .store(false, Ordering::Release);
-    assert!(!session.inference_cancel_flag.load(Ordering::Acquire));
+    // A running turn is cancelled
+    let turn = session.turn_cancel.begin_turn();
+    assert_eq!(session.turn_cancel.cancel_running(), 1);
+    assert!(turn.load(Ordering::Acquire));
+    // The next turn starts with its own flag, false (CC1: no shared flag to reset)
+    assert!(!session.turn_cancel.begin_turn().load(Ordering::Acquire));
 }
 
 // ============================================================================
@@ -124,18 +123,18 @@ fn test_stream_cancel_message_parsed() {
 fn test_stream_cancel_no_active_stream() {
     // When no stream is active, setting the cancel flag is a safe no-op
     let session = WebSocketSession::new("cancel-test-1");
-    assert!(!session.inference_cancel_flag.load(Ordering::Acquire));
-    session.inference_cancel_flag.store(true, Ordering::Release);
-    assert!(session.inference_cancel_flag.load(Ordering::Acquire));
-    // No panic, no error — idempotent
+    assert_eq!(session.turn_cancel.cancel_running(), 0);
+    // No panic, no error, and the next turn is not cancelled by it
+    assert!(!session.turn_cancel.begin_turn().load(Ordering::Acquire));
 }
 
 #[test]
 fn test_stream_cancel_idempotent() {
     let session = WebSocketSession::new("cancel-test-2");
-    session.inference_cancel_flag.store(true, Ordering::Release);
-    session.inference_cancel_flag.store(true, Ordering::Release);
-    assert!(session.inference_cancel_flag.load(Ordering::Acquire));
+    let turn = session.turn_cancel.begin_turn();
+    session.turn_cancel.cancel_running();
+    session.turn_cancel.cancel_running();
+    assert!(turn.load(Ordering::Acquire));
     // Setting twice is safe
 }
 
@@ -185,6 +184,7 @@ fn test_checkpoint_finalization_runs_on_cancel() {
         finish_reason: "cancelled".to_string(),
         token_info: vec![],
         was_cancelled: true,
+        context_usage: None,
     };
     assert!(result.was_cancelled);
     assert!(result.tokens_generated > 0);
@@ -200,19 +200,17 @@ fn test_checkpoint_finalization_runs_on_cancel() {
 fn test_new_prompt_after_cancel_works() {
     let session = WebSocketSession::new("edge-1");
     // Simulate cancel
-    session.inference_cancel_flag.store(true, Ordering::Release);
-    assert!(session.inference_cancel_flag.load(Ordering::Acquire));
-    // Simulate "new prompt" — reset flag
-    session
-        .inference_cancel_flag
-        .store(false, Ordering::Release);
+    let cancelled = session.turn_cancel.begin_turn();
+    session.turn_cancel.cancel_running();
+    assert!(cancelled.load(Ordering::Acquire));
+    // Simulate "new prompt": its own flag
     let mut request: InferenceRequest = serde_json::from_value(serde_json::json!({
         "model_id": "m", "prompt": "hi", "max_tokens": 10,
         "temperature": 0.7, "top_p": 0.9, "top_k": 40,
         "repeat_penalty": 1.0, "min_p": 0.0, "stop_sequences": [], "stream": false
     }))
     .unwrap();
-    request.cancel_flag = Some(session.inference_cancel_flag.clone());
+    request.cancel_flag = Some(session.turn_cancel.begin_turn());
     assert!(!request
         .cancel_flag
         .as_ref()
@@ -285,6 +283,7 @@ fn test_inference_request_token_sender_try_send() {
         text: "hello".to_string(),
         logprob: None,
         timestamp: None,
+        raw: None,
     };
     request
         .token_sender
@@ -322,6 +321,7 @@ fn test_true_streaming_tokens_arrive_during_generation() {
             text: format!("tok{}", i),
             logprob: None,
             timestamp: None,
+            raw: None,
         };
         tx.try_send(Ok(token)).expect("try_send should succeed");
 
@@ -364,6 +364,7 @@ fn test_cancel_stops_generation_not_just_delivery() {
             text: format!("t{}", i),
             logprob: None,
             timestamp: None,
+            raw: None,
         };
         let _ = tx.try_send(Ok(token));
         tokens_generated += 1;

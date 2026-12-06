@@ -35,9 +35,26 @@ fn a_tool_turn_writes_nothing_to_the_checkpoint_record() {
     assert!(!handler.contains("track_conversation_message"));
     // The proof side is as for a `prompt` turn.
     assert!(handler.contains("cm.set_prompt_content(jid, &prompt, proof_session_key.as_ref())"));
-    assert!(handler.contains("cm.append_response(jid, &token_info.text)"));
-    assert!(handler.contains("cm.track_tokens(jid, 1, session_id.clone())"));
-    assert!(handler.contains("cm.finalize_response_hash(jid)"));
+    // CC1: the counting itself lives in `turn_producer` now, behind one
+    // interface for both paths; the handler hands it the job's billing.
+    let squeezed_handler = squeezed(handler);
+    assert!(squeezed_handler.contains("letbilling=crate::api::turn_producer::JobBilling{job_id,session_id,checkpoint_manager,token_tracker:self.token_tracker.clone(),proof_interval:Default::default(),};"));
+    assert!(squeezed_handler.contains("tokio::spawn(crate::api::turn_producer::run_tool_producer("));
+    let producers = include_str!("../../src/api/turn_producer.rs");
+    assert!(producers.contains("cm.append_response(jid, text).await;"));
+    // 8.72.0: the count takes the proofInterval read before the first frame.
+    assert!(squeezed(producers).contains(
+        "cm.track_tokens_ahead(jid,u64::from(tokens),self.session_id.clone(),self.proof_interval.get().copied(),)"
+    ));
+    assert!(producers.contains("cm.finalize_response_hash(jid).await;"));
+    // The tool path's producer records no assistant message; the prompt path's does.
+    let tool = &producers[producers
+        .find("pub async fn run_tool_producer")
+        .expect("the tool producer")..];
+    assert!(!tool.contains("assistant_message("));
+    let prompt = &producers[producers.find("pub async fn run_prompt_producer").unwrap()
+        ..producers.find("pub async fn run_tool_producer").unwrap()];
+    assert!(prompt.contains("billing.assistant_message(&sent_text).await;"));
 }
 
 #[test]
@@ -65,7 +82,10 @@ fn the_tool_turns_proof_key_is_the_requests_own() {
     let at = src.find(".handle_tool_turn(").expect("the call site");
     let args = &src[at..at + src[at..].find(").await").expect("the end of the call")];
     // (the turn's images follow it since TC1.6)
-    assert!(args.ends_with("reuse_owner,proof_key,native_turn.clone(),"), "{args}");
+    assert!(
+        args.ends_with("reuse_owner,proof_key,native_turn.clone(),"),
+        "{args}"
+    );
     let before = &src[..at];
     let chosen = before
         .rfind("letproof_key=server.proof_session_key_for_request(connection_keys.conn_id(),&request).await;")
@@ -86,7 +106,8 @@ fn the_branch_is_taken_before_the_payload_can_become_a_prompt() {
     for later in [
         "crate::api::image_input::tool_calling_refusal(&plaintext_prompt, &[])",
         "crate::api::image_input::carried_images(",
-        ".session_turn_native(",
+        // CC1: the planning call carries the client-held mark
+        ".session_turn_marked(",
         "needs_image_generation(",
     ] {
         assert!(after.contains(later), "{later} comes after the branch");

@@ -279,6 +279,103 @@ pub async fn send(
     }
 }
 
+/// As [`send`], but the client sends `stream_cancel` once `cancel_after` chunks have
+/// arrived, and may wait `pause` before reading each chunk (a slow client).
+pub async fn send_then_cancel(
+    ws: &mut Ws,
+    key: &[u8; 32],
+    job: u64,
+    id: &str,
+    body: &Value,
+    bound: bool,
+    cancel_after: usize,
+    pause: Duration,
+) -> Turn {
+    let nonce: [u8; 24] = rand::random();
+    let ct = encrypt_with_aead(body.to_string().as_bytes(), &nonce, b"", key).unwrap();
+    let msg = json!({"type": "encrypted_message", "id": id, "session_id": format!("s-{job}"),
+        "payload": {"ciphertextHex": hex::encode(ct), "nonceHex": hex::encode(nonce), "aadHex": ""}});
+    ws.send(Message::Text(msg.to_string())).await.unwrap();
+    let open = |object: &Value, aad: String| -> Vec<u8> {
+        let h = |k: &str| hex::decode(object[k].as_str().unwrap()).unwrap();
+        decrypt_with_aead(&h("ciphertextHex"), &h("nonceHex"), aad.as_bytes(), key)
+            .unwrap_or_else(|e| panic!("{id}: does not decrypt under the AAD {aad}: {e}"))
+    };
+    let mut turn = Turn::default();
+    let mut cancelled = false;
+    loop {
+        let v = next_json(ws, 240)
+            .await
+            .unwrap_or_else(|| panic!("no stream_end for {id}"));
+        assert_eq!(
+            v["id"], id,
+            "every frame of the turn carries the request id: {v}"
+        );
+        turn.frames.push(v.clone());
+        match v["type"].as_str().unwrap_or("") {
+            "encrypted_chunk" => {
+                if !pause.is_zero() {
+                    tokio::time::sleep(pause).await;
+                }
+                if !cancelled && turn.chunks + 1 >= cancel_after {
+                    cancelled = true;
+                    let cancel = json!({"type": "stream_cancel", "session_id": format!("s-{job}"), "reason": "user_cancelled"});
+                    ws.send(Message::Text(cancel.to_string())).await.unwrap();
+                }
+                let p = &v["payload"];
+                let index = p["index"].as_u64().unwrap();
+                assert_eq!(
+                    index as usize, turn.chunks,
+                    "{id}: chunk indices run in order"
+                );
+                let aad = if bound {
+                    format!("chunk_{index}_{id}")
+                } else {
+                    format!("chunk_{index}")
+                };
+                turn.raw.push_str(&String::from_utf8(open(p, aad)).unwrap());
+                turn.chunk_tokens += v["tokens"].as_u64().unwrap_or(0);
+                turn.chunks += 1;
+                if let Some(parsed) = p.get("parsed") {
+                    assert!(bound, "{id}: a prompt turn carries no parsed object");
+                    let list: Value =
+                        serde_json::from_slice(&open(parsed, format!("parsed_{index}_{id}")))
+                            .unwrap();
+                    turn.changes
+                        .extend(list.as_array().expect("a list of changes").iter().cloned());
+                }
+            }
+            "encrypted_response" => {
+                let p = &v["payload"];
+                let aad = if bound {
+                    format!("encrypted_response_final_{id}")
+                } else {
+                    "encrypted_response_final".to_string()
+                };
+                turn.finish_word = Some(String::from_utf8(open(p, aad)).unwrap());
+                if let Some(message) = p.get("message") {
+                    assert!(bound, "{id}: a prompt turn carries no final message");
+                    turn.message = Some(
+                        serde_json::from_slice(&open(message, format!("parsed_message_{id}")))
+                            .unwrap(),
+                    );
+                }
+            }
+            "error" => turn.error = Some(v.clone()),
+            "stream_end" => {
+                turn.end = v;
+                eprintln!(
+                    "[{id}] raw {:?}\n[{id}] chunks {}, tokens {}, changes {}, message {}, stream_end {}",
+                    turn.raw, turn.chunks, turn.chunk_tokens, turn.changes.len(),
+                    turn.message.as_ref().map_or("none".to_string(), Value::to_string), turn.end
+                );
+                return turn;
+            }
+            other => panic!("{id}: unexpected frame {other}: {v}"),
+        }
+    }
+}
+
 pub fn weather_tools() -> Value {
     json!([{"type": "function", "function": {
         "name": "get_weather", "description": "Get the current weather for a city.",
