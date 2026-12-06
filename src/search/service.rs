@@ -14,6 +14,7 @@ use super::cache::SearchCache;
 use super::config::SearchConfig;
 use super::content::{ContentFetchConfig, ContentFetcher};
 use super::duckduckgo::DuckDuckGoProvider;
+use super::mojeek::MojeekSearchProvider;
 use super::provider::SearchProvider;
 use super::rate_limiter::SearchRateLimiter;
 use super::types::{
@@ -23,6 +24,9 @@ use super::types::{
 /// Main search service that orchestrates providers, caching, and rate limiting
 pub struct SearchService {
     providers: Vec<Box<dyn SearchProvider>>,
+    /// `false` when the service searches in region only: those results are
+    /// never kept in the cross-user cache.
+    cache_results: bool,
     cache: SearchCache,
     rate_limiter: SearchRateLimiter,
     config: SearchConfig,
@@ -33,6 +37,24 @@ pub struct SearchService {
 impl SearchService {
     /// Create a new search service from configuration
     pub fn new(config: SearchConfig) -> Self {
+        // In region only (`SEARCH_PROVIDER=mojeek`): Mojeek and NOTHING else.
+        // No Brave, no Bing, and no DuckDuckGo fallback: a search that Mojeek
+        // cannot answer fails, it never goes to a provider outside the UK.
+        if config.providers.in_region_only() {
+            let key = config
+                .providers
+                .mojeek_api_key
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if key.trim().is_empty() {
+                warn!("SEARCH_PROVIDER=mojeek but MOJEEK_API_KEY is not set: web search will fail");
+            }
+            debug!("Mojeek Search provider enabled (in region only, no fallback)");
+            return Self::with_providers(config, vec![Box::new(MojeekSearchProvider::new(key))]);
+        }
+
         let mut providers: Vec<Box<dyn SearchProvider>> = Vec::new();
 
         // Add Brave if configured (priority 10)
@@ -55,8 +77,23 @@ impl SearchService {
         providers.push(Box::new(DuckDuckGoProvider::new()));
         debug!("DuckDuckGo provider enabled (fallback)");
 
+        Self::with_providers(config, providers)
+    }
+
+    /// The service over a given set of providers (the tests' way in). The rule
+    /// of `new` holds here too: an in-region configuration keeps Mojeek and
+    /// drops every other provider it is handed.
+    #[doc(hidden)]
+    pub fn with_providers(
+        config: SearchConfig,
+        mut providers: Vec<Box<dyn SearchProvider>>,
+    ) -> Self {
         // Sort by priority (lower = preferred)
         providers.sort_by_key(|p| p.priority());
+        let cache_results = !config.providers.in_region_only();
+        if config.providers.in_region_only() {
+            providers.retain(|p| p.name() == super::config::IN_REGION_PROVIDER);
+        }
 
         let cache = SearchCache::new(config.cache_ttl_secs, 1000);
         let rate_limiter = SearchRateLimiter::new(config.rate_limit_per_minute);
@@ -76,6 +113,7 @@ impl SearchService {
 
         Self {
             providers,
+            cache_results,
             cache,
             rate_limiter,
             config,
@@ -102,7 +140,7 @@ impl SearchService {
 
         let num_results = num_results.unwrap_or(self.config.default_num_results);
 
-        // Check cache first
+        // Check cache first (in-region results are never put there, see below)
         if let Some((results, provider)) = self.cache.get(query) {
             debug!("Cache hit for a query of {} chars", query.chars().count());
             return Ok(SearchResponse {
@@ -132,8 +170,12 @@ impl SearchService {
                 Ok(results) => {
                     let elapsed_ms = start.elapsed().as_millis() as u64;
 
-                    // Cache successful results
-                    self.cache.insert(query, &results, provider.name());
+                    // Cache successful results. Not the in-region ones: the cache is
+                    // shared by all users, and Mojeek's terms allow a cache only
+                    // for the same user.
+                    if self.cache_results {
+                        self.cache.insert(query, &results, provider.name());
+                    }
 
                     info!(
                         "Search complete: {} results from {} in {}ms",
@@ -290,6 +332,19 @@ impl SearchService {
     /// Check if search is enabled
     pub fn is_enabled(&self) -> bool {
         self.config.enabled
+    }
+
+    /// TEST SEAM: the same service with page fetching off (what
+    /// `CONTENT_FETCH_ENABLED=false` gives; it can only switch fetching off).
+    #[doc(hidden)]
+    pub fn without_page_fetching(mut self) -> Self {
+        self.content_fetcher = None;
+        self
+    }
+
+    /// Whether this service searches in region only (Mojeek alone).
+    pub fn in_region_only(&self) -> bool {
+        self.config.providers.in_region_only()
     }
 
     /// Get list of available provider names

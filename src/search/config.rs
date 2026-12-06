@@ -32,8 +32,32 @@ pub struct SearchProviderConfig {
     pub brave_api_key: Option<String>,
     /// Bing Search API key
     pub bing_api_key: Option<String>,
+    /// Mojeek Search API key (used only when the provider is `mojeek`)
+    pub mojeek_api_key: Option<String>,
     /// Preferred search provider
     pub preferred_provider: String,
+}
+
+/// The provider name that means "search in region only" (see
+/// `SearchProviderConfig::in_region_only`).
+pub const IN_REGION_PROVIDER: &str = "mojeek";
+
+/// The one reading of `SEARCH_PROVIDER` as "in region only", shared with the
+/// region start check (`crate::region`) so the two never disagree.
+pub fn in_region_provider(value: Option<&str>) -> bool {
+    value
+        .map(|v| v.trim().eq_ignore_ascii_case(IN_REGION_PROVIDER))
+        .unwrap_or(false)
+}
+
+impl SearchProviderConfig {
+    /// `SEARCH_PROVIDER=mojeek`: the service searches through Mojeek ALONE.
+    /// No other provider is built, so there is no fallback to a provider
+    /// outside the UK, and results are not kept in the cross-user cache
+    /// (Mojeek's terms allow a cache only for the same user).
+    pub fn in_region_only(&self) -> bool {
+        in_region_provider(Some(&self.preferred_provider))
+    }
 }
 
 /// The one reading of `WEB_SEARCH_ENABLED`: enabled unless the value is
@@ -53,6 +77,7 @@ impl SearchConfig {
             providers: SearchProviderConfig {
                 brave_api_key: env::var("BRAVE_API_KEY").ok(),
                 bing_api_key: env::var("BING_API_KEY").ok(),
+                mojeek_api_key: env::var("MOJEEK_API_KEY").ok(),
                 preferred_provider: env::var("SEARCH_PROVIDER")
                     .unwrap_or_else(|_| "brave".to_string()),
             },
@@ -103,6 +128,7 @@ impl Default for SearchConfig {
             providers: SearchProviderConfig {
                 brave_api_key: None,
                 bing_api_key: None,
+                mojeek_api_key: None,
                 preferred_provider: "brave".to_string(),
             },
             cache_ttl_secs: 3600,

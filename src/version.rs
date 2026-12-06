@@ -3,16 +3,16 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.72.0-cancel-bills-sent-client-held-2026-12-06";
+pub const VERSION: &str = "v8.73.0-uk-web-search-mojeek-2026-12-06";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.72.0";
+pub const VERSION_NUMBER: &str = "8.73.0";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
 
 /// Minor version number
-pub const VERSION_MINOR: u32 = 72;
+pub const VERSION_MINOR: u32 = 73;
 
 /// Patch version number
 pub const VERSION_PATCH: u32 = 0;
@@ -22,6 +22,11 @@ pub const BUILD_DATE: &str = "2026-12-06";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.73.0: web search on a regional (UK) host through the in-region provider alone: SEARCH_PROVIDER=mojeek
+    // makes Mojeek (own index, own servers in the UK) the ONLY provider, with no fallback and no shared result
+    // cache; a uk node starts with web search on only in that configuration and with CONTENT_FETCH_ENABLED=false.
+    // /v1/version says capabilities.webSearch and capabilities.webSearchInRegion.
+    "web-search-in-region",
     // v8.72.0 (CC1): a cancelled turn bills, stores and reports only the frames that were written to the client
     // (stream_end.tokens_used of a cancelled turn is the billed count); on a tool-calling turn the parsed changes
     // never run ahead of the text sent.
@@ -908,6 +913,8 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.73.0 - web search in region through Mojeek (Dec 2026); additive, nothing changes unless configured
+    "v8.73.0: additive. New provider setting SEARCH_PROVIDER=mojeek with MOJEEK_API_KEY: the node then searches through Mojeek ALONE (no Brave, Bing or DuckDuckGo fallback; no cross-user result cache). A node with FABSTIR_REGION=uk still refuses to start with web search on, EXCEPT with SEARCH_PROVIDER=mojeek, MOJEEK_API_KEY set and CONTENT_FETCH_ENABLED=false (result pages are not fetched in a region; the model gets Mojeek's snippets). New on /v1/version: capabilities.webSearch (bool) and capabilities.webSearchInRegion (true only on a regional node whose search is the in-region one); feature marker web-search-in-region. With no setting changed, every host behaves as on 8.72.0.",
     // v8.72.0 - a cancelled turn bills what was sent; the client-held mark (Dec 2026); additive on the wire
     "v8.72.0: additive on the wire. BILLING CHANGE on a cancelled turn only: what was sent, what the host stores and what is billed now end at the same frame, and tokens_used in the cancelled stream_end is the billed count for the reply (before, a token generated just before the cancel took effect was billed although its frame was never sent). A frame counts as sent when the host's write to the socket returned without error. A turn that runs to its end is billed exactly as before. The cancelled stream_end carries vlm_tokens where image reading was billed before generation. A closed socket stops generation, as stream_cancel does. On a tool-calling turn a parsed change never describes text that has not been sent (tool calling wire contract version 1.1). New optional boolean client_held_conversation in the encrypted payload of a prompt request: true means the client holds the whole conversation, so the host puts no stored history in front of it and stores nothing of the turn (until now only a conversation with a system message or an earlier assistant turn was recognised, by its shape; a single user message was taken as the next turn of the host-held chat). Absent or false: unchanged. Not a boolean: INVALID_REQUEST, nothing billed. Markers: cancelled-turn-bills-sent, client-held-conversation-mark.",
     // v8.71.0 - tool calling by the model's own chat template (Dec 2026); additive, off unless LLAMA_TOOL_CALLING=true
@@ -1564,6 +1571,8 @@ mod tests {
         assert!(FEATURES.contains(&"session-history-compaction"));
         // v8.68.1
         assert!(FEATURES.contains(&"compaction-limit-on-frame"));
+        // v8.73.0
+        assert!(FEATURES.contains(&"web-search-in-region"));
         // v8.72.0
         assert!(FEATURES.contains(&"cancelled-turn-bills-sent"));
         assert!(FEATURES.contains(&"client-held-conversation-mark"));
@@ -1827,14 +1836,14 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.72.0"));
+        assert!(version.contains("8.73.0"));
         assert!(version.contains("2026-12-06"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.72.0-cancel-bills-sent-client-held-2026-12-06");
-        assert_eq!(VERSION_NUMBER, "8.72.0");
+        assert_eq!(VERSION, "v8.73.0-uk-web-search-mojeek-2026-12-06");
+        assert_eq!(VERSION_NUMBER, "8.73.0");
         assert_eq!(BUILD_DATE, "2026-12-06");
     }
 

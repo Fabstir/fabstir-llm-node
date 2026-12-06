@@ -2133,6 +2133,37 @@ impl ApiServer {
     }
 
     /// Get the search service for web search functionality
+    /// 8.73.0 `capabilities.webSearch`: the search service is set and enabled.
+    pub fn web_search_capability(&self) -> bool {
+        self.search_service
+            .try_read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.is_enabled()))
+            .unwrap_or(false)
+    }
+
+    /// 8.73.0 `capabilities.webSearchInRegion`: a regional node whose RUNNING
+    /// search service is enabled, has the in-region provider alone and fetches
+    /// no pages. Always false on a Global node.
+    pub fn web_search_in_region_capability(&self) -> bool {
+        self.web_search_in_region_with(|k| std::env::var(k).ok())
+    }
+
+    /// The same, over a given reading of the settings (the tests' way in).
+    pub fn web_search_in_region_with(&self, get: impl Fn(&str) -> Option<String>) -> bool {
+        let regional = matches!(
+            crate::region::check_region_start(get),
+            Ok(r) if r != crate::region::Region::Global
+        );
+        regional
+            && self
+                .search_service
+                .try_read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.is_enabled() && s.in_region_only() && !s.is_content_fetch_enabled()))
+                .unwrap_or(false)
+    }
+
     pub async fn get_search_service(&self) -> Option<Arc<crate::search::SearchService>> {
         self.search_service.read().await.clone()
     }
@@ -4257,6 +4288,12 @@ pub fn version_body(server: &ApiServer) -> serde_json::Value {
         // HC1 (8.68.0): true when the host summarises a long chat's oldest
         // messages instead of only dropping them.
         "sessionHistoryCompaction": server.history_compaction_capability(),
+        // 8.73.0: whether this host searches the web at all, and whether it is a
+        // regional host whose searches stay in its region (Mojeek alone, no page
+        // fetches). A client in a regional session may offer web search only on
+        // a host that says `webSearchInRegion: true`.
+        "webSearch": server.web_search_capability(),
+        "webSearchInRegion": server.web_search_in_region_capability(),
     });
     v
 }

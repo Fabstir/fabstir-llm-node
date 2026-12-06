@@ -7,7 +7,9 @@
 //! anything that would send it elsewhere:
 //! - web search enabled (queries go to outside search providers). The same
 //!   reading as `SearchConfig::from_env`, so an UNSET `WEB_SEARCH_ENABLED`
-//!   (which turns search on) is refused too;
+//!   (which turns search on) is refused too. From 8.73.0 one configuration is
+//!   allowed: the in-region provider alone (`SEARCH_PROVIDER=mojeek` with
+//!   `MOJEEK_API_KEY`), with page fetching off (`CONTENT_FETCH_ENABLED=false`);
 //! - video generation configured (`COMFY_URL` non-empty or `RELIGHT_URL`
 //!   non-empty, as `main.rs` decides it) without `LTX_CHECKS_ALERT_URL` set
 //!   explicitly (present and non-empty). Video off needs no alert sink.
@@ -49,10 +51,22 @@ pub fn check_region_start(get: impl Fn(&str) -> Option<String>) -> Result<Region
     };
 
     if crate::search::config::web_search_enabled(get("WEB_SEARCH_ENABLED").as_deref()) {
-        return Err(format!(
-            "FABSTIR_REGION={}: web search sends queries to providers outside the region; set WEB_SEARCH_ENABLED=false (unset means enabled)",
-            region.as_str()
-        ));
+        // 8.73.0: web search is allowed in a region through the in-region
+        // provider alone (Mojeek, searched on its own servers in the UK), and
+        // without fetching the result pages (a fetch goes to any site in the
+        // world). Anything else sends queries to providers outside the region.
+        let in_region =
+            crate::search::config::in_region_provider(get("SEARCH_PROVIDER").as_deref());
+        let has_key = non_empty(get("MOJEEK_API_KEY")).is_some();
+        let fetches_pages = crate::search::content::config::content_fetch_enabled(
+            get("CONTENT_FETCH_ENABLED").as_deref(),
+        );
+        if !in_region || !has_key || fetches_pages {
+            return Err(format!(
+                "FABSTIR_REGION={}: web search sends queries to providers outside the region; set WEB_SEARCH_ENABLED=false (unset means enabled), or search in region only: SEARCH_PROVIDER=mojeek with MOJEEK_API_KEY set and CONTENT_FETCH_ENABLED=false",
+                region.as_str()
+            ));
+        }
     }
 
     let video_configured =

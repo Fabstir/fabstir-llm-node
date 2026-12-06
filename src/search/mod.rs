@@ -8,7 +8,8 @@
 //! - Deep research with agentic loops (future)
 //!
 //! Key features:
-//! - Multiple search providers (Brave, DuckDuckGo, Bing)
+//! - Multiple search providers (Brave, DuckDuckGo, Bing), or Mojeek alone on a
+//!   host whose searches must stay in the UK (`SEARCH_PROVIDER=mojeek`)
 //! - TTL-based result caching
 //! - Rate limiting per provider
 //! - Graceful degradation on provider failures
@@ -19,6 +20,7 @@ pub mod cache;
 pub mod config;
 pub mod content;
 pub mod duckduckgo;
+pub mod mojeek;
 pub mod provider;
 pub mod query_extractor;
 pub mod rate_limiter;

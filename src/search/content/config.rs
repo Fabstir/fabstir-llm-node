@@ -25,13 +25,19 @@ pub struct ContentFetchConfig {
     pub max_cache_entries: usize,
 }
 
+/// The one reading of `CONTENT_FETCH_ENABLED`: enabled when unset or `true`
+/// (any case). Shared with the region start check (`crate::region`) so the two
+/// never disagree.
+pub fn content_fetch_enabled(value: Option<&str>) -> bool {
+    value.map(|v| v.to_lowercase() == "true").unwrap_or(true)
+}
+
 impl ContentFetchConfig {
     /// Load configuration from environment variables
     pub fn from_env() -> Self {
         Self {
-            enabled: env::var("CONTENT_FETCH_ENABLED")
-                .map(|v| v.to_lowercase() == "true")
-                .unwrap_or(true), // Enabled by default when search is enabled
+            // Enabled by default when search is enabled
+            enabled: content_fetch_enabled(env::var("CONTENT_FETCH_ENABLED").ok().as_deref()),
             max_pages: env::var("CONTENT_FETCH_MAX_PAGES")
                 .ok()
                 .and_then(|v| v.parse().ok())

@@ -78,9 +78,15 @@ services:
       # Storage: the UK bridge only
       ENHANCED_S5_URL: http://s5-bridge:5522
 
-      # Region (SR1 D3b): the node refuses to start in a region with web search on
+      # Region (SR1 D3b): the node refuses to start in a region with web search on, EXCEPT through the in-region
+      # provider alone (8.73.0, plan RS1): Mojeek, searched on its own servers in the UK, with no fallback to any
+      # other provider and no fetching of result pages. Web search stays OFF unless .env.uk-3xsz sets
+      # WEB_SEARCH_ENABLED=true and MOJEEK_API_KEY; with search on and no key the node refuses to start.
       FABSTIR_REGION: uk
-      WEB_SEARCH_ENABLED: "false"
+      WEB_SEARCH_ENABLED: ${WEB_SEARCH_ENABLED:-false}
+      SEARCH_PROVIDER: mojeek
+      MOJEEK_API_KEY: ${MOJEEK_API_KEY:-}
+      CONTENT_FETCH_ENABLED: "false"
 
       # Model: shard 1 of the 2 September snapshot (Hugging Face revision 38bb39ee); the other three shards sit
       # beside it. The folder is a copy on the WSL disk: through the Windows drive mount the 111 GB reads at 65 to
@@ -148,7 +154,7 @@ services:
       RUST_LOG: ${RUST_LOG:-info}
 
       # Deliberately absent: COMFY_URL (LTX stays off and needs no content check sink or provenance
-      # signer), VLM_ENDPOINT, DIFFUSION_ENDPOINT, TRANSCODER_ENDPOINT, search keys.
+      # signer), VLM_ENDPOINT, DIFFUSION_ENDPOINT, TRANSCODER_ENDPOINT, the keys of search providers outside the UK.
     volumes:
       # The Hugging Face cache folder for the model, whole, so snapshot links into blobs/ resolve (plan D9)
       - ${QWEN_FLASH_NEXT_DIR:?QWEN_FLASH_NEXT_DIR is required}:/app/models/qwen38-flash-next:ro

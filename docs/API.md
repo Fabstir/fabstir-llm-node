@@ -962,7 +962,7 @@ data: {"content": "", "tokens": 245, "finish_reason": "complete", "chain_id": 84
 | `native_token` | String | Native token symbol (ETH or BNB) |
 | `web_search_performed` | Boolean | Whether web search was performed (v8.7.0+, null if not requested) |
 | `search_queries_count` | Integer | Number of search queries executed (v8.7.0+, null if not searched) |
-| `search_provider` | String | Search provider used: "brave", "duckduckgo", "bing" (v8.7.0+, null if not searched) |
+| `search_provider` | String | Search provider used: "brave", "duckduckgo", "bing", "mojeek" (v8.7.0+, null if not searched) |
 
 #### Status Codes
 
@@ -2353,6 +2353,12 @@ The node provides web search capabilities that allow clients to retrieve real-ti
 
 DuckDuckGo is always available as a fallback provider, making web search work out of the box without any configuration.
 
+**Search in region only: Mojeek (v8.73.0+).** With `SEARCH_PROVIDER=mojeek` and `MOJEEK_API_KEY` the node searches through [Mojeek](https://www.mojeek.com/services/search/web-search-api/) ALONE: the three providers above are not built, a failed search is never passed to another provider, and results are not kept in the shared result cache. Mojeek runs its own index on its own servers in the UK, and returns a title, an address and a snippet for each result (at most 10 results). `search_provider` is then `"mojeek"`.
+
+A node with `FABSTIR_REGION=uk` refuses to start with web search enabled, except in exactly this configuration: `SEARCH_PROVIDER=mojeek`, `MOJEEK_API_KEY` set, and `CONTENT_FETCH_ENABLED=false` (result pages are not fetched in a region, so the model works from the snippets).
+
+`GET /v1/version` says what a host offers: `capabilities.webSearch` (the host searches the web at all) and `capabilities.webSearchInRegion` (`true` only on a regional host whose search is the in-region one). The feature marker is `web-search-in-region`.
+
 #### Request
 
 ```http
@@ -2438,6 +2444,8 @@ Content-Type: application/json
 |----------|---------|-------------|
 | `WEB_SEARCH_ENABLED` | `true` | Enable/disable the search service. When enabled, a request is searched only if it sends `web_search: true` (v8.66.0+) |
 | `BRAVE_API_KEY` | - | Brave Search API key (optional) |
+| `SEARCH_PROVIDER` | `brave` | `mojeek` = search through Mojeek alone, with no fallback (v8.73.0+); any other value keeps the chain above |
+| `MOJEEK_API_KEY` | - | Mojeek Search API key; used only with `SEARCH_PROVIDER=mojeek` (v8.73.0+) |
 | `BING_API_KEY` | - | Bing Search API key (optional) |
 | `SEARCH_PROVIDER` | `brave` | Preferred provider (brave, bing, duckduckgo) |
 | `SEARCH_CACHE_TTL_SECS` | `3600` | Cache TTL in seconds |
