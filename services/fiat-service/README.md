@@ -108,6 +108,7 @@ to come back as `chain_error` is now a refusal, because retrying it can never wo
 |---|---|
 | `HOST_NOT_ALLOWED` | the host is not on `FIAT_ALLOWED_HOSTS` (a list of host addresses, not host + model pairs) |
 | `MODEL_NOT_PRICED` | the host has not advertised this model: `NodeRegistry.getModelPricing(host, model, USDC)` is 0 |
+| `HOST_PRIVATE` | the host's own registry entry says it is private and this user's account is not one of those it lists (or its rule cannot be read, which admits nobody). See "A host's own access rule" below |
 | `MODEL_KIND_MISMATCH` | `kind` and `modelId` disagree (either direction), or the training list is unset |
 | `DEPOSIT_OVER_CAP`, `DAILY_CAP_EXCEEDED` | the per-kind caps above |
 | `CONCURRENT_CAP_EXCEEDED` | the user already has a live training hold |
@@ -122,6 +123,24 @@ toward the gross day.
 Rule of thumb: if your code can name two different addresses when asked "who is the
 client", you have this bug latent. Pick the one whose private key signs the session
 init.
+
+## A host's own access rule (HA1)
+
+A host describes itself in its `NodeRegistry` entry (the `metadata` JSON). The same entry may say who may use it:
+
+```json
+"access": { "mode": "private", "accounts": ["0xAccountOne...", "0xAccountTwo..."] }
+```
+
+- No `access` key, or `"mode": "public"`: anyone may open a session on the host. This is every host that has not written a rule, so nothing changes for them.
+- `"mode": "private"`: only the listed accounts may. An account is the user's smart-account address, the same id that holds the card balance (`fc1UserId`); letter case does not matter. An empty list admits nobody.
+- A rule that is present but cannot be read as one of these two shapes admits **nobody**, the listed accounts included (fail closed). Metadata that is not a JSON object carries no rule.
+
+The rule is the host's: only the host's own key can change its entry (`NodeRegistry.updateMetadata`), and anyone can read it. `temp/ha/set-host-access.mjs` in the node repository writes it, keeping every other field.
+
+The service reads the entry on every `POST /v1/fiat/session`, after its own policy checks and **before** the price read, the hold and any chain write, with `NodeRegistry.getNodeFullInfo(host)` (the call the SDK lists hosts with). A user the host has not listed gets `403 {"error":"refused","reason":"HOST_PRIVATE"}`: nothing is held, nothing is spent and a retry key stays free. If the registry cannot be read the answer is `chain_error` and no session opens.
+
+What it does not do: it does not hide the host from discovery (a client may still list it; the same key is there for clients to read), and it covers card-paid sessions only, since those are the ones this service opens.
 
 ## Card packs in pounds (GP)
 

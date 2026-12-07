@@ -71,6 +71,8 @@ export function backendAuthAddress(): string {
  *  non-LTX model unopenable (the contract rejects an underpriced create with
  *  "Low price"), so the chain is the only honest source. */
 export type ModelPriceReader = (host: string, modelId: string, token: string) => Promise<bigint>;
+/** HA1: the host's registry metadata, as the chain holds it (host-access.ts reads its rule). */
+export type HostMetadataReader = (host: string) => Promise<string>;
 
 /** The create's request bounds (D20 item 1): one 170 s deadline from arrival
  *  covers the lock wait, the allowance and the confirmation; the outbox append
@@ -113,6 +115,10 @@ export interface VaultChain {
    *  now (chain_error, worth a retry). The service asks this before it
    *  spends anything, and pins the answer into the create. */
   modelPrice(host: string, modelId: string): Promise<bigint>;
+  /** HA1 — the host's registry metadata (its own description, which may carry
+   *  an access rule). A throw = the chain could not be read just now. Optional
+   *  so a chain built without a reader behaves exactly as before. */
+  hostMetadata?(host: string): Promise<string>;
 }
 
 /** The standing approve() float: EXACTLY the configured value, never raised
@@ -147,6 +153,8 @@ export interface VaultChainDeps {
   /** USDC allowance vault → marketplace (a read). */
   readAllowance(): Promise<bigint>;
   modelPrice: ModelPriceReader;
+  /** HA1: optional, see `VaultChain.hostMetadata`. */
+  hostMetadata?: HostMetadataReader;
   now?: () => number;
 }
 
@@ -288,6 +296,8 @@ export function makeVaultChain(deps: VaultChainDeps): VaultChain {
     modelPrice(host: string, modelId: string): Promise<bigint> {
       return modelPrice(host, modelId, usdcAddress);
     },
+
+    ...(deps.hostMetadata ? { hostMetadata: (host: string) => deps.hostMetadata!(host) } : {}),
   };
 }
 
@@ -330,6 +340,7 @@ export interface ProductionVault {
   usdcAddress: string;
   readAllowance(): Promise<bigint>;
   modelPrice: ModelPriceReader;
+  hostMetadata: HostMetadataReader;
 }
 
 /** The vault's chain id: FIAT_CHAIN_ID, or Base Sepolia when unset or blank
@@ -370,7 +381,33 @@ export function productionVault(): ProductionVault {
     usdcAddress,
     readAllowance: async () => BigInt(await usdc.getFunction('allowance')(wallet.address, marketplaceAddress)),
     modelPrice: makeChainModelPriceReader(provider),
+    hostMetadata: makeChainHostMetadataReader(provider),
   };
+}
+
+function nodeRegistryAddress(): string {
+  const address = process.env.NEXT_PUBLIC_CONTRACT_NODE_REGISTRY;
+  if (!address) {
+    throw new Error(
+      'NEXT_PUBLIC_CONTRACT_NODE_REGISTRY is not set — the fiat backend cannot read a host without the host directory'
+    );
+  }
+  return address;
+}
+
+/** HA1 — the registry read behind a host's access rule:
+ *  NodeRegistry.getNodeFullInfo(host), the same call the SDK lists hosts
+ *  with; its fourth value is the host's metadata. */
+export function makeChainHostMetadataReader(provider: JsonRpcProvider): HostMetadataReader {
+  const registry = new Contract(
+    nodeRegistryAddress(),
+    [
+      'function getNodeFullInfo(address host) view returns (address, uint256, bool, string, string, bytes32[], uint256, uint256)',
+    ],
+    provider
+  );
+  const read = registry.getFunction('getNodeFullInfo');
+  return async (host) => String((await read(host))[3]);
 }
 
 /** The registry read behind the price: NodeRegistry.getModelPricing(host,

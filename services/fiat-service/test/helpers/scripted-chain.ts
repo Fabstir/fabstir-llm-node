@@ -88,6 +88,9 @@ export class ScriptedChain implements VaultRpc {
   /** Called on every receipt read (await to delay). */
   onReceipt: ((hash: string) => void | Promise<void>) | undefined;
 
+  /** HA1: what the registry holds as every host's metadata (no access rule by default). */
+  hostMetadata = '{}';
+
   // records
   readonly broadcasts: Array<{ raw: string; hash: string; nonce: number; decoded: Decoded; accepted: boolean }> = [];
   readonly replaced: Array<{ nonce: number; was: string; now: string }> = [];
@@ -102,6 +105,8 @@ export class ScriptedChain implements VaultRpc {
       usdcAddress: USDC,
       readAllowance: async () => this.staleAllowanceRead ?? this.allowance,
       modelPrice: async () => this.price,
+      // HA1: the scripted registry holds hosts with no access rule (public).
+      hostMetadata: async () => this.hostMetadata,
     };
   }
 

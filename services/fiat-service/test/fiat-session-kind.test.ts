@@ -719,7 +719,7 @@ describe('POST /v1/fiat/session with kind', () => {
   });
 
   it('the new refusals come back as 403 refused with their reason, the way HOST_NOT_ALLOWED does', async () => {
-    for (const reason of ['MODEL_NOT_PRICED', 'MODEL_KIND_MISMATCH', 'CONCURRENT_CAP_EXCEEDED'] as const) {
+    for (const reason of ['MODEL_NOT_PRICED', 'MODEL_KIND_MISMATCH', 'CONCURRENT_CAP_EXCEEDED', 'HOST_PRIVATE'] as const) {
       stub({ status: 'refused', reason });
       const res = await post({ ...GOOD, kind: 'training' });
       expect(res.status).toBe(403);

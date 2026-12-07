@@ -6,6 +6,7 @@
 import { join } from 'node:path';
 import { sessionShapeFor } from './escrow';
 import { FiatCredentials } from './fiat-credentials';
+import { decideHostAccess } from './host-access';
 import {
   CREATE_APPEND_BY_MS,
   CREATE_DEADLINE_MS,
@@ -92,6 +93,10 @@ export interface FiatChain {
   /** Registry price for (host, model); 0n = not advertised, throw = unreadable.
    *  Optional so a chain fake without it behaves exactly as before. */
   modelPrice?(host: string, modelId: string): Promise<bigint>;
+  /** HA1 — the host's registry metadata (it may carry the host's own access
+   *  rule, host-access.ts); throw = unreadable. Optional so a chain fake
+   *  without it behaves exactly as before. */
+  hostMetadata?(host: string): Promise<string>;
 }
 
 export interface FiatSessionDeps {
@@ -284,6 +289,30 @@ export async function openFiatSession(
     if (!preview.allow) {
       await freeKey();
       return { status: 'refused', reason: preview.reason };
+    }
+
+    // HA1 — the host's OWN access rule, BEFORE the hold and before any chain
+    // write. A host may state in its registry entry that it is private and
+    // which accounts may use it; anyone else is refused here, at no cost to
+    // them. A failed READ is chain_error (it may succeed on retry) and never
+    // an open: an unreadable registry admits nobody. Not pinned: the rule is
+    // the host's to change at any time, and a session already open is the
+    // host's own business.
+    if (deps.chain.hostMetadata) {
+      let metadata: string;
+      try {
+        const read = deps.chain.hostMetadata(request.host);
+        metadata = deps.outbox
+          ? await deps.outbox.timed(read, 'host access read', arrival + CREATE_APPEND_BY_MS)
+          : await read;
+      } catch (e) {
+        await freeKey();
+        return { status: 'chain_error', message: e instanceof Error ? e.message : String(e) };
+      }
+      if (!decideHostAccess(metadata, userId).allow) {
+        await freeKey();
+        return { status: 'refused', reason: 'HOST_PRIVATE' };
+      }
     }
 
     // The unpriced-model check, BEFORE the hold and before any chain write. A
@@ -491,6 +520,7 @@ function buildBackend(): Promise<{ deps: FiatSessionDeps; service: FiatSessionSe
         usdcAddress: vault.usdcAddress,
         readAllowance: vault.readAllowance,
         modelPrice: vault.modelPrice,
+        hostMetadata: vault.hostMetadata,
       }),
       signAuth: signSessionAuthorisation,
       attempts: new AttemptsBucket(config.maxOpensPerMinute),

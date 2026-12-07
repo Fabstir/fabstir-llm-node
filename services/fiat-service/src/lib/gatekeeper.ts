@@ -126,6 +126,11 @@ export type GateRefusal =
    *  Carried on the same refusal channel so clients see ONE shape and can
    *  tell it from a chain_error, which they are right to retry. */
   | 'MODEL_NOT_PRICED'
+  /** HA1: decided by the session service, not here — the host's own registry
+   *  entry says it is private and this user is not one of its listed accounts
+   *  (or its rule cannot be read, which admits nobody). Refused before any
+   *  hold or chain write, like MODEL_NOT_PRICED. */
+  | 'HOST_PRIVATE'
   /** FT1 D10: the kind and the model id disagree (either direction). */
   | 'MODEL_KIND_MISMATCH'
   /** FT1 D11: the user already has the allowed number of live training holds. */
