@@ -154,6 +154,7 @@ const CAP_ENV_NAME: Record<SessionKind, string> = {
   standard: 'FIAT_MAX_SESSION_DEPOSIT_MICRO',
   training: 'FIAT_TRAINING_MAX_SESSION_DEPOSIT_MICRO (enabled by FIAT_TRAINING_MODEL_IDS)',
   passes: 'FIAT_PASSES_MAX_SESSION_DEPOSIT_MICRO (enabled by FIAT_PASSES_MODEL_IDS)',
+  chat: 'FIAT_MAX_SESSION_DEPOSIT_MICRO (chat uses the standard cap)',
 };
 
 /**

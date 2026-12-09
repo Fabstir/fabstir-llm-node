@@ -18,9 +18,17 @@
 //!
 //! In memory only: after a restart the node no longer knows which sessions it
 //! settled, and the client's own chain read covers that.
+//!
+//! Turns in flight (node 8.74.0, plan CT1 D8): the same registry counts, per
+//! job, the work a socket loop is running inline (a chat turn, a tool-calling
+//! turn, an image generation). The settled map and the counts are ONE state
+//! behind ONE lock, so a frame either finds the job settled at its gate or is
+//! counted before the decision; a completion waits for the counts to fall to
+//! zero (bounded) before its final proof, so a reply in progress is billed.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
@@ -40,9 +48,70 @@ pub mod reason {
 /// registry instead.
 const CHANNEL_CAPACITY: usize = 256;
 
+/// How often a completion looks again at a job's turns in flight.
+pub const TURN_POLL: Duration = Duration::from_millis(250);
+/// How long a completion waits for its job's turns in flight by default
+/// (`SESSION_SETTLE_TURN_WAIT_SECS`).
+pub const TURN_WAIT_DEFAULT_SECS: u64 = 900;
+
+/// `SESSION_SETTLE_TURN_WAIT_SECS`, or the default when unset or not a number.
+pub fn turn_wait_from_env() -> Duration {
+    turn_wait_from(std::env::var("SESSION_SETTLE_TURN_WAIT_SECS").ok().as_deref())
+}
+
+/// The bound from a raw setting (testable without the environment).
+pub fn turn_wait_from(raw: Option<&str>) -> Duration {
+    Duration::from_secs(
+        raw.and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(TURN_WAIT_DEFAULT_SECS),
+    )
+}
+
+/// The registry's one state: why each settled job was settled, and how many
+/// turns are in flight per job. Never two locks (plan CT1 D8).
+#[derive(Default)]
+struct State {
+    jobs: HashMap<u64, &'static str>,
+    turns: HashMap<u64, u32>,
+}
+
+fn lock(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 pub struct SettledSessions {
-    jobs: Mutex<HashMap<u64, &'static str>>,
+    state: Arc<Mutex<State>>,
     tx: broadcast::Sender<(u64, &'static str)>,
+}
+
+/// One turn in flight on a job. Dropping it, on any path (a panic or an
+/// aborted task included), ends it.
+#[must_use = "a turn is in flight only while its guard lives"]
+pub struct TurnInFlight {
+    state: Arc<Mutex<State>>,
+    job_id: u64,
+}
+
+impl TurnInFlight {
+    pub fn job_id(&self) -> u64 {
+        self.job_id
+    }
+}
+
+impl Drop for TurnInFlight {
+    fn drop(&mut self) {
+        let mut state = lock(&self.state);
+        let left = match state.turns.get_mut(&self.job_id) {
+            Some(count) => {
+                *count = count.saturating_sub(1);
+                *count
+            }
+            None => 0,
+        };
+        if left == 0 {
+            state.turns.remove(&self.job_id);
+        }
+    }
 }
 
 impl Default for SettledSessions {
@@ -55,7 +124,7 @@ impl SettledSessions {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(CHANNEL_CAPACITY);
         Self {
-            jobs: Mutex::new(HashMap::new()),
+            state: Arc::new(Mutex::new(State::default())),
             tx,
         }
     }
@@ -64,11 +133,11 @@ impl SettledSessions {
     /// kept; only the first announcement is broadcast.
     pub fn announce(&self, job_id: u64, why: &'static str) {
         let first = {
-            let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
-            if jobs.contains_key(&job_id) {
+            let mut state = lock(&self.state);
+            if state.jobs.contains_key(&job_id) {
                 false
             } else {
-                jobs.insert(job_id, why);
+                state.jobs.insert(job_id, why);
                 true
             }
         };
@@ -84,16 +153,73 @@ impl SettledSessions {
 
     /// Why `job_id` was settled, if the node has settled it.
     pub fn reason_for(&self, job_id: u64) -> Option<&'static str> {
-        self.jobs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&job_id)
-            .copied()
+        lock(&self.state).jobs.get(&job_id).copied()
+    }
+
+    /// A turn starts on `job_id` (plan CT1 D8). If the node has settled the job,
+    /// the reason, and nothing is counted: the caller refuses the frame with
+    /// `SESSION_SETTLED`. Otherwise the turn is counted, in the same step,
+    /// until its guard is dropped.
+    pub fn enter_turn(&self, job_id: u64) -> Result<TurnInFlight, &'static str> {
+        {
+            let mut state = lock(&self.state);
+            if let Some(why) = state.jobs.get(&job_id) {
+                return Err(*why);
+            }
+            *state.turns.entry(job_id).or_insert(0) += 1;
+        }
+        Ok(TurnInFlight {
+            state: self.state.clone(),
+            job_id,
+        })
+    }
+
+    /// Turns in flight on `job_id` now.
+    pub fn turns_in_flight(&self, job_id: u64) -> u32 {
+        lock(&self.state).turns.get(&job_id).copied().unwrap_or(0)
+    }
+
+    /// How many jobs have an entry in the turn counts (an entry at zero is
+    /// removed, so this is the jobs with a turn in flight).
+    pub fn jobs_with_turns(&self) -> usize {
+        lock(&self.state).turns.len()
+    }
+
+    /// Wait until `job_id` has no turn in flight, at most `bound`. `true`: none
+    /// is left. A poll, as the wait for a proof submission is: no wake-up to lose.
+    pub async fn turns_done(&self, job_id: u64, bound: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + bound;
+        loop {
+            if self.turns_in_flight(job_id) == 0 {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            tokio::time::sleep(TURN_POLL.min(deadline - now)).await;
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<(u64, &'static str)> {
         self.tx.subscribe()
     }
+}
+
+/// Does an encrypted frame with this `action` count as a turn in flight (plan
+/// CT1 D9)? Read from the decrypted `action` ALONE (a frame with no action runs
+/// as a chat turn whatever its `type` says). Every action that starts work and
+/// that the socket loop runs inline, completing nothing itself: no action (a
+/// chat or tool-calling turn), `image_generation`, and any action the loop does
+/// not route, which falls through to the chat turn. NOT a training run or an
+/// LTX clip: each holds its loop iteration for the whole run and owns its own
+/// completion (a training run completes its session from inside that
+/// iteration, so a turn counted for it would wait on itself). NOT the frames
+/// that start no work or are refused by their own gate (a transcode, its
+/// result fetch, the cancels).
+pub fn encrypted_action_is_turn(action: Option<&str>) -> bool {
+    refused_when_settled("encrypted_message", action)
+        && !matches!(action, Some("train") | Some("ltx_generate"))
 }
 
 /// The job a request bills: its own `job_id`, else its session id (the SDK

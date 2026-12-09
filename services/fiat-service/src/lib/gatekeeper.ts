@@ -9,11 +9,13 @@
  *  chat + render shape (an absent `kind` on the wire); `training` is a
  *  fine-tuning run, which lives hours and posts a proof per slice; `passes` is
  *  a Long VFX Passes render (D21: up to 361 frames on a 4-hour session kept
- *  alive by proofs). The SERVICE owns the on-chain shape per kind (escrow.ts)
- *  and the caps per kind (here): the vault fronts the money, so a browser
- *  chooses neither. */
-export type SessionKind = 'standard' | 'training' | 'passes';
-export const SESSION_KINDS: readonly SessionKind[] = ['standard', 'training', 'passes'];
+ *  alive by proofs); `chat` is a card chat (CT1: the same 4-hour shape, so a
+ *  conversation is not ended at the hour, with the STANDARD caps and daily
+ *  window, so a user's limits do not move with the kind). The SERVICE owns the
+ *  on-chain shape per kind (escrow.ts) and the caps per kind (here): the vault
+ *  fronts the money, so a browser chooses neither. */
+export type SessionKind = 'standard' | 'training' | 'passes' | 'chat';
+export const SESSION_KINDS: readonly SessionKind[] = ['standard', 'training', 'passes', 'chat'];
 
 export interface KindCaps {
   maxDepositPerSessionMicro: bigint;
@@ -34,7 +36,9 @@ export interface GatekeeperConfig {
    *  absent here falls back to them, so an unconfigured kind is never LOOSER
    *  than standard. Training's daily window is its own budget; `passes`
    *  spend counts in the STANDARD window (the ledger's `windowKind`), so its
-   *  daily figure is the standard one (D21). */
+   *  daily figure is the standard one (D21). `chat` has NO entry by rule
+   *  (CT1 D3): it opens under the standard caps and counts in the standard
+   *  window, so it can never be a second budget. */
   perKind?: Partial<Record<Exclude<SessionKind, 'standard'>, KindCaps>>;
   /** FT1 D10 — the registered TRAINING model ids, compared lowercased. The
    *  binding is symmetric: `kind: "training"` needs one of these, and one of
@@ -64,9 +68,10 @@ export function capsFor(config: GatekeeperConfig, kind: SessionKind | undefined)
   );
 }
 
-/** A kind is ENABLED when something can actually open it: `standard` always;
- *  `training` only once a training model id is configured (D10); `passes`
- *  only once a passes model id is (D21). Everything sized against "the
+/** A kind is ENABLED when something can actually open it: `standard` and
+ *  `chat` always (chat raises no cap, so it has no model list to protect,
+ *  CT1 D4); `training` only once a training model id is configured (D10);
+ *  `passes` only once a passes model id is (D21). Everything sized against "the
  *  largest cap" ranges over enabled kinds only, so a deployment with a kind
  *  disabled keeps today's float and alarm floor (D5). */
 export function isKindEnabled(config: GatekeeperConfig, kind: SessionKind): boolean {
@@ -271,6 +276,7 @@ export function gatekeeperConfigFromEnv(): GatekeeperConfig {
 export function describeGatekeeperConfig(config: GatekeeperConfig): string {
   const t = capsFor(config, 'training');
   const p = capsFor(config, 'passes');
+  const c = capsFor(config, 'chat');
   return (
     `gatekeeper: hosts=${config.allowedHosts.length} ` +
     `standard session=${config.maxDepositPerSessionMicro} day=${config.maxDailySpendMicro} ` +
@@ -280,6 +286,7 @@ export function describeGatekeeperConfig(config: GatekeeperConfig): string {
     `concurrent=${config.maxConcurrentTraining ?? 1} ids=[${(config.trainingModelIds ?? []).join(',')}] ` +
     `passes ${isKindEnabled(config, 'passes') ? 'ENABLED' : 'disabled (no FIAT_PASSES_MODEL_IDS)'} ` +
     `session=${p.maxDepositPerSessionMicro} day=${p.maxDailySpendMicro} (standard window) ` +
-    `ids=[${(config.passesModelIds ?? []).join(',')}]`
+    `ids=[${(config.passesModelIds ?? []).join(',')}] ` +
+    `chat ENABLED session=${c.maxDepositPerSessionMicro} day=${c.maxDailySpendMicro} (standard caps and window)`
   );
 }

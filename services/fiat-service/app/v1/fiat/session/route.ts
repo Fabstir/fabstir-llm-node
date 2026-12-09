@@ -14,6 +14,11 @@ import { isAddress } from 'ethers';
 import { getFiatSessionService } from '../../../../src/lib/fiat-session-service';
 
 const MODEL_ID_RE = /^0x[0-9a-fA-F]{64}$/;
+
+/** The kinds a client may NAME on the wire (`standard` is named by absence). */
+function isNamedKind(kind: unknown): kind is 'training' | 'passes' | 'chat' {
+  return kind === 'training' || kind === 'passes' || kind === 'chat';
+}
 const DIGITS_RE = /^\d+$/;
 
 export async function POST(req: Request): Promise<Response> {
@@ -32,11 +37,12 @@ export async function POST(req: Request): Promise<Response> {
   const { host, modelId, depositMicro, clientAddress, kind } = body ?? {};
   // `kind` selects the SERVICE-OWNED on-chain session shape and the per-kind
   // caps (a training run or a Long VFX Passes render lives hours: 14400 / 1000
-  // / 3600). Only the literals 'training' and 'passes' (D21) are accepted;
-  // absent = standard, today's chat/render shape. A browser never sends raw
-  // numbers: the vault is the one fronting the money.
-  if (kind !== undefined && kind !== null && kind !== 'training' && kind !== 'passes') {
-    return Response.json({ error: "kind must be 'training' or 'passes' when present" }, { status: 400 });
+  // / 3600), and so does a card chat (CT1: `chat`, the same shape under the
+  // standard caps). Only the literals 'training', 'passes' (D21) and 'chat'
+  // are accepted; absent = standard, today's one-hour chat/render shape. A
+  // browser never sends raw numbers: the vault is the one fronting the money.
+  if (kind !== undefined && kind !== null && !isNamedKind(kind)) {
+    return Response.json({ error: "kind must be 'training', 'passes' or 'chat' when present" }, { status: 400 });
   }
   // FC2.8: the retry key travels as a header (Stripe's convention) or in the
   // body, whichever suits the caller. Bounded so a key cannot be used as a
@@ -85,7 +91,9 @@ export async function POST(req: Request): Promise<Response> {
       depositMicro: BigInt(depositMicro),
       clientAddress,
       ...(idempotencyKey ? { idempotencyKey } : {}),
-      ...(kind === 'training' || kind === 'passes' ? { kind } : {}),
+      // The SAME test as the refusal above: one narrowing, so a kind accepted
+      // there can never be dropped here (CT1).
+      ...(isNamedKind(kind) ? { kind } : {}),
     });
     switch (outcome.status) {
       case 'ok':

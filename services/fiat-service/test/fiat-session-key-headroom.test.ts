@@ -128,7 +128,7 @@ describe('GET /v1/fiat/headroom', () => {
     });
     const bad = await headroom(get('http://svc/v1/fiat/headroom?kind=video', h.token));
     expect(bad.status).toBe(400);
-    expect(await bad.json()).toEqual({ error: "kind must be 'standard', 'training' or 'passes' when present" });
+    expect(await bad.json()).toEqual({ error: "kind must be 'standard', 'training', 'passes' or 'chat' when present" });
   });
 
   it('the payerId is stable for one user across credentials, opaque, and different between users', async () => {

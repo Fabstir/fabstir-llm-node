@@ -99,6 +99,7 @@ export interface HarnessOptions {
   reclaimAfterMs?: number;
   trainingReclaimAfterMs?: number;
   passesReclaimAfterMs?: number;
+  chatReclaimAfterMs?: number;
   tickTimeoutMs?: number;
   solvency?: { holdings(): Promise<bigint> };
   /** Skip the boot nonce check (most tests start with latest = pending). */
@@ -158,6 +159,7 @@ export async function makeHarness(opts: HarnessOptions = {}): Promise<Harness> {
     reclaimAfterMsByKind: {
       training: opts.trainingReclaimAfterMs ?? 6 * 60 * 60 * 1000,
       passes: opts.passesReclaimAfterMs ?? 6 * 60 * 60 * 1000,
+      chat: opts.chatReclaimAfterMs ?? 6 * 60 * 60 * 1000,
     },
   };
   const listener = startSettlementListener({

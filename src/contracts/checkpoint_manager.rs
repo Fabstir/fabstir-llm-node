@@ -1801,6 +1801,10 @@ impl CheckpointManager {
         why: &'static str,
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.settled_sessions.announce(job_id, why);
+        // CT1 D10: no new work is accepted from here; a turn already running
+        // inline (a reply, an image) is let finish and be counted first, so
+        // the final proof below bills it.
+        self.wait_for_turns(job_id).await;
         let latch = self.completion_guard.acquire(job_id).await;
         if self.completion_guard.is_settled(job_id).await {
             info!(
@@ -1814,6 +1818,42 @@ impl CheckpointManager {
             return Ok(());
         }
         self.complete_session_job_latched(job_id, latch).await
+    }
+
+    /// CT1 D10: wait, bounded by `SESSION_SETTLE_TURN_WAIT_SECS` (900), until
+    /// the job has no turn in flight. Nothing when the job's completion is
+    /// already confirmed in this process (`is_job_settled`; never `reason_for`,
+    /// which the caller's `announce` has just set). Past the bound the
+    /// completion goes on, as before 8.74.0, and says so.
+    pub(crate) async fn wait_for_turns(&self, job_id: u64) {
+        if self.completion_guard.is_settled(job_id).await {
+            return;
+        }
+        let running = self.settled_sessions.turns_in_flight(job_id);
+        if running == 0 {
+            return;
+        }
+        let bound = crate::api::session_settled::turn_wait_from_env();
+        info!(
+            "[CT1] job {}: {} turn(s) in flight; settling once they end (at most {}s)",
+            job_id,
+            running,
+            bound.as_secs()
+        );
+        let started = std::time::Instant::now();
+        if self.settled_sessions.turns_done(job_id, bound).await {
+            info!(
+                "[CT1] job {}: turn(s) ended after {:.1}s; settling",
+                job_id,
+                started.elapsed().as_secs_f32()
+            );
+        } else {
+            warn!(
+                "[CT1] job {}: turn(s) still in flight after {}s; settling anyway (what they count from now is not billed)",
+                job_id,
+                bound.as_secs()
+            );
+        }
     }
 
     /// Whether job `job_id` is known settled in this process (a confirmed
@@ -3592,6 +3632,65 @@ mod tests {
                 )
                 .await;
         }
+    }
+
+    /// CT1 D10, with a real manager: tokens counted while the completion waits
+    /// for a turn in flight are in the tracker when the wait returns, and the
+    /// manager waits on the registry it was handed (the server's).
+    #[tokio::test]
+    async fn ct1_the_completion_waits_for_a_turn_in_flight_before_its_final_proof() {
+        let registry = Arc::new(crate::api::session_settled::SettledSessions::new());
+        let cm = Arc::new(d23_manager().await.with_settled_sessions(registry.clone()));
+        assert!(Arc::ptr_eq(cm.settled_sessions(), &registry));
+        d23_track(&cm, 91, Some("91n"), 1_000, 1_000).await;
+        let turn = registry.enter_turn(91).expect("not settled yet");
+        let writer = cm.clone();
+        tokio::spawn(async move {
+            // The reply goes on after the decision, then ends.
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            writer
+                .job_trackers
+                .write()
+                .await
+                .get_mut(&91)
+                .unwrap()
+                .tokens_generated += 250;
+            drop(turn);
+        });
+        registry.announce(91, crate::api::session_settled::reason::EXPIRED);
+        let started = std::time::Instant::now();
+        cm.wait_for_turns(91).await;
+        assert!(started.elapsed() >= Duration::from_millis(500));
+        assert_eq!(
+            cm.job_trackers.read().await.get(&91).unwrap().tokens_generated,
+            1_250,
+            "the reply's tail must be counted before the final proof is taken"
+        );
+        // The decision is made: a new turn is refused with its reason.
+        assert_eq!(registry.enter_turn(91).err(), Some("expired"));
+    }
+
+    /// CT1 D10: a job whose completion is already confirmed here does not wait.
+    #[tokio::test]
+    async fn ct1_a_job_already_settled_here_does_not_wait() {
+        let registry = Arc::new(crate::api::session_settled::SettledSessions::new());
+        let cm = d23_manager().await.with_settled_sessions(registry.clone());
+        let _turn = registry.enter_turn(92).unwrap();
+        cm.completion_guard.mark_settled(92).await;
+        tokio::time::timeout(Duration::from_secs(2), cm.wait_for_turns(92))
+            .await
+            .expect("a settled job must not wait for its turns");
+    }
+
+    /// CT1 D10: a job with no turn in flight does not wait. A liveness check
+    /// (it also passes with the wait removed); the two tests above are the ones
+    /// that fail without it.
+    #[tokio::test]
+    async fn ct1_a_job_with_no_turn_does_not_wait() {
+        let cm = d23_manager().await;
+        tokio::time::timeout(Duration::from_millis(100), cm.wait_for_turns(93))
+            .await
+            .expect("no turn, no wait");
     }
 
     #[tokio::test]

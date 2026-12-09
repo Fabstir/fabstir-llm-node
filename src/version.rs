@@ -3,25 +3,31 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.73.0-uk-web-search-mojeek-2026-12-06";
+pub const VERSION: &str = "v8.74.0-settles-after-reply-2026-12-07";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.73.0";
+pub const VERSION_NUMBER: &str = "8.74.0";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
 
 /// Minor version number
-pub const VERSION_MINOR: u32 = 73;
+pub const VERSION_MINOR: u32 = 74;
 
 /// Patch version number
 pub const VERSION_PATCH: u32 = 0;
 
 /// Build date
-pub const BUILD_DATE: &str = "2026-12-06";
+pub const BUILD_DATE: &str = "2026-12-07";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.74.0 (CT1): a session is never settled under a reply. When the node decides to settle a session (any
+    // reason, the expiry sweep included), it refuses new work at once, then waits for work already running inline
+    // on the session (a chat or tool-calling turn, an image generation) to end and be counted, at most
+    // SESSION_SETTLE_TURN_WAIT_SECS (900), and only then takes the final proof. The reply runs to its end and is
+    // billed; session_settled follows it. Training runs and LTX clips keep their own completion.
+    "settles-after-reply",
     // v8.73.0: web search on a regional (UK) host through the in-region provider alone: SEARCH_PROVIDER=mojeek
     // makes Mojeek (own index, own servers in the UK) the ONLY provider, with no fallback and no shared result
     // cache; a uk node starts with web search on only in that configuration and with CONTENT_FETCH_ENABLED=false.
@@ -913,6 +919,8 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.74.0 - settles after the reply (Dec 2026); additive, no wire change
+    "v8.74.0: additive, no wire change. A session the node settles while a reply (or an image generation) is being written is settled after that reply has ended and been counted, at most SESSION_SETTLE_TURN_WAIT_SECS (default 900) later; before, the reply ran on but its tail after the final proof was never billed. New prompts on the session are still refused from the moment of the decision. Feature marker settles-after-reply.",
     // v8.73.0 - web search in region through Mojeek (Dec 2026); additive, nothing changes unless configured
     "v8.73.0: additive. New provider setting SEARCH_PROVIDER=mojeek with MOJEEK_API_KEY: the node then searches through Mojeek ALONE (no Brave, Bing or DuckDuckGo fallback; no cross-user result cache). A node with FABSTIR_REGION=uk still refuses to start with web search on, EXCEPT with SEARCH_PROVIDER=mojeek, MOJEEK_API_KEY set and CONTENT_FETCH_ENABLED=false (result pages are not fetched in a region; the model gets Mojeek's snippets). New on /v1/version: capabilities.webSearch (bool) and capabilities.webSearchInRegion (true only on a regional node whose search is the in-region one); feature marker web-search-in-region. With no setting changed, every host behaves as on 8.72.0.",
     // v8.72.0 - a cancelled turn bills what was sent; the client-held mark (Dec 2026); additive on the wire
@@ -1573,6 +1581,8 @@ mod tests {
         assert!(FEATURES.contains(&"compaction-limit-on-frame"));
         // v8.73.0
         assert!(FEATURES.contains(&"web-search-in-region"));
+        // v8.74.0 (CT1)
+        assert!(FEATURES.contains(&"settles-after-reply"));
         // v8.72.0
         assert!(FEATURES.contains(&"cancelled-turn-bills-sent"));
         assert!(FEATURES.contains(&"client-held-conversation-mark"));
@@ -1836,15 +1846,15 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.73.0"));
-        assert!(version.contains("2026-12-06"));
+        assert!(version.contains("8.74.0"));
+        assert!(version.contains("2026-12-07"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.73.0-uk-web-search-mojeek-2026-12-06");
-        assert_eq!(VERSION_NUMBER, "8.73.0");
-        assert_eq!(BUILD_DATE, "2026-12-06");
+        assert_eq!(VERSION, "v8.74.0-settles-after-reply-2026-12-07");
+        assert_eq!(VERSION_NUMBER, "8.74.0");
+        assert_eq!(BUILD_DATE, "2026-12-07");
     }
 
     #[test]

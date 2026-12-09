@@ -2189,9 +2189,9 @@ export class CreditsLedger {
   }
 }
 
-/** D21 — the daily window a kind's spend counts in: `passes` shares the
- *  standard one (it is not a second daily budget); every other kind has its
- *  own. */
-function windowKind(kind: SessionKind): SessionKind {
-  return kind === 'passes' ? 'standard' : kind;
+/** D21 — the daily window a kind's spend counts in: `passes` and (CT1 D3)
+ *  `chat` share the standard one (neither is a second daily budget);
+ *  `training` has its own. */
+export function windowKind(kind: SessionKind): SessionKind {
+  return kind === 'passes' || kind === 'chat' ? 'standard' : kind;
 }

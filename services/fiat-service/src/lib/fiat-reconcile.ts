@@ -11,7 +11,7 @@ import { ESCROW_INTERFACE } from './escrow';
 import type { CreditsLedger } from './ledger';
 import { createEntryDeposit } from './fiat-vault';
 import type { IdempotencyStore } from './idempotency';
-import type { SessionKind } from './gatekeeper';
+import { SESSION_KINDS, type SessionKind } from './gatekeeper';
 import { LATE_RECEIPT_WINDOW_MS, type VaultOutbox } from './vault-outbox';
 import { disputeLedgerState, lazyStripeApi, makeStripeReconcileSource } from './stripe';
 import { CARD_CURRENCY, cardCreditsFor, r14Verdict, type CardStamp } from './card-pricing';
@@ -151,11 +151,12 @@ export interface VaultReconcileDeps {
 /** The kind whose reclaim delay is the longest — what an orphan of unknown
  *  kind must wait so the sweep never fires while its session can be live. A
  *  kind absent from `byKind` waits the standard delay (as the sweeper does);
- *  training wins a tie. */
+ *  training wins a tie. Ranges over EVERY kind (CT1 D5), so a kind added
+ *  later cannot be forgotten here. */
 export function longestReclaimKind(standardMs: number, byKind: Partial<Record<SessionKind, number>> = {}): SessionKind {
   const delay = (k: SessionKind) => (k === 'standard' ? standardMs : (byKind[k] ?? standardMs));
   let longest: SessionKind = 'training';
-  for (const k of ['passes', 'standard'] as const) {
+  for (const k of SESSION_KINDS) {
     if (delay(k) > delay(longest)) longest = k;
   }
   return longest;

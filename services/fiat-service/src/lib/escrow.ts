@@ -50,6 +50,15 @@ export const PASSES_SESSION_MAX_DURATION = 14400n;
 export const PASSES_SESSION_PROOF_INTERVAL = 1000n;
 export const PASSES_SESSION_PROOF_TIMEOUT_WINDOW = MAX_PROOF_TIMEOUT_WINDOW;
 
+// CT1 D2 — a card chat takes the same 4-hour shape, BY RULE the training
+// numbers (one 4-hour shape in this service, proven live on this contract),
+// so a conversation is not ended at the hour. The window is the contract
+// maximum: an idle chat cannot be timed out by anyone for an hour of silence,
+// where the standard 300 s would open that after five minutes.
+export const CHAT_SESSION_MAX_DURATION = TRAINING_SESSION_MAX_DURATION;
+export const CHAT_SESSION_PROOF_INTERVAL = TRAINING_SESSION_PROOF_INTERVAL;
+export const CHAT_SESSION_PROOF_TIMEOUT_WINDOW = TRAINING_SESSION_PROOF_TIMEOUT_WINDOW;
+
 export interface SessionShape {
   maxDuration: bigint;
   proofInterval: bigint;
@@ -96,6 +105,13 @@ export function sessionShapeFor(kind: SessionKind = 'standard'): SessionShape {
       maxDuration: PASSES_SESSION_MAX_DURATION,
       proofInterval: PASSES_SESSION_PROOF_INTERVAL,
       proofTimeoutWindow: PASSES_SESSION_PROOF_TIMEOUT_WINDOW,
+    };
+  }
+  if (kind === 'chat') {
+    return {
+      maxDuration: CHAT_SESSION_MAX_DURATION,
+      proofInterval: CHAT_SESSION_PROOF_INTERVAL,
+      proofTimeoutWindow: CHAT_SESSION_PROOF_TIMEOUT_WINDOW,
     };
   }
   return {

@@ -4445,10 +4445,17 @@ async fn simple_inference_handler(
     }
     // 8.63.1: a session the node has settled is refused, as on the WebSocket;
     // a REST caller has no connection to be told on.
+    // CT1 D9: counted as a turn in flight for the length of this call (the
+    // guard is declared outside the gate's block), so a completion decided
+    // meanwhile waits for the reply before its final proof.
+    let mut _turn_in_flight: Option<crate::api::session_settled::TurnInFlight> = None;
     if let Some(jid) =
         crate::api::session_settled::request_job(request.job_id, request.session_id.as_deref())
     {
-        if server.settled_sessions().reason_for(jid).is_some() {
+        let entered = server.settled_sessions().enter_turn(jid);
+        if let Ok(turn) = entered {
+            _turn_in_flight = Some(turn);
+        } else {
             warn!(
                 "[SCI-C] job {}: SESSION_SETTLED, POST /v1/inference refused on a settled session",
                 jid
@@ -6472,6 +6479,12 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                                 // settled. The result fetch and cancels pass.
                                                                 // The job is the core's (`request_job`): the
                                                                 // connection's, else the frame's session id.
+                                                                // CT1 D9: work run inline here is counted as a
+                                                                // turn in flight in the same step as that test,
+                                                                // and the guard lives to the end of this message
+                                                                // (declared here, outside the gate's block), so
+                                                                // a completion decided meanwhile waits for it.
+                                                                let mut _turn_in_flight: Option<crate::api::session_settled::TurnInFlight> = None;
                                                                 if let Some(jid) =
                                                                     crate::api::session_settled::request_job(
                                                                         job_id,
@@ -6487,10 +6500,27 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                                                     v.as_str()
                                                                                 })
                                                                         });
-                                                                    if crate::api::session_settled::refused_when_settled(
+                                                                    let refusable = crate::api::session_settled::refused_when_settled(
                                                                         "encrypted_message",
                                                                         named,
-                                                                    ) && settled.reason_for(jid).is_some()
+                                                                    );
+                                                                    // CT1 D9: whether this frame is a turn is read from its
+                                                                    // `action` alone: a frame with no action runs as a chat
+                                                                    // turn below, whatever its `type` says.
+                                                                    let refused = if crate::api::session_settled::encrypted_action_is_turn(frame_action) {
+                                                                        match settled.enter_turn(jid) {
+                                                                            Ok(turn) => {
+                                                                                _turn_in_flight = Some(turn);
+                                                                                false
+                                                                            }
+                                                                            Err(_) => refusable,
+                                                                        }
+                                                                    } else {
+                                                                        // A training run or an LTX clip (its own latch owns its
+                                                                        // completion), or a frame that starts no work.
+                                                                        refusable && settled.reason_for(jid).is_some()
+                                                                    };
+                                                                    if refused
                                                                     {
                                                                         send_session_settled_refusal(
                                                                             &mut ws_sender,
@@ -8369,8 +8399,15 @@ receiver.settle().await;
                             request_value.get("session_id").and_then(|v| v.as_str()),
                         )
                         .or(job_id);
+                        // CT1 D9: the turn is counted in the same step as the settled test, and
+                        // the guard lives to the end of this message (declared outside the gate's
+                        // block), so a completion decided meanwhile waits for the reply.
+                        let mut _turn_in_flight: Option<crate::api::session_settled::TurnInFlight> = None;
                         if let Some(jid) = billed_job {
-                            if settled.reason_for(jid).is_some() {
+                            let entered = settled.enter_turn(jid);
+                            if let Ok(turn) = entered {
+                                _turn_in_flight = Some(turn);
+                            } else {
                                 send_session_settled_refusal(
                                     &mut ws_sender,
                                     session_id.as_deref(),

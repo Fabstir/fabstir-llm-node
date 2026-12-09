@@ -605,7 +605,7 @@ export function msEnv(name: string, fallback: number): number {
 
 /** The production reclaim delays, parsed and validated (FT1 D3). Pure apart
  *  from the env read, so the wrapper's order can be tested without a backend. */
-export function productionReclaimDelays(): { standard: number; training: number; passes: number } {
+export function productionReclaimDelays(): { standard: number; training: number; passes: number; chat: number } {
   // Standard: must exceed the contract's session lifetime or the estimate
   // fails; default 2h against the 1h standard maxDuration.
   const standard = msEnv('FIAT_RECLAIM_AFTER_MS', 2 * 60 * 60 * 1000);
@@ -614,8 +614,11 @@ export function productionReclaimDelays(): { standard: number; training: number;
   const training = msEnv('FIAT_TRAINING_RECLAIM_AFTER_MS', 6 * 60 * 60 * 1000);
   // Passes (D21): the same 4h + 1h shape as training, so the same 6h default.
   const passes = msEnv('FIAT_PASSES_RECLAIM_AFTER_MS', 6 * 60 * 60 * 1000);
-  validateReclaimDelays({ standard, byKind: { training, passes } });
-  return { standard, training, passes };
+  // Chat (CT1 D5): the same 4h + 1h shape, so the same 6h default. Left out,
+  // a live four-hour chat would be timed out on the standard delay.
+  const chat = msEnv('FIAT_CHAT_RECLAIM_AFTER_MS', 6 * 60 * 60 * 1000);
+  validateReclaimDelays({ standard, byKind: { training, passes, chat } });
+  return { standard, training, passes, chat };
 }
 
 /** The listener's reclaim options from the production delays: every
@@ -625,8 +628,8 @@ export function productionReclaimOptions(): {
   reclaimAfterMs: number;
   reclaimAfterMsByKind: Partial<Record<SessionKind, number>>;
 } {
-  const { standard, training, passes } = productionReclaimDelays();
-  return { reclaimAfterMs: standard, reclaimAfterMsByKind: { training, passes } };
+  const { standard, training, passes, chat } = productionReclaimDelays();
+  return { reclaimAfterMs: standard, reclaimAfterMsByKind: { training, passes, chat } };
 }
 
 /** The spendable-balance alarm floor: the largest ENABLED kind's session cap
@@ -684,7 +687,8 @@ export async function startProductionSettlementListener(): Promise<SettlementLis
   // default) is distinguishable from a set one.
   console.log(
     `[fiat-settlement] reclaim delays: standard ${reclaimOptions.reclaimAfterMs} ms, ` +
-      `training ${reclaimOptions.reclaimAfterMsByKind.training} ms, passes ${reclaimOptions.reclaimAfterMsByKind.passes} ms` +
+      `training ${reclaimOptions.reclaimAfterMsByKind.training} ms, passes ${reclaimOptions.reclaimAfterMsByKind.passes} ms, ` +
+      `chat ${reclaimOptions.reclaimAfterMsByKind.chat} ms` +
       ` (reclaim ${process.env.FIAT_RECLAIM_STRANDED === '1' ? 'ON' : 'OFF'})`
   );
   console.log('[fiat-settlement] listener started');

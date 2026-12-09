@@ -580,6 +580,7 @@ describe('the production wrapper (D3, D5)', () => {
     'FIAT_VAULT_ALLOWANCE_FLOAT_MICRO',
     'FIAT_PASSES_RECLAIM_AFTER_MS',
     'FIAT_PASSES_MODEL_IDS',
+    'FIAT_CHAT_RECLAIM_AFTER_MS',
   ];
   afterEach(() => {
     for (const k of ENV) delete process.env[k];
@@ -594,7 +595,8 @@ describe('the production wrapper (D3, D5)', () => {
     expect(msEnv('FIAT_RECLAIM_AFTER_MS', 7_200_000)).toBe(7_200_000);
     process.env.FIAT_TRAINING_RECLAIM_AFTER_MS = '';
     process.env.FIAT_PASSES_RECLAIM_AFTER_MS = '';
-    expect(productionReclaimDelays()).toEqual({ standard: 7_200_000, training: 21_600_000, passes: 21_600_000 });
+    process.env.FIAT_CHAT_RECLAIM_AFTER_MS = '';
+    expect(productionReclaimDelays()).toEqual({ standard: 7_200_000, training: 21_600_000, passes: 21_600_000, chat: 21_600_000 });
     process.env.FIAT_RECLAIM_AFTER_MS = '10800000';
     expect(productionReclaimDelays().standard).toBe(10_800_000);
   });
@@ -710,10 +712,10 @@ describe('POST /v1/fiat/session with kind', () => {
 
   it('rejects any other kind (no raw shapes, no other names) before the service is touched', async () => {
     const seen = stub(okOutcome);
-    for (const kind of ['video', 'chat', 'standard', 14400, { maxDuration: 14400 }]) {
+    for (const kind of ['video', 'Chat', 'standard', 14400, { maxDuration: 14400 }]) {
       const res = await post({ ...GOOD, kind });
       expect(res.status).toBe(400);
-      expect(await res.json()).toEqual({ error: "kind must be 'training' or 'passes' when present" });
+      expect(await res.json()).toEqual({ error: "kind must be 'training', 'passes' or 'chat' when present" });
     }
     expect(seen).toEqual([]);
   });

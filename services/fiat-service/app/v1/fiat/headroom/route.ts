@@ -3,11 +3,12 @@
 // escrow (INSUFFICIENT_HEADROOM), and gate each open (INSUFFICIENT_BALANCE).
 // `payerId` is the stable opaque payer the helper records per batch.
 // `?kind=training` reports the training budget; `?kind=passes` (D21) the
-// passes per-session cap with the STANDARD daily window it shares; absent =
-// standard.
+// passes per-session cap with the STANDARD daily window it shares; `?kind=chat`
+// (CT1) the standard figures, which chat uses; absent = standard. A 200 for
+// `?kind=chat` is also how a page tells a service that knows the kind.
 import { getFiatDeps } from '../../../../src/lib/fiat-session-service';
 import { fiatPayerId } from '../../../../src/lib/fiat-identity';
-import { capsFor, type SessionKind } from '../../../../src/lib/gatekeeper';
+import { capsFor, SESSION_KINDS, type SessionKind } from '../../../../src/lib/gatekeeper';
 
 export async function GET(req: Request): Promise<Response> {
   const header = req.headers.get('authorization');
@@ -15,10 +16,11 @@ export async function GET(req: Request): Promise<Response> {
     return Response.json({ error: 'missing bearer credential' }, { status: 401 });
   }
   const kindParam = new URL(req.url).searchParams.get('kind');
-  if (kindParam !== null && kindParam !== 'training' && kindParam !== 'standard' && kindParam !== 'passes') {
-    return Response.json({ error: "kind must be 'standard', 'training' or 'passes' when present" }, { status: 400 });
+  const named = SESSION_KINDS.find((k) => k === kindParam);
+  if (kindParam !== null && named === undefined) {
+    return Response.json({ error: "kind must be 'standard', 'training', 'passes' or 'chat' when present" }, { status: 400 });
   }
-  const kind: SessionKind = kindParam === 'training' || kindParam === 'passes' ? kindParam : 'standard';
+  const kind: SessionKind = named ?? 'standard';
   let deps;
   try {
     deps = await getFiatDeps();

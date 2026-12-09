@@ -75,8 +75,16 @@ round trip that cannot succeed. The body therefore carries an optional `kind`:
 |---|---|---|
 | absent | 3600 / 1000 / 300 (the standard proof window is an env knob, max 3600) | `FIAT_MAX_SESSION_DEPOSIT_MICRO`, `FIAT_MAX_DAILY_SPEND_MICRO` |
 | `"training"` | 14400 / 1000 / 3600 (the SDK's wallet-path shape, proven live) | `FIAT_TRAINING_MAX_SESSION_DEPOSIT_MICRO`, `FIAT_TRAINING_MAX_DAILY_SPEND_MICRO` |
+| `"passes"` | 14400 / 1000 / 3600 (a Long VFX Passes render) | `FIAT_PASSES_MAX_SESSION_DEPOSIT_MICRO`; the standard daily figure and window |
+| `"chat"` | 14400 / 1000 / 3600 (a card chat, so a conversation is not ended at the hour) | the standard caps; chat and standard holds count in ONE daily window |
 
-Only the literal `"training"` is accepted; a JSON `null` counts as absent (the route's
+`"chat"` (CT1) needs no model list: it raises no cap, so naming it gains a client only a
+longer lifetime for its own hold. It is refused on a training model id like any other
+non-training kind (`MODEL_KIND_MISMATCH`), and is never `KIND_DISABLED`.
+`GET /v1/fiat/headroom?kind=chat` answers 200 with the standard figures on a service that
+knows the kind (a 400 before), so a client can tell without opening anything.
+
+Only the literals `"training"`, `"passes"` and `"chat"` are accepted; a JSON `null` counts as absent (the route's
 `idempotencyKey` convention); anything else is a 400. The browser names a kind and never
 numbers, because the vault is the one fronting the money. Everything
 else in the body and the whole response are unchanged. The kind is BOUND to the model
@@ -87,8 +95,8 @@ either mismatch is `MODEL_KIND_MISMATCH`, and with the list unset the training k
 every open. Each kind's daily cap is its own budget of GROSS holds over a rolling 24 h (a
 settled hold still counts), one training session may be in flight per user
 (`FIAT_TRAINING_MAX_CONCURRENT`, counted over live holds only), and the stranded-escrow
-reclaimer waits out each kind's own lifetime (`FIAT_TRAINING_RECLAIM_AFTER_MS`, default
-6 h, validated at boot against the contract's proof-silence clock) before sending
+reclaimer waits out each kind's own lifetime (`FIAT_TRAINING_RECLAIM_AFTER_MS`,
+`FIAT_PASSES_RECLAIM_AFTER_MS` and `FIAT_CHAT_RECLAIM_AFTER_MS`, each default 6 h, validated at boot against the contract's proof-silence clock) before sending
 `triggerSessionTimeout` — which is a precondition for card-paid training, since a card
 customer has no wallet to reclaim with. The approve float is exactly
 `FIAT_VAULT_ALLOWANCE_FLOAT_MICRO`; the service refuses to boot when an enabled kind's cap
