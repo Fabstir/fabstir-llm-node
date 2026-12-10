@@ -35,6 +35,12 @@ pub enum ApiError {
     InternalError(String),
     CircuitBreakerOpen,
     Timeout,
+    /// DX1 (plan D6): the session's deposit cannot pay for a REST reply. The
+    /// route answers 402 with the deposit refusal's own body
+    /// (`deposit_guard::rest_body`), not with this type's generic one.
+    DepositExhausted {
+        job_id: u64,
+    },
 }
 
 impl ApiError {
@@ -92,6 +98,18 @@ impl ApiError {
                 None,
             ),
             ApiError::Timeout => ("timeout", "Request timed out".to_string(), None),
+            ApiError::DepositExhausted { job_id } => {
+                let mut details = HashMap::new();
+                details.insert(
+                    "job_id".to_string(),
+                    serde_json::Value::String(job_id.to_string()),
+                );
+                (
+                    "DEPOSIT_EXHAUSTED",
+                    crate::api::deposit_guard::DepositCode::Exhausted.message(),
+                    Some(details),
+                )
+            }
         };
 
         ErrorResponse {
@@ -163,6 +181,7 @@ impl ApiError {
             ApiError::ModelNotFound { .. } => 404,
             ApiError::InternalError(_) => 500,
             ApiError::Timeout => 504,
+            ApiError::DepositExhausted { .. } => 402,
         }
     }
 }
@@ -187,6 +206,9 @@ impl fmt::Display for ApiError {
             ApiError::InternalError(msg) => write!(f, "Internal error: {}", msg),
             ApiError::CircuitBreakerOpen => write!(f, "Circuit breaker is open"),
             ApiError::Timeout => write!(f, "Request timed out"),
+            ApiError::DepositExhausted { job_id } => {
+                write!(f, "Deposit used up for job {}", job_id)
+            }
         }
     }
 }

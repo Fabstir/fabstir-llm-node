@@ -1,5 +1,6 @@
 // Copyright (c) 2025 Fabstir
 // SPDX-License-Identifier: BUSL-1.1
+pub mod deposit_guard;
 pub mod describe_image;
 pub mod embed;
 pub mod errors;

@@ -84,6 +84,24 @@ fn build_encrypted_error(
     build_encrypted_response(&inner, session_key, session_id, message_id)
 }
 
+/// A picture's cost in tokens (billing units x 1000, rounded up), as the
+/// checkpoint manager counts it.
+fn image_tokens(units: f64) -> u64 {
+    (units * 1000.0).ceil() as u64
+}
+
+/// DX1 (plan D6): what a picture will cost, computed from the REQUEST with
+/// the rule that bills it afterwards, so that it can be promised from the
+/// deposit before the sidecar is called. A size that does not read as
+/// `WxH` (validation has already refused those) is priced as the default.
+pub fn requested_image_tokens(size: &str, steps: u32) -> u64 {
+    let (width, height) = size
+        .split_once('x')
+        .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+        .unwrap_or((1024, 1024));
+    image_tokens(calculate_generation_units(width, height, steps, 1.0))
+}
+
 /// Handle an encrypted image generation request.
 ///
 /// Called from `server.rs` after the `encrypted_message` has been decrypted
@@ -192,6 +210,51 @@ pub async fn handle_encrypted_image_generation(
         n: 1,
     };
 
+    // DX1 (plan D6): a picture is counted as one lump after it was made, so
+    // its tokens are promised BEFORE the sidecar is called. The ledger is
+    // opened here if this is the session's first billed work (the socket
+    // loop's gate leaves `image_generation` to this handler). A refusal is a
+    // PLAINTEXT `error` frame: today's SDK shows its message, where this
+    // handler's sealed error shape arrives as "[object Object]".
+    let mut deposit_hold: Option<crate::contracts::checkpoint_manager::Reservation> = None;
+    if let (Some(jid), Some(cm)) = (job_id, server.get_checkpoint_manager().await) {
+        if let Err(refusal) = cm.deposit_gate(jid).await {
+            warn!(
+                "[DX1] job {}: image generation refused at the deposit gate: {:?}",
+                jid, refusal
+            );
+            return crate::api::deposit_guard::gate_refusal_frame(
+                refusal,
+                Some(session_id),
+                message_id,
+                jid,
+            );
+        }
+        match cm
+            .reserve(jid, requested_image_tokens(size_str, steps))
+            .await
+        {
+            crate::contracts::checkpoint_manager::Reserve::Granted(held) => {
+                deposit_hold = Some(held);
+            }
+            // Not granted in full: nothing is generated.
+            crate::contracts::checkpoint_manager::Reserve::UsedUp
+            | crate::contracts::checkpoint_manager::Reserve::Gone => {
+                warn!(
+                    "[DX1] job {}: DEPOSIT_EXHAUSTED, image generation refused before the sidecar ran",
+                    jid
+                );
+                return crate::api::deposit_guard::refusal_frame(
+                    crate::api::deposit_guard::DepositCode::Exhausted,
+                    Some(session_id),
+                    message_id,
+                    jid,
+                );
+            }
+        }
+    }
+
+    // A sidecar failure returns below, which drops the reservation.
     let gen_result = match client.generate(&sidecar_request).await {
         Ok(r) => r,
         Err(e) => {
@@ -223,13 +286,18 @@ pub async fn handle_encrypted_image_generation(
         // Converts billing units to token-equivalents (×1000) so the existing
         // proof interval system works: 0.20 units → 200 tokens
         if let Some(cm) = server.get_checkpoint_manager().await {
-            let image_tokens = (units * 1000.0).ceil() as u64;
+            let image_tokens = image_tokens(units);
             if let Err(e) = cm
                 .track_tokens(jid, image_tokens, Some(session_id.to_string()))
                 .await
             {
                 warn!("Image gen token tracking failed for job {}: {}", jid, e);
             }
+            // DX1 (plan D6, D5): the ACTUAL tokens are counted, so the
+            // promise is given back; and a lump has no turn end of its own,
+            // so if it used up the deposit its tail is claimed now.
+            drop(deposit_hold.take());
+            let _ = cm.claim_tail_if_spent(jid).await;
         }
     }
 

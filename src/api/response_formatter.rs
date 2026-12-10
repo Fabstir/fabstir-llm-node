@@ -198,6 +198,7 @@ mod tests {
             parsed: None,
             message: None,
             receipt: None,
+            deposit_stop: false,
         };
 
         let formatted = formatter.format_streaming_response(response);

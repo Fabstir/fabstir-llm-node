@@ -149,6 +149,7 @@ fn test_streaming_response_with_chain() {
         parsed: None,
         message: None,
         receipt: None,
+        deposit_stop: false,
     };
 
     // Serialize and verify

@@ -7,7 +7,13 @@
 //! request, in two tool-call formats, and drifted between them (traces of 30 Nov 2026).
 //!
 //! The fixture is a real prompt from the shipped 0.9.1 converter (`convertOpenAIMessages`)
-//! for a two-tool-call conversation. Run: cargo test --test chatml_conversation_tests -- --test-threads=1
+//! for a two-tool-call conversation.
+//!
+//! These tests read and set the process-wide `MODEL_CHAT_TEMPLATE` and `DEFAULT_THINKING_MODE`. Each one
+//! takes one lock for its whole body (`chatml_env`), so the suite gives the same result on any number of
+//! test threads and in any order. Before, it was only right on one thread, and one test relied on an
+//! earlier one having set the template.
+#![allow(clippy::await_holding_lock)] // a single-threaded test runtime; the lock IS the point
 use fabstir_llm_node::api::ApiServer;
 use fabstir_llm_node::job_processor::Message;
 use fabstir_llm_node::utils::context::{
@@ -19,15 +25,23 @@ use std::sync::Arc;
 
 const DAEMON_PROMPT: &str = include_str!("fixtures/daemon_chatml_prompt_0.9.1.txt");
 
-fn chatml_env() {
+static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The environment as a ChatML host has it, held until the guard is dropped. A test that needs another
+/// template sets it AFTER taking the guard. A test that panicked while holding it does not block the rest.
+#[must_use = "the environment is this test's only while the guard lives"]
+fn chatml_env() -> std::sync::MutexGuard<'static, ()> {
+    let guard = ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     std::env::set_var("MODEL_CHAT_TEMPLATE", "chatml");
     std::env::remove_var("DEFAULT_THINKING_MODE");
+    guard
 }
 
 // ---- the parser -------------------------------------------------------------------
 
 #[test]
 fn the_daemons_prompt_parses_into_its_six_messages_with_roles() {
+    let _env = chatml_env();
     let m = parse_chatml_conversation(DAEMON_PROMPT).expect("a whole ChatML conversation");
     let roles: Vec<&str> = m.iter().map(|(r, _)| r.as_str()).collect();
     assert_eq!(
@@ -52,45 +66,53 @@ fn the_daemons_prompt_parses_into_its_six_messages_with_roles() {
 
 #[test]
 fn a_ui_transcript_is_not_a_chatml_conversation() {
+    let _env = chatml_env();
     assert!(parse_chatml_conversation("User: hi\n\nAssistant: hello\n\nUser: and now?").is_none());
 }
 
 #[test]
 fn a_message_that_only_quotes_a_marker_is_not_a_conversation() {
+    let _env = chatml_env();
     assert!(parse_chatml_conversation("What does <|im_start|>user mean in ChatML?").is_none());
 }
 
 #[test]
 fn text_after_the_open_assistant_turn_is_refused() {
+    let _env = chatml_env();
     let p = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nsneaked in";
     assert!(parse_chatml_conversation(p).is_none());
 }
 
 #[test]
 fn a_conversation_without_the_open_assistant_turn_is_refused() {
+    let _env = chatml_env();
     assert!(parse_chatml_conversation("<|im_start|>user\nhi<|im_end|>\n").is_none());
 }
 
 #[test]
 fn an_unknown_role_is_refused() {
+    let _env = chatml_env();
     let p = "<|im_start|>narrator\nonce<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
     assert!(parse_chatml_conversation(p).is_none());
 }
 
 #[test]
 fn a_conversation_with_no_user_message_is_refused() {
+    let _env = chatml_env();
     let p = "<|im_start|>system\nrules<|im_end|>\n<|im_start|>assistant\n";
     assert!(parse_chatml_conversation(p).is_none());
 }
 
 #[test]
 fn a_block_missing_its_end_is_refused() {
+    let _env = chatml_env();
     let p = "<|im_start|>user\nhi\n<|im_start|>user\nagain<|im_end|>\n<|im_start|>assistant\n";
     assert!(parse_chatml_conversation(p).is_none());
 }
 
 #[test]
 fn leading_whitespace_and_the_tool_role_are_accepted() {
+    let _env = chatml_env();
     let p = "\n  <|im_start|>user\nrun it<|im_end|>\n<|im_start|>tool\nok<|im_end|>\n<|im_start|>assistant\n";
     let m = parse_chatml_conversation(p).unwrap();
     assert_eq!(
@@ -106,7 +128,7 @@ fn leading_whitespace_and_the_tool_role_are_accepted() {
 
 #[test]
 fn a_small_conversation_renders_byte_for_byte_with_its_roles() {
-    chatml_env();
+    let _env = chatml_env();
     let p = "<|im_start|>system\nBe brief.\n<|im_end|>\n<|im_start|>user\nhi\n<|im_end|>\n<|im_start|>assistant\n<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}</tool_call>\n<|im_end|>\n<|im_start|>observation\na.txt\n<|im_end|>\n<|im_start|>assistant\n";
     let got = build_prompt_with_history_window(&[], p, Some("xhigh"));
     let want = "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\na.txt\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n";
@@ -115,7 +137,7 @@ fn a_small_conversation_renders_byte_for_byte_with_its_roles() {
 
 #[test]
 fn the_daemons_prompt_renders_every_message_once_with_real_roles() {
-    chatml_env();
+    let _env = chatml_env();
     let got = build_prompt_with_history_window(&[], DAEMON_PROMPT, Some("xhigh"));
     assert_eq!(got.matches("<|im_start|>system").count(), 1);
     assert_eq!(
@@ -145,7 +167,7 @@ fn the_daemons_prompt_renders_every_message_once_with_real_roles() {
 
 #[test]
 fn a_thinking_level_goes_into_the_clients_system_message_not_a_second_one() {
-    chatml_env();
+    let _env = chatml_env();
     let got = build_prompt_with_history_window(&[], DAEMON_PROMPT, Some("high"));
     assert_eq!(got.matches("<|im_start|>system").count(), 1);
     assert!(got.contains("You are opencode, a coding agent."));
@@ -153,7 +175,7 @@ fn a_thinking_level_goes_into_the_clients_system_message_not_a_second_one() {
 
 #[test]
 fn a_ui_transcript_still_renders_as_one_user_message() {
-    chatml_env();
+    let _env = chatml_env();
     let got =
         build_prompt_with_history_window(&[], "User: hi\n\nAssistant: hello\n\nUser: next", None);
     assert_eq!(
@@ -184,6 +206,7 @@ fn stored_after_first_turn() -> Vec<Message> {
 
 #[test]
 fn why_stored_history_must_not_be_used_the_old_extraction_returns_the_whole_prompt() {
+    let _env = chatml_env();
     // The daemon replays the call as JSON, so the stored native reply is never found
     // in its next prompt and the old rule fell back to the whole prompt as "new".
     let got = extract_latest_user_message(DAEMON_PROMPT, &stored_after_first_turn());
@@ -206,6 +229,7 @@ async fn server_with_session(stored: &[Message]) -> ApiServer {
 
 #[tokio::test]
 async fn a_whole_conversation_is_taken_alone_and_not_stored() {
+    let _env = chatml_env();
     let server = server_with_session(&stored_after_first_turn()).await;
     let alive = Arc::new(AtomicBool::new(true));
     let (latest, history, owner, store_turn) = server
@@ -237,6 +261,7 @@ async fn a_whole_conversation_is_taken_alone_and_not_stored() {
 
 #[tokio::test]
 async fn a_ui_transcript_on_a_session_still_gets_its_stored_history() {
+    let _env = chatml_env();
     let stored = vec![
         Message {
             role: "user".into(),
@@ -272,6 +297,7 @@ async fn a_ui_transcript_on_a_session_still_gets_its_stored_history() {
 
 #[test]
 fn consecutive_tool_results_share_one_user_turn() {
+    let _env = chatml_env();
     let p = "<|im_start|>user\nrun both<|im_end|>\n<|im_start|>assistant\n<tool_call>a</tool_call><tool_call>b</tool_call><|im_end|>\n<|im_start|>observation\none<|im_end|>\n<|im_start|>observation\ntwo<|im_end|>\n<|im_start|>assistant\n";
     let m = parse_chatml_conversation(p).unwrap();
     assert_eq!(m.len(), 3);
@@ -283,7 +309,7 @@ fn consecutive_tool_results_share_one_user_turn() {
 
 #[test]
 fn a_single_preformatted_user_turn_is_not_a_client_held_conversation() {
-    chatml_env();
+    let _env = chatml_env();
     let p = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
     assert!(parse_chatml_conversation(p).is_some(), "it parses");
     assert!(
@@ -294,13 +320,14 @@ fn a_single_preformatted_user_turn_is_not_a_client_held_conversation() {
 
 #[test]
 fn the_daemons_first_request_system_plus_user_is_client_held() {
-    chatml_env();
+    let _env = chatml_env();
     let p = "<|im_start|>system\nYou are opencode.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
     assert!(client_held_conversation(p).is_some());
 }
 
 #[test]
 fn on_a_non_chatml_model_nothing_is_client_held_and_rendering_is_unchanged() {
+    let _env = chatml_env();
     std::env::remove_var("DEFAULT_THINKING_MODE");
     for template in ["harmony", "glm4"] {
         std::env::set_var("MODEL_CHAT_TEMPLATE", template);
@@ -309,11 +336,11 @@ fn on_a_non_chatml_model_nothing_is_client_held_and_rendering_is_unchanged() {
             "{template}"
         );
     }
-    chatml_env();
 }
 
 #[tokio::test]
 async fn on_a_non_chatml_model_the_session_keeps_its_stored_history() {
+    let _env = chatml_env();
     std::env::set_var("MODEL_CHAT_TEMPLATE", "harmony");
     let server = server_with_session(&stored_after_first_turn()).await;
     let alive = Arc::new(AtomicBool::new(true));
@@ -329,7 +356,6 @@ async fn on_a_non_chatml_model_the_session_keeps_its_stored_history() {
             &alive,
         )
         .await;
-    chatml_env();
     assert_eq!(
         history.len(),
         2,
@@ -340,7 +366,7 @@ async fn on_a_non_chatml_model_the_session_keeps_its_stored_history() {
 
 #[test]
 fn web_search_results_become_a_turn_inside_a_client_held_conversation() {
-    chatml_env();
+    let _env = chatml_env();
     let got = prompt_with_search_results(DAEMON_PROMPT, "\nResult: Rust 1.90 is out.\n");
     assert!(
         client_held_conversation(&got).is_some(),
@@ -356,7 +382,7 @@ fn web_search_results_become_a_turn_inside_a_client_held_conversation() {
 
 #[test]
 fn web_search_results_still_go_in_front_of_an_ordinary_prompt() {
-    chatml_env();
+    let _env = chatml_env();
     assert_eq!(
         prompt_with_search_results("User: hi", "[results]\n"),
         "[results]\nUser: hi"
@@ -375,7 +401,7 @@ const QWEN38_TEMPLATE_GOLDEN_XHIGH: &str =
 
 #[test]
 fn the_daemons_native_prompt_renders_exactly_as_the_models_own_template() {
-    chatml_env();
+    let _env = chatml_env();
     let got = build_prompt_with_history_window(&[], DAEMON_092_FUNCTION_PROMPT, Some("xhigh"));
     if got != QWEN38_TEMPLATE_GOLDEN_XHIGH {
         let at = got
@@ -394,7 +420,7 @@ fn the_daemons_native_prompt_renders_exactly_as_the_models_own_template() {
 
 #[test]
 fn the_reply_opens_inside_a_think_block_when_a_thinking_level_is_set() {
-    chatml_env();
+    let _env = chatml_env();
     let on = build_prompt_with_history_window(&[], DAEMON_PROMPT, Some("xhigh"));
     assert!(fabstir_llm_node::utils::context::prompt_opens_think_block(
         &on
@@ -414,6 +440,7 @@ fn the_reply_opens_inside_a_think_block_when_a_thinking_level_is_set() {
 
 #[test]
 fn an_assistant_turn_that_already_carries_its_reasoning_keeps_it() {
+    let _env = chatml_env();
     let p = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\nplan\n</think>\n\ndone<|im_end|>\n<|im_start|>user\nmore<|im_end|>\n<|im_start|>assistant\n";
     let m = parse_chatml_conversation(p).unwrap();
     assert_eq!(m[1].1, "<think>\nplan\n</think>\n\ndone");
@@ -421,6 +448,7 @@ fn an_assistant_turn_that_already_carries_its_reasoning_keeps_it() {
 
 #[test]
 fn no_seed_means_a_fresh_random_seed_and_a_client_seed_is_kept() {
+    let _env = chatml_env();
     use fabstir_llm_node::inference::sampler_seed;
     assert_eq!(
         sampler_seed(None),
@@ -437,6 +465,7 @@ fn no_seed_means_a_fresh_random_seed_and_a_client_seed_is_kept() {
 
 #[test]
 fn the_think_opener_rides_in_the_first_tokens_frame_once() {
+    let _env = chatml_env();
     use fabstir_llm_node::inference::with_opener;
     let mut opener = Some("<think>\n");
     assert_eq!(with_opener(&mut opener, "Plan".into()), "<think>\nPlan");
@@ -451,6 +480,7 @@ fn the_think_opener_rides_in_the_first_tokens_frame_once() {
 
 #[test]
 fn every_client_seed_is_repeatable_and_none_becomes_random() {
+    let _env = chatml_env();
     use fabstir_llm_node::inference::sampler_seed;
     // unchanged from 8.67.11 below the sentinel
     assert_eq!(sampler_seed(Some(0)), 0);

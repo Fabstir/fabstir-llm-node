@@ -3,25 +3,30 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.74.0-settles-after-reply-2026-12-07";
+pub const VERSION: &str = "v8.75.1-deposit-guard-2026-12-10";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.74.0";
+pub const VERSION_NUMBER: &str = "8.75.1";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
 
 /// Minor version number
-pub const VERSION_MINOR: u32 = 74;
+pub const VERSION_MINOR: u32 = 75;
 
 /// Patch version number
-pub const VERSION_PATCH: u32 = 0;
+pub const VERSION_PATCH: u32 = 1;
 
 /// Build date
-pub const BUILD_DATE: &str = "2026-12-07";
+pub const BUILD_DATE: &str = "2026-12-10";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.75.0 (DX1): a token is served only if it can be claimed. The host holds its own count of a session to the
+    // session's deposit: a reply is cut at the last token the deposit pays for (stream_end finish_reason "length" and
+    // deposit_exhausted: true), and a turn that cannot be paid is refused before any work with DEPOSIT_EXHAUSTED,
+    // DEPOSIT_CHECK_FAILED or DEPOSIT_BELOW_MINIMUM (402 / 503 / 402 on REST). The session is not settled by this.
+    "deposit-guard",
     // v8.74.0 (CT1): a session is never settled under a reply. When the node decides to settle a session (any
     // reason, the expiry sweep included), it refuses new work at once, then waits for work already running inline
     // on the session (a chat or tool-calling turn, an image generation) to end and be counted, at most
@@ -919,6 +924,10 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.75.1 - follow-up to the deposit guard (Dec 2026); additive, no wire change
+    "v8.75.1: additive, no wire change: a completion waits for the claim slot; a proof refused `Not active` is not retried and the session is announced as ended.",
+    // v8.75.0 - the deposit guard (Dec 2026); additive on the wire, one behaviour change
+    "v8.75.0: BEHAVIOUR: a host stops when a session's deposit is used up. A reply is cut at the last token the deposit pays for (stream_end carries finish_reason \"length\" and the new field deposit_exhausted: true; the sealed word of encrypted_response stays stop), and a later turn is refused before any work with the new code DEPOSIT_EXHAUSTED (error frame, then stream_end with tokens_used 0 for a prompt; HTTP 402 on POST /v1/inference). Also new: DEPOSIT_CHECK_FAILED when the session cannot be read from the chain at its first billed turn (503 on REST; before, the turn was served), DEPOSIT_BELOW_MINIMUM for a new session whose deposit does not cover its first charge (402), and SESSION_SETTLED for a session that has already ended on chain (before, served unpaid). A first claim is the session's own proofInterval (before, always 1000) and is not padded again after a node restart. Before 8.75.0 the host served on past the deposit, unpaid. No SDK release is needed. Feature marker deposit-guard.",
     // v8.74.0 - settles after the reply (Dec 2026); additive, no wire change
     "v8.74.0: additive, no wire change. A session the node settles while a reply (or an image generation) is being written is settled after that reply has ended and been counted, at most SESSION_SETTLE_TURN_WAIT_SECS (default 900) later; before, the reply ran on but its tail after the final proof was never billed. New prompts on the session are still refused from the moment of the decision. Feature marker settles-after-reply.",
     // v8.73.0 - web search in region through Mojeek (Dec 2026); additive, nothing changes unless configured
@@ -1583,6 +1592,8 @@ mod tests {
         assert!(FEATURES.contains(&"web-search-in-region"));
         // v8.74.0 (CT1)
         assert!(FEATURES.contains(&"settles-after-reply"));
+        // v8.75.0 (DX1)
+        assert!(FEATURES.contains(&"deposit-guard"));
         // v8.72.0
         assert!(FEATURES.contains(&"cancelled-turn-bills-sent"));
         assert!(FEATURES.contains(&"client-held-conversation-mark"));
@@ -1846,15 +1857,15 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.74.0"));
-        assert!(version.contains("2026-12-07"));
+        assert!(version.contains("8.75.1"));
+        assert!(version.contains("2026-12-10"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.74.0-settles-after-reply-2026-12-07");
-        assert_eq!(VERSION_NUMBER, "8.74.0");
-        assert_eq!(BUILD_DATE, "2026-12-07");
+        assert_eq!(VERSION, "v8.75.1-deposit-guard-2026-12-10");
+        assert_eq!(VERSION_NUMBER, "8.75.1");
+        assert_eq!(BUILD_DATE, "2026-12-10");
     }
 
     #[test]

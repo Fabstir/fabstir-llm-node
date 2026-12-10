@@ -178,9 +178,23 @@ fn every_exit_of_the_encrypted_loop_tells_the_engine_to_stop_and_the_producers_n
     );
     assert_eq!(encrypted.matches(CHUNK_WRITE).count(), 1);
     assert_eq!(plaintext.matches(CHUNK_WRITE).count(), 1);
-    let producers = include_str!("../../src/api/turn_producer.rs");
+    // Squeezed: comment lines do not count, and nothing is cut by byte offset.
+    let producers = squeezed(include_str!("../../src/api/turn_producer.rs"));
+    // DX1 (plan D3) changed this on purpose. It was "no flag in the
+    // producers", from when the flag was the session's. Flags are per turn
+    // now, and a producer sets its own turn's flag in ONE place: the deposit
+    // stop, where the engine must stop before the end-of-turn steps.
+    assert_eq!(
+        producers.matches(".store(").count(),
+        1,
+        "exactly one store in the producers"
+    );
+    // The same pin as `tests/dx1/source_tests.rs`: `JobBilling`'s
+    // `stop_engine` (the trait's default is empty).
     assert!(
-        !producers.contains("AtomicBool") && !producers.contains(".store("),
-        "no flag in the producers"
+        producers.contains(
+            "fnstop_engine(&self){ifletSome(flag)=self.cancel_flag.as_ref(){flag.store(true,std::sync::atomic::Ordering::Release);}}"
+        ),
+        "the one store is in the deposit stop"
     );
 }

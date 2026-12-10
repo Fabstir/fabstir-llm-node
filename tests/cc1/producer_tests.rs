@@ -636,6 +636,8 @@ async fn the_nodes_own_billing_counts_a_written_frame_with_the_plain_tracker() {
         checkpoint_manager: None,
         token_tracker: tracker.clone(),
         proof_interval: Default::default(),
+        cancel_flag: None,
+        reservation: Default::default(),
     };
     billing.prepare().await;
     assert_eq!(
@@ -655,6 +657,8 @@ async fn the_nodes_own_billing_counts_a_written_frame_with_the_plain_tracker() {
         checkpoint_manager: None,
         token_tracker: tracker.clone(),
         proof_interval: Default::default(),
+        cancel_flag: None,
+        reservation: Default::default(),
     };
     nobody.prepare().await;
     nobody.frame_sent("x", 1).await;

@@ -6,6 +6,7 @@ use ethers::prelude::*;
 use ethers::types::Bytes;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{OwnedMutexGuard, RwLock};
@@ -13,6 +14,7 @@ use tracing::{debug, error, info, warn};
 
 use super::client::Web3Client;
 use super::completion_guard::{session_status_for_completion, CompletionGuard};
+use super::deposit_ledger::{self, Budget, ClaimAt, ClaimPlan, GateOpen, LedgerView, RecordError};
 // The session status enum and decoder live with the training accept gate (D3).
 use crate::training::accept::SessionStatus;
 
@@ -46,6 +48,318 @@ pub struct JobTokenTracker {
     pub submission_started_at: Option<std::time::Instant>, // Track when current submission started (for timeout calculation)
     /// Session's proofInterval from contract - minimum billable tokens (v8.14.2)
     pub proof_interval: u64,
+    /// DX1 (D1): what the session's deposit pays for, read from the chain when
+    /// a gate opened the ledger. `None` for a tracker created by a count with
+    /// no gate before it: such a tracker is counted and claimed as before DX1.
+    pub budget: Option<Budget>,
+    /// DX1 (D1): the tokens of every claim sent since the ledger was opened or
+    /// re-anchored, the one in flight included. A padded first claim adds more
+    /// here than to `last_checkpoint`, and a failed claim takes its AMOUNT back.
+    pub claimed: u64,
+    /// DX1 (D3): tokens granted and not yet counted. Shared with the
+    /// reservations this tracker granted, so that a dropped reservation gives
+    /// its tokens back without the tracker lock. It goes UP only under the
+    /// tracker write lock, in the step that decides the grant.
+    pub reserved: Arc<AtomicU64>,
+    /// DX1 (D7): set when a claim was refused `Over dep`. The node's numbers
+    /// and the chain's have parted, so nothing more is granted on them.
+    pub closed: bool,
+    /// DX1 (D1): the "served with no budget" line was written for this job
+    /// (it is logged once, not at every turn).
+    pub no_budget_logged: bool,
+    /// DX1 (D5): delayed retries of the tail claim scheduled since the last
+    /// claim that succeeded. Bounded, so that a claim that can never land is
+    /// not proved again every 30 s for the rest of the session.
+    tail_retries: u8,
+}
+
+impl JobTokenTracker {
+    /// The ledger as the pure rules of `deposit_ledger` read it. `reserved` is
+    /// loaded exactly ONCE here: a reservation can be dropped without the
+    /// lock, and a decision that loaded it twice could see two values and
+    /// grant more than the first allowed (D3).
+    pub fn ledger(&self) -> LedgerView {
+        LedgerView {
+            budget: self.budget,
+            tracker_interval: self.proof_interval,
+            counted: self.tokens_generated,
+            last_checkpoint: self.last_checkpoint,
+            claimed: self.claimed,
+            reserved: self.reserved.load(Ordering::Acquire),
+            closed: self.closed,
+        }
+    }
+
+    /// A claim is sent: `deposit_ledger`'s own step, written back.
+    fn claim_started(&mut self, plan: &ClaimPlan) {
+        let mut view = self.ledger();
+        view.claim_started(plan);
+        self.last_checkpoint = view.last_checkpoint;
+        self.claimed = view.claimed;
+    }
+
+    /// A claim failed: exactly what `claim_started` added is taken back (the
+    /// amount, which for a padded first claim is more than its delta).
+    fn claim_failed(&mut self, plan: &ClaimPlan) {
+        let mut view = self.ledger();
+        view.claim_failed(plan);
+        self.last_checkpoint = view.last_checkpoint;
+        self.claimed = view.claimed;
+    }
+
+    /// The claim slot is free again: another claim of this job may start.
+    fn release_slot(&mut self) {
+        self.submission_in_progress = false;
+        self.submission_started_at = None;
+    }
+}
+
+/// DX1 (D2): each read of the session record at the gate, and D7's re-read,
+/// is given this long.
+const DEPOSIT_READ_TIMEOUT: Duration = Duration::from_secs(4);
+/// DX1 (D2): a read that failed in transport is tried once more after this.
+const DEPOSIT_READ_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// DX1 (D5): a claim that failed for an ordinary reason on a used-up ledger
+/// is tried again after this long. No next token will come to retry it, and
+/// the session is left open, so without this the tokens would wait for the
+/// completion (and be lost if the client never sends one).
+const TAIL_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// DX1 (D5): at most this many delayed retries between two claims that
+/// succeed. After them the remainder is left for the completion's claim.
+const TAIL_RETRY_LIMIT: u8 = 3;
+
+/// DX1 (D7): the revert text of a proof that would pass the session's deposit.
+const OVER_DEPOSIT_REVERT: &str = "Over dep";
+/// 8.75.1 (E2): the revert text of a proof for a session that has ended on
+/// chain (read from the chain on 10 December 2026: a simulated
+/// `submitProofOfWork` on a completed job answers exactly this).
+const NOT_ACTIVE_REVERT: &str = "Not active";
+
+/// 8.75.1 (E1): how often a completion that finds the claim slot taken looks
+/// at it again, and for how long at most. A background claim (since 8.75.0
+/// also the timed retry) can take the slot after the caller's own poll.
+const COMPLETION_SLOT_POLL: Duration = Duration::from_millis(250);
+const COMPLETION_SLOT_WAIT: Duration = Duration::from_secs(120);
+/// The completion's two waits for the claim slot share one deadline: the
+/// second wait ends this long after the first one's bound and does not start
+/// a fresh 120 s. The grace is there so that a claim which finished just as
+/// the first wait expired is still seen.
+const COMPLETION_SLOT_GRACE: Duration = Duration::from_secs(10);
+
+/// DX1 (D2): why the deposit gate refused a turn. The API layer maps each to
+/// its wire code (`DEPOSIT_CHECK_FAILED`, `SESSION_SETTLED`,
+/// `DEPOSIT_BELOW_MINIMUM`, `DEPOSIT_EXHAUSTED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepositRefusal {
+    /// The session record could not be read, or is not this job's. Nothing is
+    /// left behind: the next turn reads again.
+    CheckFailed,
+    /// The session has ended on chain. The settled registry has been told.
+    Settled,
+    /// A new session whose deposit does not cover its own first claim.
+    BelowMinimum { minimum: u64 },
+    /// Nothing the turn sent could be claimed.
+    Exhausted,
+}
+
+/// DX1 (D3): tokens of a deposit promised to work that is not yet counted.
+///
+/// An OWNED value: dropping it, on any path (an error return, a panic, an
+/// aborted task), gives back whatever of it was not released. It holds the
+/// atomic of the tracker that granted it and never looks its tracker up by
+/// job id, so a reservation that outlives its tracker cannot touch the count
+/// of a later tracker of the same job.
+#[derive(Debug)]
+pub struct Reservation {
+    reserved: Arc<AtomicU64>,
+    held: u64,
+}
+
+impl Reservation {
+    /// Tokens still promised to this reservation.
+    pub fn held(&self) -> u64 {
+        self.held
+    }
+
+    /// The caller has COUNTED `tokens` of this reservation (the unchanged
+    /// `track_tokens_ahead` call): they are in the tracker's own count now,
+    /// so they leave `reserved`. Count first, then this: in between the
+    /// tokens are subtracted twice from the room, which errs on the cautious
+    /// side. Never more than is held.
+    pub fn release(&mut self, tokens: u64) {
+        let tokens = tokens.min(self.held);
+        self.held -= tokens;
+        give_back(&self.reserved, tokens);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        give_back(&self.reserved, self.held);
+    }
+}
+
+/// Take `tokens` off a tracker's `reserved`, never below 0: a wrap to the
+/// largest u64 would leave the session refused for good with money left.
+fn give_back(reserved: &AtomicU64, tokens: u64) {
+    let _ = reserved.fetch_update(Ordering::AcqRel, Ordering::Acquire, |now| {
+        Some(now.saturating_sub(tokens))
+    });
+}
+
+/// DX1 (D3): the ledger's answer to a request for tokens.
+#[derive(Debug)]
+pub enum Reserve {
+    /// The tokens are promised; the frame (or the lump) may go ahead.
+    Granted(Reservation),
+    /// The deposit cannot pay for them (D4 gives too little).
+    UsedUp,
+    /// The job has no tracker any more: a settlement removed it.
+    Gone,
+}
+
+/// DX1 (D7): one claim as the chain seam is asked to submit it.
+#[derive(Debug, Clone)]
+pub struct ClaimRequest {
+    pub job_id: u64,
+    /// The tokens claimed on chain (`ClaimPlan::amount`).
+    pub amount: u64,
+    pub content_hashes: Option<([u8; 32], [u8; 32])>,
+    pub session_id: Option<String>,
+    /// Counted tokens covered before this claim (the recovery checkpoint's
+    /// start token, as before DX1).
+    pub previous_checkpoint: u64,
+}
+
+/// DX1 (D7): how a claim's submission failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimError {
+    /// The chain refused the proof because it would pass the deposit.
+    OverDep(String),
+    /// 8.75.1 (E2): the chain refused the proof because the session has
+    /// ended. The same proof can never land, so it is not tried again.
+    NotActive(String),
+    /// Anything else: S5, the RPC, a nonce, a panic.
+    Other(String),
+}
+
+impl ClaimError {
+    fn text(&self) -> &str {
+        match self {
+            ClaimError::OverDep(text)
+            | ClaimError::NotActive(text)
+            | ClaimError::Other(text) => text,
+        }
+    }
+}
+
+/// DX1 (D7): the two chain steps a claim needs, behind a seam so that the
+/// refused-proof order can be tested on a scripted chain. The manager holds
+/// it as an `Arc`, cloned into the background claim tasks.
+#[async_trait::async_trait]
+pub trait ClaimChain: Send + Sync {
+    /// The raw `sessionJobs(jobId)` return.
+    async fn session_raw(&self, job_id: u64) -> Result<Vec<u8>>;
+    /// Prove and submit one claim.
+    async fn submit_claim(&self, claim: ClaimRequest) -> std::result::Result<(), ClaimError>;
+}
+
+/// The production seam: today's `sessionJobs` read and today's
+/// `submit_checkpoint_async`, unchanged.
+struct NodeClaimChain {
+    web3_client: Arc<Web3Client>,
+    s5_storage: Box<dyn S5Storage>,
+    proof_system_address: Address,
+    host_address: Address,
+    checkpoint_publisher: Arc<CheckpointPublisher>,
+    proof_cache: Arc<ProofSubmissionCache>,
+}
+
+#[async_trait::async_trait]
+impl ClaimChain for NodeClaimChain {
+    async fn session_raw(&self, job_id: u64) -> Result<Vec<u8>> {
+        read_session_jobs_raw(&self.web3_client, self.proof_system_address, job_id).await
+    }
+
+    async fn submit_claim(&self, claim: ClaimRequest) -> std::result::Result<(), ClaimError> {
+        CheckpointManager::submit_checkpoint_async(
+            self.web3_client.clone(),
+            self.s5_storage.clone(),
+            self.proof_system_address,
+            self.host_address,
+            claim.job_id,
+            claim.amount,
+            claim.content_hashes,
+            claim.session_id,
+            self.checkpoint_publisher.clone(),
+            claim.previous_checkpoint,
+            self.proof_cache.clone(),
+        )
+        .await
+        .map_err(|e| claim_error_from(e.to_string()))
+    }
+}
+
+/// A failed submit as the seam reports it. `Over dep` is recognised by the
+/// revert text, as `Too many` is on the LTX and training paths: the queue's
+/// send estimates first and hands the contract's own words back.
+fn claim_error_from(text: String) -> ClaimError {
+    if text.contains(OVER_DEPOSIT_REVERT) {
+        ClaimError::OverDep(text)
+    } else if text.contains(NOT_ACTIVE_REVERT) {
+        ClaimError::NotActive(text)
+    } else {
+        ClaimError::Other(text)
+    }
+}
+
+/// The RAW `sessionJobs(jobId)` return bytes (see
+/// `CheckpointManager::query_session_jobs_raw`, which this is the body of).
+async fn read_session_jobs_raw(
+    web3_client: &Web3Client,
+    proof_system_address: Address,
+    job_id: u64,
+) -> Result<Vec<u8>> {
+    use tiny_keccak::{Hasher, Keccak};
+    let mut keccak = Keccak::v256();
+    let mut selector = [0u8; 32];
+    keccak.update(b"sessionJobs(uint256)");
+    keccak.finalize(&mut selector);
+
+    let mut call_data = selector[..4].to_vec();
+    call_data.extend_from_slice(&ethers::abi::encode(&[Token::Uint(U256::from(job_id))]));
+
+    let tx = TransactionRequest::new()
+        .to(proof_system_address)
+        .data(call_data);
+    let result = web3_client
+        .provider
+        .call(&tx.into(), None)
+        .await
+        .map_err(|e| anyhow!("sessionJobs read failed for job {}: {}", job_id, e))?;
+    Ok(result.to_vec())
+}
+
+/// One claim as it was started under the tracker lock.
+#[derive(Debug, Clone)]
+struct StartedClaim {
+    plan: ClaimPlan,
+    /// `last_checkpoint` before the claim (the publisher's start token).
+    previous_checkpoint: u64,
+    session_id: Option<String>,
+}
+
+/// What a claim needs to run to its end with no `self`: two of the three
+/// claim sites run in `tokio::spawn`.
+#[derive(Clone)]
+struct ClaimRun {
+    job_trackers: Arc<RwLock<HashMap<u64, JobTokenTracker>>>,
+    claims: Arc<dyn ClaimChain>,
+    content_hashes: Arc<ContentCommitments>,
+    /// 8.75.1 (E3): the settled registry, so that a claim that finds the
+    /// session ended on chain can say so, as the gate does.
+    settled_sessions: Arc<crate::api::session_settled::SettledSessions>,
 }
 
 /// Content hashes for cryptographic proof binding (Phase 4 - v8.10.0)
@@ -394,6 +708,8 @@ pub struct CheckpointManager {
     completion_guard: Arc<CompletionGuard>,
     /// 8.63.0: sessions this node has decided to settle, for the notices.
     settled_sessions: Arc<crate::api::session_settled::SettledSessions>,
+    /// DX1 (D7): the chain steps of a claim (the session read, the submit).
+    claims: Arc<dyn ClaimChain>,
 }
 
 impl CheckpointManager {
@@ -445,6 +761,15 @@ impl CheckpointManager {
         eprintln!("  Dispute window: {}s", dispute_window_secs);
         eprintln!("  BUILD VERSION: {}", crate::version::VERSION);
 
+        let claims: Arc<dyn ClaimChain> = Arc::new(NodeClaimChain {
+            web3_client: web3_client.clone(),
+            s5_storage: s5_storage.clone(),
+            proof_system_address,
+            host_address,
+            checkpoint_publisher: checkpoint_publisher.clone(),
+            proof_cache: proof_cache.clone(),
+        });
+
         Ok(Self {
             web3_client,
             job_trackers: Arc::new(RwLock::new(HashMap::new())),
@@ -458,6 +783,7 @@ impl CheckpointManager {
             dispute_window_secs,
             completion_guard: Arc::new(CompletionGuard::new()),
             settled_sessions: Arc::new(crate::api::session_settled::SettledSessions::new()),
+            claims,
         })
     }
 
@@ -612,25 +938,7 @@ impl CheckpointManager {
     /// `training::accept::decode_session_snapshot`). Same selector-only call
     /// as `query_session_depositor`; fails closed, no fallback.
     pub async fn query_session_jobs_raw(&self, job_id: u64) -> Result<Vec<u8>> {
-        use tiny_keccak::{Hasher, Keccak};
-        let mut keccak = Keccak::v256();
-        let mut selector = [0u8; 32];
-        keccak.update(b"sessionJobs(uint256)");
-        keccak.finalize(&mut selector);
-
-        let mut call_data = selector[..4].to_vec();
-        call_data.extend_from_slice(&ethers::abi::encode(&[Token::Uint(U256::from(job_id))]));
-
-        let tx = TransactionRequest::new()
-            .to(self.proof_system_address)
-            .data(call_data);
-        let result = self
-            .web3_client
-            .provider
-            .call(&tx.into(), None)
-            .await
-            .map_err(|e| anyhow!("sessionJobs read failed for job {}: {}", job_id, e))?;
-        Ok(result.to_vec())
+        read_session_jobs_raw(&self.web3_client, self.proof_system_address, job_id).await
     }
 
     /// Track tokens generated for a specific job
@@ -700,6 +1008,13 @@ impl CheckpointManager {
                 last_proof_timestamp: None,
                 submission_started_at: None,
                 proof_interval, // Store session's proofInterval for minimum billing
+                // DX1 (D1): no gate opened this ledger, so it has no budget.
+                budget: None,
+                claimed: 0,
+                reserved: Arc::new(AtomicU64::new(0)),
+                closed: false,
+                no_budget_logged: false,
+                tail_retries: 0,
             }
         });
 
@@ -714,34 +1029,32 @@ impl CheckpointManager {
         let tokens_since_checkpoint = tracker.tokens_generated - tracker.last_checkpoint;
 
         if tokens_since_checkpoint >= CHECKPOINT_THRESHOLD && !tracker.submission_in_progress {
+            // DX1 (D5): the claim is planned by the one copy of the rules. It
+            // is never larger than the deposit still takes, and a closed
+            // ledger (D7 step 5) starts no claim from a count: after a
+            // refused proof the next token must not send the same proof again.
+            let Some(plan) = deposit_ledger::plan_claim(&tracker.ledger(), ClaimAt::Threshold)
+            else {
+                return Ok(());
+            };
             info!(
                 "🚨 Checkpoint triggered: job {} at {} tokens",
                 job_id, tracker.tokens_generated
             );
             // CRITICAL FIX: Submit only the DELTA (tokens since last checkpoint), not cumulative total
-            let mut tokens_to_submit = tokens_since_checkpoint;
-            let previous_checkpoint = tracker.last_checkpoint; // Save for rollback
-            let is_first_checkpoint = previous_checkpoint == 0;
-
             // v8.14.2: Use session's proofInterval for minimum billing (not just MIN_PROVEN_TOKENS)
             // This ensures hosts get paid for at least proofInterval tokens even on short sessions
-            let min_billable_tokens = tracker.proof_interval;
-            if is_first_checkpoint && tokens_to_submit < min_billable_tokens {
+            if plan.amount > plan.delta {
                 info!(
                     "📝 Padding FIRST checkpoint from {} to {} tokens (session proofInterval) for job {}",
-                    tokens_to_submit, min_billable_tokens, job_id
+                    plan.delta, plan.amount, job_id
                 );
-                tokens_to_submit = min_billable_tokens;
             }
+            let tokens_to_submit = plan.amount;
 
-            // Mark submission as in progress to prevent race conditions
-            tracker.submission_in_progress = true;
-            tracker.submission_started_at = Some(std::time::Instant::now());
-            // Optimistically update the checkpoint to reflect cumulative tokens proven
-            tracker.last_checkpoint = tracker.tokens_generated;
-
-            // Phase 3: Clone session_id for checkpoint publishing (v8.11.0)
-            let session_id_for_publish = tracker.session_id.clone();
+            // Mark submission as in progress to prevent race conditions, and
+            // optimistically update the checkpoint to reflect cumulative tokens proven
+            let started = Self::start_claim(job_id, tracker, plan);
 
             drop(trackers); // Release lock before async operation
 
@@ -750,64 +1063,17 @@ impl CheckpointManager {
                 job_id, tokens_to_submit
             );
 
-            // ASYNC CHECKPOINT SUBMISSION: Spawn background task to avoid blocking streaming
-            // Clone the necessary data for the spawned task
-            let web3_client = self.web3_client.clone();
-            let job_trackers = self.job_trackers.clone();
-            let proof_system_address = self.proof_system_address;
-            let host_address = self.host_address;
-            let s5_storage = self.s5_storage.clone();
-            let checkpoint_publisher = self.checkpoint_publisher.clone();
-            let proof_cache = self.proof_cache.clone();
-
-            // Phase 4: Get content hashes for real proof binding (v8.10.0+)
-            let content_hashes = self.get_content_hashes(job_id).await;
-
+            // ASYNC CHECKPOINT SUBMISSION: Spawn background task to avoid blocking streaming.
+            // Nothing is awaited between taking the claim slot above and this
+            // spawn, so a caller dropped in mid-count cannot leave the slot held;
+            // the content hashes (Phase 4, v8.10.0+) are read inside the task.
+            let run = self.claim_run();
             tokio::spawn(async move {
                 info!(
                     "🚀 [ASYNC] Starting background checkpoint submission for job {}",
                     job_id
                 );
-
-                // Create a temporary checkpoint submitter with cloned data
-                let submission_result = Self::submit_checkpoint_async(
-                    web3_client,
-                    s5_storage,
-                    proof_system_address,
-                    host_address,
-                    job_id,
-                    tokens_to_submit,
-                    content_hashes,
-                    session_id_for_publish,
-                    checkpoint_publisher,
-                    previous_checkpoint,
-                    proof_cache,
-                )
-                .await;
-
-                // Update tracker based on result
-                let mut trackers = job_trackers.write().await;
-                if let Some(tracker) = trackers.get_mut(&job_id) {
-                    tracker.submission_in_progress = false; // Clear the flag
-                    tracker.submission_started_at = None; // Clear the start timestamp
-
-                    if let Err(e) = submission_result {
-                        error!("Failed to submit checkpoint for job {}: {}", job_id, e);
-                        // Rollback to previous checkpoint value so we can retry
-                        tracker.last_checkpoint = previous_checkpoint;
-                        warn!(
-                            "Rolled back checkpoint for job {} to {} tokens (will retry on next token)",
-                            job_id, previous_checkpoint
-                        );
-                    } else {
-                        // Update timestamp to track when this proof was submitted (for dispute window)
-                        tracker.last_proof_timestamp = Some(std::time::Instant::now());
-                        info!(
-                            "✅ [ASYNC] Checkpoint submitted successfully for job {} - dispute window starts now",
-                            job_id
-                        );
-                    }
-                }
+                let _ = Self::run_claim(run, job_id, started, None, ClaimAt::Threshold).await;
             });
         }
 
@@ -1476,48 +1742,91 @@ impl CheckpointManager {
 
     /// Force submit checkpoint for a job when completing session (ignores MIN_PROVEN_TOKENS)
     pub async fn force_checkpoint_on_completion(&self, job_id: u64) -> Result<()> {
+        // A caller with no wait of its own gets the full bound.
+        let slot_deadline = tokio::time::Instant::now() + COMPLETION_SLOT_WAIT;
+        self.force_checkpoint_on_completion_by(job_id, slot_deadline).await
+    }
+
+    /// The completion's final claim, with the wait for the claim slot ending
+    /// at `slot_deadline`. The completion passes the deadline of its own poll
+    /// (plus a short grace), so that a claim which never ends holds the
+    /// settlement for one bound and not for two.
+    async fn force_checkpoint_on_completion_by(
+        &self,
+        job_id: u64,
+        slot_deadline: tokio::time::Instant,
+    ) -> Result<()> {
         // Use write lock to ensure consistency
-        let mut trackers = self.job_trackers.write().await;
+        //
+        // 8.75.1 (E1): a background claim can take the slot between the
+        // caller's poll and this step. Returning here would send
+        // `completeSessionJob` with that claim still out and this final claim
+        // never made, so the slot is waited for. The loop ends holding the
+        // write lock that found the slot free: the claim below takes the slot
+        // in that same lock step, and no other claim can come in between.
+        let slot_wait_started = tokio::time::Instant::now();
+        let mut trackers = loop {
+            let trackers = self.job_trackers.write().await;
+            let slot_taken = trackers
+                .get(&job_id)
+                .map_or(false, |tracker| tracker.submission_in_progress);
+            if !slot_taken {
+                break trackers;
+            }
+            if tokio::time::Instant::now() >= slot_deadline {
+                warn!(
+                    "[DX1] job {}: the claim slot was still held after {} s more; the completion makes no final claim",
+                    job_id,
+                    slot_wait_started.elapsed().as_secs()
+                );
+                return Ok(());
+            }
+            drop(trackers);
+            tokio::time::sleep(COMPLETION_SLOT_POLL).await;
+        };
 
         if let Some(tracker) = trackers.get_mut(&job_id) {
             let tokens_since_checkpoint = tracker.tokens_generated - tracker.last_checkpoint;
 
-            // Skip if submission is already in progress
-            if tracker.submission_in_progress {
-                return Ok(());
-            }
-
             // For session completion, submit ANY tokens we have (even if < MIN_PROVEN_TOKENS)
             if tokens_since_checkpoint > 0 {
-                let mut tokens_to_submit = tokens_since_checkpoint; // Submit ONLY the delta, not total
                 let previous_checkpoint = tracker.last_checkpoint;
-                let is_first_checkpoint = previous_checkpoint == 0;
-
-                // v8.14.2: Use session's proofInterval for minimum billing
-                let min_billable_tokens = tracker.proof_interval;
-                if is_first_checkpoint && tokens_to_submit < min_billable_tokens {
-                    info!(
-                        "📝 Padding FIRST checkpoint from {} to {} tokens (session proofInterval) for job {}",
-                        tokens_to_submit, min_billable_tokens, job_id
-                    );
-                    tokens_to_submit = min_billable_tokens;
-                } else if !is_first_checkpoint && tokens_to_submit < MIN_PROVEN_TOKENS {
-                    // Not first checkpoint and below contract minimum - will be rejected
-                    warn!(
-                        "⚠️ Skipping final checkpoint for job {} - only {} tokens remaining (below minimum {})",
-                        job_id, tokens_to_submit, MIN_PROVEN_TOKENS
-                    );
+                // DX1 (D5): planned by the one copy of the rules: the delta,
+                // raised to the session's proofInterval for a first claim
+                // (v8.14.2), cut to what the deposit still takes.
+                let Some(plan) =
+                    deposit_ledger::plan_claim(&tracker.ledger(), ClaimAt::Completion)
+                else {
+                    if tokens_since_checkpoint < MIN_PROVEN_TOKENS {
+                        // Not first checkpoint and below contract minimum - will be rejected
+                        warn!(
+                            "⚠️ Skipping final checkpoint for job {} - only {} tokens remaining (below minimum {})",
+                            job_id, tokens_since_checkpoint, MIN_PROVEN_TOKENS
+                        );
+                    } else {
+                        warn!(
+                            "⚠️ Skipping final checkpoint for job {} - {} tokens remaining, and the deposit cannot take a proof of the contract's minimum",
+                            job_id, tokens_since_checkpoint
+                        );
+                    }
                     warn!(
                         "   Total tracked: {} tokens, Last proven: {} tokens, Lost: {} tokens",
-                        tracker.tokens_generated, previous_checkpoint, tokens_to_submit
+                        tracker.tokens_generated, previous_checkpoint, tokens_since_checkpoint
                     );
                     warn!(
                         "   These {} tokens will NOT be charged to the user",
-                        tokens_to_submit
+                        tokens_since_checkpoint
                     );
                     drop(trackers);
                     return Ok(());
+                };
+                if plan.amount > plan.delta {
+                    info!(
+                        "📝 Padding FIRST checkpoint from {} to {} tokens (session proofInterval) for job {}",
+                        plan.delta, plan.amount, job_id
+                    );
                 }
+                let tokens_to_submit = plan.amount;
 
                 info!(
                     "💪 Force submitting checkpoint on completion for job {} with {} new tokens (total: {})",
@@ -1525,12 +1834,7 @@ impl CheckpointManager {
                 );
 
                 // Mark as in progress and update checkpoint to reflect total tokens proven
-                tracker.submission_in_progress = true;
-                tracker.submission_started_at = Some(std::time::Instant::now());
-                tracker.last_checkpoint = tracker.tokens_generated; // Update to total after submission
-
-                // Phase 3: Clone session_id for checkpoint publishing (v8.11.0)
-                let session_id_for_publish = tracker.session_id.clone();
+                let started = Self::start_claim(job_id, tracker, plan);
 
                 drop(trackers); // Release lock for async operation
 
@@ -1538,45 +1842,24 @@ impl CheckpointManager {
                 // before calling completeSessionJob, otherwise contract thinks 0 tokens used!
                 info!("🔒 [SYNC-FINAL] Submitting final checkpoint for job {} (waiting for confirmation)...", job_id);
 
-                // Phase 4: Get content hashes for real proof binding (v8.10.0+)
-                let content_hashes = self.get_content_hashes(job_id).await;
-
-                let submission_result = Self::submit_checkpoint_async(
-                    self.web3_client.clone(),
-                    self.s5_storage.clone(),
-                    self.proof_system_address,
-                    self.host_address,
+                // DX1 (D7): the claim, and the re-read and fitted claim a
+                // refusal `Over dep` gets, are awaited here, so that whatever
+                // fits lands BEFORE `completeSessionJob` is sent. It runs in
+                // its own task: a caller dropped while it waits cannot leave
+                // the claim slot held with its result never applied.
+                let run = self.claim_run();
+                let submission_result = match tokio::spawn(Self::run_claim(
+                    run,
                     job_id,
-                    tokens_to_submit,
-                    content_hashes,
-                    session_id_for_publish,
-                    self.checkpoint_publisher.clone(),
-                    previous_checkpoint,
-                    self.proof_cache.clone(),
-                )
-                .await;
-
-                // Update tracker based on result
-                let mut trackers = self.job_trackers.write().await;
-                if let Some(tracker) = trackers.get_mut(&job_id) {
-                    tracker.submission_in_progress = false;
-                    tracker.submission_started_at = None;
-
-                    if let Err(ref e) = submission_result {
-                        error!(
-                            "❌ [SYNC-FINAL] Failed to submit final checkpoint for job {}: {}",
-                            job_id, e
-                        );
-                        tracker.last_checkpoint = previous_checkpoint;
-                    } else {
-                        tracker.last_proof_timestamp = Some(std::time::Instant::now());
-                        info!(
-                            "✅ [SYNC-FINAL] Successfully submitted proof of {} tokens for job {}",
-                            tokens_to_submit, job_id
-                        );
-                    }
-                }
-                drop(trackers);
+                    started,
+                    None,
+                    ClaimAt::Completion,
+                ))
+                .await
+                {
+                    Ok(result) => result,
+                    Err(e) => Err(anyhow!("final checkpoint task ended: {}", e)),
+                };
 
                 // Propagate the error if submission failed
                 if let Err(e) = submission_result {
@@ -1616,13 +1899,7 @@ impl CheckpointManager {
     /// FULLY ASYNC: Spawns background task immediately without blocking for locks
     pub async fn force_checkpoint(&self, job_id: u64) -> Result<()> {
         // Clone all necessary data BEFORE spawning to avoid blocking
-        let job_trackers = self.job_trackers.clone();
-        let web3_client = self.web3_client.clone();
-        let proof_system_address = self.proof_system_address;
-        let host_address = self.host_address;
-        let s5_storage = self.s5_storage.clone();
-        let checkpoint_publisher = self.checkpoint_publisher.clone();
-        let proof_cache = self.proof_cache.clone();
+        let run = self.claim_run();
 
         // Phase 4: Get content hashes before spawning (v8.10.0+)
         let content_hashes = self.get_content_hashes(job_id).await;
@@ -1641,56 +1918,36 @@ impl CheckpointManager {
             );
 
             // Acquire lock inside the spawned task (not blocking caller)
-            let mut trackers = job_trackers.write().await;
+            let mut trackers = run.job_trackers.write().await;
 
-            let (tokens_to_submit, previous_checkpoint, session_id_for_publish) = if let Some(
-                tracker,
-            ) =
-                trackers.get_mut(&job_id)
-            {
-                let tokens_since_checkpoint = tracker.tokens_generated - tracker.last_checkpoint;
-
+            let started = if let Some(tracker) = trackers.get_mut(&job_id) {
                 // Skip if submission in progress or not enough tokens
                 if tracker.submission_in_progress {
                     return;
                 }
-                if tokens_since_checkpoint < MIN_PROVEN_TOKENS {
+                // DX1 (D5): the turn-end rules (nothing under MIN_PROVEN_TOKENS,
+                // a first claim raised to proofInterval, the cut to the
+                // deposit's room) are the one copy in `plan_claim`.
+                let Some(plan) = deposit_ledger::plan_claim(&tracker.ledger(), ClaimAt::TurnEnd)
+                else {
                     return;
-                }
+                };
 
                 // We have enough tokens to submit
-                let mut tokens_to_submit = tokens_since_checkpoint;
-                let previous_checkpoint = tracker.last_checkpoint;
-                let is_first_checkpoint = previous_checkpoint == 0;
-
-                // v8.14.2: Use session's proofInterval for minimum billing
-                let min_billable_tokens = tracker.proof_interval;
-                if is_first_checkpoint && tokens_to_submit < min_billable_tokens {
+                if plan.amount > plan.delta {
                     info!(
                         "📝 [FORCE-CHECKPOINT-BG] Padding FIRST checkpoint from {} to {} tokens (proofInterval) for job {}",
-                        tokens_to_submit, min_billable_tokens, job_id
+                        plan.delta, plan.amount, job_id
                     );
-                    tokens_to_submit = min_billable_tokens;
                 }
 
                 info!(
                     "📤 [FORCE-CHECKPOINT-BG] Submitting {} new tokens for job {} (total: {})",
-                    tokens_to_submit, job_id, tracker.tokens_generated
+                    plan.amount, job_id, tracker.tokens_generated
                 );
 
                 // Mark as in progress and update checkpoint
-                tracker.submission_in_progress = true;
-                tracker.submission_started_at = Some(std::time::Instant::now());
-                tracker.last_checkpoint = tracker.tokens_generated;
-
-                // Phase 3: Clone session_id for checkpoint publishing (v8.11.0)
-                let session_id_for_publish = tracker.session_id.clone();
-
-                (
-                    tokens_to_submit,
-                    previous_checkpoint,
-                    session_id_for_publish,
-                )
+                Self::start_claim(job_id, tracker, plan)
             } else {
                 info!(
                     "⚠️ [FORCE-CHECKPOINT-BG] No tracker found for job {}",
@@ -1703,39 +1960,652 @@ impl CheckpointManager {
             drop(trackers);
 
             // Submit checkpoint (this is the slow part)
-            let submission_result = Self::submit_checkpoint_async(
-                web3_client,
-                s5_storage,
-                proof_system_address,
-                host_address,
+            let _ = Self::run_claim(
+                run,
                 job_id,
-                tokens_to_submit,
-                content_hashes,
-                session_id_for_publish,
-                checkpoint_publisher,
-                previous_checkpoint,
-                proof_cache,
+                started,
+                Some(content_hashes),
+                ClaimAt::TurnEnd,
             )
             .await;
-
-            // Update tracker based on result
-            let mut trackers = job_trackers.write().await;
-            if let Some(tracker) = trackers.get_mut(&job_id) {
-                tracker.submission_in_progress = false;
-                tracker.submission_started_at = None;
-
-                if let Err(e) = submission_result {
-                    error!("❌ [FORCE-CHECKPOINT-BG] Failed for job {}: {}", job_id, e);
-                    tracker.last_checkpoint = previous_checkpoint;
-                } else {
-                    tracker.last_proof_timestamp = Some(std::time::Instant::now());
-                    info!("✅ [FORCE-CHECKPOINT-BG] Success for job {}", job_id);
-                }
-            }
         });
 
         Ok(())
     }
+
+    // ========================================================================
+    // DX1: the deposit ledger (docs/development/IMPLEMENTATION-DEPOSIT-EXHAUSTION.md)
+    // ========================================================================
+
+    /// The clones a claim runs on (see [`ClaimRun`]).
+    fn claim_run(&self) -> ClaimRun {
+        ClaimRun {
+            job_trackers: self.job_trackers.clone(),
+            claims: self.claims.clone(),
+            content_hashes: self.content_hashes.clone(),
+            settled_sessions: self.settled_sessions.clone(),
+        }
+    }
+
+    /// A planned claim becomes the tracker's claim in flight: the slot is
+    /// taken and the plan charged, in the caller's lock step. The slot is
+    /// given up only by `run_claim`, which every caller hands the result to.
+    fn start_claim(job_id: u64, tracker: &mut JobTokenTracker, plan: ClaimPlan) -> StartedClaim {
+        let previous_checkpoint = tracker.last_checkpoint;
+        tracker.submission_in_progress = true;
+        tracker.submission_started_at = Some(std::time::Instant::now());
+        tracker.claim_started(&plan);
+        if plan.amount < plan.delta {
+            // D5's cut: the claim covers every counted token and bills only
+            // what the deposit still takes. Said once, with the numbers.
+            warn!(
+                "[DX1] job {}: {} tokens served and not claimable (a claim of {} covers {} counted tokens; the deposit takes no more)",
+                job_id,
+                plan.delta - plan.amount,
+                plan.amount,
+                plan.delta
+            );
+        }
+        StartedClaim {
+            plan,
+            previous_checkpoint,
+            session_id: tracker.session_id.clone(),
+        }
+    }
+
+    /// D5's tail, for the step that applies a claim's result or finds the
+    /// slot free: on a ledger at zero there is no next turn to carry a
+    /// remainder, so it is claimed now. The slot is taken in the CALLER'S lock
+    /// step (handed over, never free in between), so a completion polling the
+    /// slot cannot pass between the two claims and skip its own final claim.
+    fn tail_in_this_step(job_id: u64, tracker: &mut JobTokenTracker) -> Option<StartedClaim> {
+        let view = tracker.ledger();
+        if !deposit_ledger::tail_due(&view) {
+            return None;
+        }
+        let plan = deposit_ledger::plan_claim(&view, ClaimAt::TurnEnd)?;
+        info!(
+            "[DX1] job {}: the deposit is used up; claiming the last {} tokens now",
+            job_id, plan.amount
+        );
+        Some(Self::start_claim(job_id, tracker, plan))
+    }
+
+    /// The session record, read through the seam and bounded (D2): each read
+    /// is given 4 s, and one that failed in transport is tried once more
+    /// after 0.5 s. The read runs in its own task, so a panic in it is a
+    /// failed read and not the end of the caller.
+    async fn read_session_bounded(
+        claims: &Arc<dyn ClaimChain>,
+        job_id: u64,
+    ) -> std::result::Result<Vec<u8>, String> {
+        let mut failure = String::new();
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(DEPOSIT_READ_RETRY_DELAY).await;
+            }
+            let chain = claims.clone();
+            let mut read = tokio::spawn(async move { chain.session_raw(job_id).await });
+            match tokio::time::timeout(DEPOSIT_READ_TIMEOUT, &mut read).await {
+                Ok(Ok(Ok(raw))) => return Ok(raw),
+                Ok(Ok(Err(e))) => failure = e.to_string(),
+                Ok(Err(e)) => failure = format!("the read task ended: {}", e),
+                Err(_) => {
+                    read.abort();
+                    failure = format!("no answer in {} s", DEPOSIT_READ_TIMEOUT.as_secs());
+                }
+            }
+        }
+        Err(failure)
+    }
+
+    /// One submit through the seam, in an inner task that this one awaits
+    /// (D7): a panic or an abort of the claim's body comes back as an
+    /// ordinary failure, so the caller always applies a result and the claim
+    /// slot cannot stay held for ever.
+    async fn submit_in_task(
+        claims: &Arc<dyn ClaimChain>,
+        request: ClaimRequest,
+    ) -> std::result::Result<(), ClaimError> {
+        let chain = claims.clone();
+        match tokio::spawn(async move { chain.submit_claim(request).await }).await {
+            Ok(result) => result,
+            Err(e) => Err(ClaimError::Other(format!("the claim task ended: {}", e))),
+        }
+    }
+
+    /// Run one started claim to its end. Shared by the three claim sites
+    /// (threshold, turn end, completion); `at` names the site.
+    ///
+    /// On success the result is applied and, in the SAME lock step, D5's tail
+    /// is started if it is due (never after a completion's claim, which is
+    /// the last). A refusal `Over dep` gets D7's five steps in their order;
+    /// any other failure gets the rollback it always had, with `claimed`
+    /// taken back by the claim's amount. Returns the result of the site's own
+    /// claim: `Ok` when it, or the fitted claim that replaced it, was sent.
+    async fn run_claim(
+        run: ClaimRun,
+        job_id: u64,
+        first: StartedClaim,
+        first_hashes: Option<Option<([u8; 32], [u8; 32])>>,
+        at: ClaimAt,
+    ) -> Result<()> {
+        let mut claim = first;
+        let mut hashes = first_hashes;
+        // `claim` is D7's fitted claim: it is not followed up a second time.
+        let mut fitted = false;
+        let mut verdict: Option<Result<()>> = None;
+        loop {
+            // Phase 4: content hashes for real proof binding (v8.10.0+), fresh
+            // for every claim unless the site read them before it spawned.
+            let content_hashes = match hashes.take() {
+                Some(read_ahead) => read_ahead,
+                None => run.content_hashes.get_content_hashes(job_id).await,
+            };
+            let outcome = Self::submit_in_task(
+                &run.claims,
+                ClaimRequest {
+                    job_id,
+                    amount: claim.plan.amount,
+                    content_hashes,
+                    session_id: claim.session_id.clone(),
+                    previous_checkpoint: claim.previous_checkpoint,
+                },
+            )
+            .await;
+
+            // A refusal `Not active` is not believed on its text alone: the
+            // contract's source is not in this repo, and another check on the
+            // same call may answer with the same words. The session record is
+            // read (the bounded read D7 uses) before the lock is taken. The
+            // claim slot is still held here, so no other claim of this job
+            // can start during the read. `Ok(true)`: the record says the
+            // session has ended.
+            let not_active_check = if matches!(outcome, Err(ClaimError::NotActive(_))) {
+                Some(match Self::read_session_bounded(&run.claims, job_id).await {
+                    Ok(raw) => deposit_ledger::read_record(&raw, job_id)
+                        .map(|record| record.status != SessionStatus::Active)
+                        .map_err(|e| format!("{:?}", e)),
+                    Err(e) => Err(e),
+                })
+            } else {
+                None
+            };
+
+            // Update tracker based on result
+            let mut trackers = run.job_trackers.write().await;
+            let Some(tracker) = trackers.get_mut(&job_id) else {
+                // A settlement removed the tracker: nothing is left to apply.
+                return verdict
+                    .unwrap_or_else(|| outcome.map_err(|e| anyhow!("{}", e.text())));
+            };
+            let failure = match outcome {
+                Ok(()) => {
+                    // Update timestamp to track when this proof was submitted (for dispute window)
+                    tracker.last_proof_timestamp = Some(std::time::Instant::now());
+                    match at {
+                        ClaimAt::Threshold => info!(
+                            "✅ [ASYNC] Checkpoint submitted successfully for job {} - dispute window starts now",
+                            job_id
+                        ),
+                        ClaimAt::TurnEnd => {
+                            info!("✅ [FORCE-CHECKPOINT-BG] Success for job {}", job_id)
+                        }
+                        ClaimAt::Completion => info!(
+                            "✅ [SYNC-FINAL] Successfully submitted proof of {} tokens for job {}",
+                            claim.plan.amount, job_id
+                        ),
+                    }
+                    verdict.get_or_insert(Ok(()));
+                    // A claim landed: the delayed retries start again at 0.
+                    tracker.tail_retries = 0;
+                    let tail = if at == ClaimAt::Completion {
+                        None
+                    } else {
+                        Self::tail_in_this_step(job_id, tracker)
+                    };
+                    match tail {
+                        Some(next) => {
+                            // The slot goes straight to the tail claim.
+                            claim = next;
+                            fitted = false;
+                            continue;
+                        }
+                        None => {
+                            tracker.release_slot();
+                            break;
+                        }
+                    }
+                }
+                Err(failure) => failure,
+            };
+
+            // D7: a refusal `Over dep` is read against the chain once. A
+            // background claim refused on a ledger that is already closed is
+            // not followed up (step 5); the completion's own final claim
+            // always is, closed ledger or not.
+            let over_deposit = matches!(failure, ClaimError::OverDep(_));
+            // 8.75.1 (E2): `Not active` is final once the session record
+            // agrees: the session has ended on chain, so the same proof would
+            // revert at every retry. A refusal the record does not confirm
+            // (the session reads as Active, or the read failed) is an
+            // ordinary failure.
+            let not_active = matches!(failure, ClaimError::NotActive(_));
+            let ended_on_chain = not_active && matches!(not_active_check, Some(Ok(true)));
+            let follow_up = over_deposit && !fitted && (at == ClaimAt::Completion || !tracker.closed);
+            if !follow_up {
+                // Rollback to previous checkpoint value so we can retry
+                tracker.claim_failed(&claim.plan);
+                tracker.release_slot();
+                match at {
+                    ClaimAt::Threshold => {
+                        error!(
+                            "Failed to submit checkpoint for job {}: {}",
+                            job_id,
+                            failure.text()
+                        );
+                        warn!(
+                            "Rolled back checkpoint for job {} to {} tokens (will retry on next token)",
+                            job_id, tracker.last_checkpoint
+                        );
+                    }
+                    ClaimAt::TurnEnd => error!(
+                        "❌ [FORCE-CHECKPOINT-BG] Failed for job {}: {}",
+                        job_id,
+                        failure.text()
+                    ),
+                    ClaimAt::Completion => error!(
+                        "❌ [SYNC-FINAL] Failed to submit final checkpoint for job {}: {}",
+                        job_id,
+                        failure.text()
+                    ),
+                }
+                // D5: "retry on the next token" needs a next token, and a
+                // ledger that grants nothing more will not get one. There the
+                // turn-end claim is tried again after a delay, a few times.
+                // Not after `Over dep` (the same proof would be refused
+                // again), and not from the completion's claim, which is the
+                // last: its caller is told of the failure instead.
+                if not_active && !ended_on_chain {
+                    // Said once, so that a contract which uses these words
+                    // for another check shows up in the log.
+                    match &not_active_check {
+                        Some(Err(why)) => warn!(
+                            "[DX1] job {}: the chain answered `Not active` and the session could not be read to confirm it ({}); handled as an ordinary failure",
+                            job_id, why
+                        ),
+                        _ => warn!(
+                            "[DX1] job {}: the chain answered `Not active` for a session it reports as Active; handled as an ordinary failure",
+                            job_id
+                        ),
+                    }
+                }
+                if ended_on_chain {
+                    // E2: no retry. A background claim closes
+                    // the ledger, so nothing more is granted on it; the
+                    // completion's own claim fails as any other does. E3: the
+                    // settled registry is told, so that later turns are
+                    // refused `SESSION_SETTLED` and not `DEPOSIT_EXHAUSTED`.
+                    if at != ClaimAt::Completion {
+                        tracker.closed = true;
+                    }
+                    warn!(
+                        "[DX1] job {}: a claim was refused `Not active` and the session record confirms it; the session has ended on chain, the claim is not retried",
+                        job_id
+                    );
+                    run.settled_sessions.announce(
+                        job_id,
+                        crate::api::session_settled::reason::SETTLED_ON_CHAIN,
+                    );
+                } else if !over_deposit
+                    && at != ClaimAt::Completion
+                    && deposit_ledger::tail_due(&tracker.ledger())
+                {
+                    if tracker.tail_retries < TAIL_RETRY_LIMIT {
+                        tracker.tail_retries += 1;
+                        warn!(
+                            "[DX1] job {}: the deposit is used up and the claim failed; retry {} of {} in {} s",
+                            job_id,
+                            tracker.tail_retries,
+                            TAIL_RETRY_LIMIT,
+                            TAIL_RETRY_DELAY.as_secs()
+                        );
+                        Self::schedule_tail_retry(run.clone(), job_id);
+                    } else {
+                        warn!(
+                            "[DX1] job {}: the claim failed again after {} retries; {} tokens stay unclaimed until the completion",
+                            job_id,
+                            TAIL_RETRY_LIMIT,
+                            tracker.tokens_generated.saturating_sub(tracker.last_checkpoint)
+                        );
+                    }
+                }
+                verdict.get_or_insert(Err(anyhow!("{}", failure.text())));
+                break;
+            }
+
+            // Step 1, in the step that applies the refusal: the ledger is
+            // CLOSED and the claim slot STAYS HELD. `last_checkpoint` is rolled
+            // back; `claimed` is not touched yet. The next count comes 10 ms
+            // after a rollback, so anything left open here would be used
+            // before the chain has answered.
+            tracker.closed = true;
+            tracker.last_checkpoint = tracker.last_checkpoint.saturating_sub(claim.plan.delta);
+            warn!(
+                "[DX1] job {}: a claim of {} tokens was refused `Over dep`; the ledger is closed and the session is read again",
+                job_id, claim.plan.amount
+            );
+            // Step 2: the lock is released for the read.
+            drop(trackers);
+            let reread = match Self::read_session_bounded(&run.claims, job_id).await {
+                Ok(raw) => deposit_ledger::read_record(&raw, job_id).map_err(|e| format!("{:?}", e)),
+                Err(e) => Err(e),
+            };
+
+            // Step 3, under the lock again.
+            let mut trackers = run.job_trackers.write().await;
+            let Some(tracker) = trackers.get_mut(&job_id) else {
+                return Err(anyhow!("{}", failure.text()));
+            };
+            let record = match reread {
+                Ok(record) => record,
+                Err(why) => {
+                    // The refused amount is taken back, as for any failure.
+                    // The ledger stays closed, and the unclaimed tokens are
+                    // left for the completion's claim.
+                    tracker.claimed = tracker.claimed.saturating_sub(claim.plan.amount);
+                    tracker.release_slot();
+                    warn!(
+                        "[DX1] job {}: the session could not be read again after the refusal ({}); {} tokens stay unclaimed until the completion",
+                        job_id,
+                        why,
+                        tracker.tokens_generated.saturating_sub(tracker.last_checkpoint)
+                    );
+                    verdict.get_or_insert(Err(anyhow!("{}", failure.text())));
+                    break;
+                }
+            };
+            if record.status != SessionStatus::Active {
+                // The session has ended on chain (a client that completes
+                // after its reply was cut). A fitted proof would only revert
+                // `Not active`, so none is built: the refused amount is taken
+                // back and the ledger stays closed, as for a failed re-read.
+                tracker.claimed = tracker.claimed.saturating_sub(claim.plan.amount);
+                tracker.release_slot();
+                warn!(
+                    "[DX1] job {}: the re-read after the refusal shows the session is no longer active; no fitted claim is made ({} tokens unclaimed)",
+                    job_id,
+                    tracker.tokens_generated.saturating_sub(tracker.last_checkpoint)
+                );
+                // 8.75.1 (E3): the settled registry is told, as at the gate.
+                // Without this every later turn is refused `DEPOSIT_EXHAUSTED`
+                // by the closed ledger, which is the wrong reason.
+                info!(
+                    "[DX1] job {}: recorded as ended on chain after the re-read",
+                    job_id
+                );
+                run.settled_sessions
+                    .announce(job_id, crate::api::session_settled::reason::SETTLED_ON_CHAIN);
+                verdict.get_or_insert(Err(anyhow!("{}", failure.text())));
+                break;
+            }
+            // The chain's figure replaces the node's idea of what is billed,
+            // and `claimed` starts again at 0. Safe only because the slot was
+            // held throughout: no other claim of this tracker can be out. A
+            // tracker with no budget takes the record as its budget.
+            let fresh = Budget::from_record(&record);
+            match tracker.budget.as_mut() {
+                Some(budget) => {
+                    budget.cap = fresh.cap;
+                    budget.re_anchor(fresh.base);
+                }
+                None => tracker.budget = Some(fresh),
+            }
+            tracker.claimed = 0;
+            let view = tracker.ledger();
+            let fit_at = if at == ClaimAt::Completion {
+                ClaimAt::Completion
+            } else {
+                // Not `Threshold`: a closed ledger plans nothing from a count.
+                ClaimAt::TurnEnd
+            };
+            let fit = deposit_ledger::plan_claim(&view, fit_at);
+            info!(
+                "[DX1] job {}: refused proof re-read: chain tokensUsed {}, cap {}, counted {}, unclaimed {}; claim that fits: {}",
+                job_id,
+                fresh.base,
+                fresh.cap,
+                view.counted,
+                view.unclaimed(),
+                fit.map(|plan| plan.amount).unwrap_or(0)
+            );
+            match fit {
+                Some(plan) => {
+                    // Step 4: the fitted claim is this tracker's claim now;
+                    // the slot was never free.
+                    claim = Self::start_claim(job_id, tracker, plan);
+                    fitted = true;
+                }
+                None => {
+                    // Nothing fits: the slot is released in this same step.
+                    tracker.release_slot();
+                    warn!(
+                        "[DX1] job {}: {} tokens served and not claimable (the deposit takes no further proof)",
+                        job_id,
+                        view.unclaimed()
+                    );
+                    verdict.get_or_insert(Err(anyhow!("{}", failure.text())));
+                    break;
+                }
+            }
+        }
+        verdict.unwrap_or(Ok(()))
+    }
+
+    /// D5: claim the tail of a used-up deposit now, if it is due. For the
+    /// lump paths (a REST reply, an image), which count once and have no turn
+    /// end of their own: called after the count and after the reservation is
+    /// dropped. `true` when a claim was started.
+    pub async fn claim_tail_if_spent(&self, job_id: u64) -> bool {
+        Self::claim_tail_over(self.claim_run(), job_id).await
+    }
+
+    async fn claim_tail_over(run: ClaimRun, job_id: u64) -> bool {
+        let started = {
+            let mut trackers = run.job_trackers.write().await;
+            let Some(tracker) = trackers.get_mut(&job_id) else {
+                return false;
+            };
+            if tracker.submission_in_progress {
+                // The claim in flight runs the same check when it lands.
+                return false;
+            }
+            match Self::tail_in_this_step(job_id, tracker) {
+                Some(started) => started,
+                None => return false,
+            }
+        };
+        // Nothing is awaited between taking the slot and this spawn.
+        tokio::spawn(async move {
+            let _ = Self::run_claim(run, job_id, started, None, ClaimAt::TurnEnd).await;
+        });
+        true
+    }
+
+    /// D5: one delayed retry of the tail claim, for `run_claim`'s failure
+    /// arm. When it wakes it does what `claim_tail_if_spent` does: the slot
+    /// is taken in its own lock step, and only if the tail is still due (a
+    /// completion or a settlement in the meantime leaves it nothing to do).
+    /// A plain function with a boxed future: `run_claim` schedules it and it
+    /// ends in `run_claim`, which an `async fn` calling itself cannot express.
+    fn schedule_tail_retry(run: ClaimRun, job_id: u64) {
+        let retry: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+            Box::pin(async move {
+                tokio::time::sleep(TAIL_RETRY_DELAY).await;
+                let _ = Self::claim_tail_over(run, job_id).await;
+            });
+        tokio::spawn(retry);
+    }
+
+    /// D2: may a turn on `job_id` start? Called after the caller's settled
+    /// gate and before any work for the turn.
+    ///
+    /// A job with a tracker is decided from its ledger, with no chain read.
+    /// Otherwise the session record is read once and the ledger opened from
+    /// it. A refusal leaves nothing behind except for `Exhausted`, whose
+    /// ledger stays open (and is kept out of the sweeper's registry until it
+    /// counts).
+    pub async fn deposit_gate(&self, job_id: u64) -> std::result::Result<(), DepositRefusal> {
+        if let Some(decision) = self.gate_on_open_ledger(job_id).await {
+            return decision;
+        }
+        // Step 1: no tracker yet, so the chain is read.
+        let raw = match Self::read_session_bounded(&self.claims, job_id).await {
+            Ok(raw) => raw,
+            Err(why) => {
+                warn!(
+                    "[DX1] job {}: the session's deposit could not be read ({}); the turn is refused",
+                    job_id, why
+                );
+                return Err(DepositRefusal::CheckFailed);
+            }
+        };
+        let record = match deposit_ledger::read_record(&raw, job_id) {
+            Ok(record) => record,
+            Err(RecordError::NotThisJob) => {
+                // An answer, not a fault of the read: not tried again.
+                warn!(
+                    "[DX1] job {}: the chain holds no session of this id; the turn is refused",
+                    job_id
+                );
+                return Err(DepositRefusal::CheckFailed);
+            }
+            Err(RecordError::Malformed(why)) => {
+                warn!(
+                    "[DX1] job {}: the session record is not readable ({}); the turn is refused",
+                    job_id, why
+                );
+                return Err(DepositRefusal::CheckFailed);
+            }
+        };
+        match deposit_ledger::gate_decision(&record) {
+            GateOpen::NotActive => {
+                // Step 2: it ended on chain and this process did not know
+                // (typically after a restart). Every later frame is refused
+                // by the settled gates once the registry has heard.
+                self.settled_sessions.announce(
+                    job_id,
+                    crate::api::session_settled::reason::SETTLED_ON_CHAIN,
+                );
+                Err(DepositRefusal::Settled)
+            }
+            // Step 3.
+            GateOpen::BelowMinimum { minimum } => Err(DepositRefusal::BelowMinimum { minimum }),
+            GateOpen::Open(budget) => {
+                // Step 4. Insert if absent: a second gate that opened the same
+                // job at the same moment keeps the first's tracker, which may
+                // already hold reservations and counts.
+                let mut trackers = self.job_trackers.write().await;
+                let tracker = trackers.entry(job_id).or_insert_with(|| {
+                    info!(
+                        "[DX1] job {}: ledger opened (cap {} tokens, base {}, proofInterval {})",
+                        job_id, budget.cap, budget.base, budget.proof_interval
+                    );
+                    JobTokenTracker {
+                        job_id,
+                        tokens_generated: 0,
+                        last_checkpoint: 0,
+                        session_id: None,
+                        submission_in_progress: false,
+                        last_proof_timestamp: None,
+                        submission_started_at: None,
+                        proof_interval: budget.proof_interval,
+                        budget: Some(budget),
+                        claimed: 0,
+                        reserved: Arc::new(AtomicU64::new(0)),
+                        closed: false,
+                        no_budget_logged: false,
+                        tail_retries: 0,
+                    }
+                });
+                if deposit_ledger::grantable(&tracker.ledger()) == 0 {
+                    Err(DepositRefusal::Exhausted)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// The gate's decision for a job that has a tracker; `None` when it has
+    /// none. A tracker with no budget (created by a count with no gate before
+    /// it) serves the turn as before DX1, which is said once per job.
+    async fn gate_on_open_ledger(
+        &self,
+        job_id: u64,
+    ) -> Option<std::result::Result<(), DepositRefusal>> {
+        let mut trackers = self.job_trackers.write().await;
+        let tracker = trackers.get_mut(&job_id)?;
+        if deposit_ledger::grantable(&tracker.ledger()) == 0 {
+            return Some(Err(DepositRefusal::Exhausted));
+        }
+        if tracker.budget.is_none() && !tracker.no_budget_logged {
+            tracker.no_budget_logged = true;
+            info!(
+                "[DX1] job {}: its tracker has no deposit budget (no gate opened it); served as before",
+                job_id
+            );
+        }
+        Some(Ok(()))
+    }
+
+    /// D3: ask the ledger for exactly `tokens` (one, for a frame about to be
+    /// sent; a picture's cost). All or nothing.
+    pub async fn reserve(&self, job_id: u64, tokens: u64) -> Reserve {
+        self.reserve_tokens(job_id, tokens, false).await
+    }
+
+    /// D6: ask for up to `tokens` and be granted what the deposit can pay
+    /// (the REST lump, whose engine is then run with the grant as its
+    /// `max_tokens`). A grant of 0 is `UsedUp`.
+    pub async fn reserve_up_to(&self, job_id: u64, tokens: u64) -> Reserve {
+        self.reserve_tokens(job_id, tokens, true).await
+    }
+
+    async fn reserve_tokens(&self, job_id: u64, tokens: u64, in_part: bool) -> Reserve {
+        // The write lock: `reserved` goes up only here, in the step that
+        // decides the grant, so two turns cannot both be granted "the last
+        // token". A tracker with no budget grants everything; its
+        // reservations are kept all the same, since D7 can give it a budget.
+        let mut trackers = self.job_trackers.write().await;
+        let Some(tracker) = trackers.get_mut(&job_id) else {
+            return Reserve::Gone;
+        };
+        let grantable = deposit_ledger::grantable(&tracker.ledger());
+        let grant = if in_part {
+            tokens.min(grantable)
+        } else if tokens <= grantable {
+            tokens
+        } else {
+            0
+        };
+        if grant == 0 {
+            return Reserve::UsedUp;
+        }
+        let _ = tracker
+            .reserved
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |now| {
+                Some(now.saturating_add(grant))
+            });
+        Reserve::Granted(Reservation {
+            reserved: tracker.reserved.clone(),
+            held: grant,
+        })
+    }
+
+    // ========================================================================
+    // End DX1
+    // ========================================================================
 
     /// SCI-C D17: the contract's dispute window read now, never below the
     /// value resolved at startup (a failed startup read fell back to 30 s).
@@ -1752,8 +2622,17 @@ impl CheckpointManager {
 
     /// SCI-C D17: the jobs holding a token tracker (retained until settled, D9),
     /// for the expiry sweeper's registry. A snapshot; no lock is held after.
+    /// DX1 (D1): a tracker that never counted and never claimed (a ledger a
+    /// gate opened for a turn that was refused or sent nothing) is left out,
+    /// so the node does not complete a session it never billed.
     pub async fn tracked_job_ids(&self) -> Vec<u64> {
-        self.job_trackers.read().await.keys().copied().collect()
+        self.job_trackers
+            .read()
+            .await
+            .iter()
+            .filter(|(_, tracker)| tracker.tokens_generated > 0 || tracker.claimed > 0)
+            .map(|(job_id, _)| *job_id)
+            .collect()
     }
 
     /// Get current token count for a job
@@ -2001,58 +2880,19 @@ impl CheckpointManager {
         }
     }
 
-    async fn complete_session_job_latched(
-        &self,
-        job_id: u64,
-        latch: OwnedMutexGuard<()>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        info!("[CHECKPOINT-MGR] 🎯 === STARTING PAYMENT SETTLEMENT PROCESS ===");
-        info!("[CHECKPOINT-MGR] Job ID: {}", job_id);
-        info!("[CHECKPOINT-MGR] This will trigger on-chain payment distribution");
-
-        // Debug: Check what trackers we have
-        {
-            let trackers = self.job_trackers.read().await;
-            info!(
-                "[CHECKPOINT-MGR] 📊 Current tracked jobs: {:?}",
-                trackers.keys().collect::<Vec<_>>()
-            );
-            if let Some(tracker) = trackers.get(&job_id) {
-                info!("[CHECKPOINT-MGR]   ✓ Job {} token tracking:", job_id);
-                info!(
-                    "[CHECKPOINT-MGR]     - Tokens generated: {}",
-                    tracker.tokens_generated
-                );
-                info!(
-                    "[CHECKPOINT-MGR]     - Last checkpoint at: {} tokens",
-                    tracker.last_checkpoint
-                );
-                info!(
-                    "[CHECKPOINT-MGR]     - Session ID: {:?}",
-                    tracker.session_id
-                );
-            } else if self.ltx_proof_jobs.read().await.contains(&job_id) {
-                // Expected: LTX/video sessions claim tokens via submitProofOfWork,
-                // not via LLM token tracking. Payment is unaffected.
-                info!(
-                    "[CHECKPOINT-MGR]   ✓ Job {} settled via an on-chain proof (LTX or transcode) (no LLM token tracker — expected)",
-                    job_id
-                );
-            } else {
-                warn!(
-                    "[CHECKPOINT-MGR]   ⚠️ Job {} has no LLM token tracker and no LTX proof — \
-                     nothing was billed for this session",
-                    job_id
-                );
-            }
-        }
-
+    /// The completion's wait for a claim in flight, then its own final claim.
+    /// The second wait (inside the final claim, for a claim that took the
+    /// slot after this poll) ends at this poll's deadline plus a short grace:
+    /// a slot that is never freed holds the completion for about 130 s, not
+    /// for two bounds of 120 s.
+    async fn final_claim_on_completion(&self, job_id: u64) -> Result<()> {
         // CRITICAL FIX: Wait for any in-flight background proof submission to complete
         // before attempting final checkpoint or settlement. This prevents the race condition
         // where settlement proceeds while a background proof task is still running.
         let max_wait = Duration::from_secs(120); // 2 minutes max wait
         let mut poll_interval = Duration::from_millis(500);
-        let wait_start = std::time::Instant::now();
+        // On tokio's clock, as the second wait is: the two share one deadline.
+        let wait_start = tokio::time::Instant::now();
         let mut poll_count: u32 = 0;
 
         loop {
@@ -2114,7 +2954,62 @@ impl CheckpointManager {
 
         // First submit any pending checkpoint - FORCE submission even if < MIN_PROVEN_TOKENS
         // When completing a session, we must submit whatever tokens we have
-        let checkpoint_result = self.force_checkpoint_on_completion(job_id).await;
+        self.force_checkpoint_on_completion_by(
+            job_id,
+            wait_start + max_wait + COMPLETION_SLOT_GRACE,
+        )
+        .await
+    }
+
+    async fn complete_session_job_latched(
+        &self,
+        job_id: u64,
+        latch: OwnedMutexGuard<()>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        info!("[CHECKPOINT-MGR] 🎯 === STARTING PAYMENT SETTLEMENT PROCESS ===");
+        info!("[CHECKPOINT-MGR] Job ID: {}", job_id);
+        info!("[CHECKPOINT-MGR] This will trigger on-chain payment distribution");
+
+        // Debug: Check what trackers we have
+        {
+            let trackers = self.job_trackers.read().await;
+            info!(
+                "[CHECKPOINT-MGR] 📊 Current tracked jobs: {:?}",
+                trackers.keys().collect::<Vec<_>>()
+            );
+            if let Some(tracker) = trackers.get(&job_id) {
+                info!("[CHECKPOINT-MGR]   ✓ Job {} token tracking:", job_id);
+                info!(
+                    "[CHECKPOINT-MGR]     - Tokens generated: {}",
+                    tracker.tokens_generated
+                );
+                info!(
+                    "[CHECKPOINT-MGR]     - Last checkpoint at: {} tokens",
+                    tracker.last_checkpoint
+                );
+                info!(
+                    "[CHECKPOINT-MGR]     - Session ID: {:?}",
+                    tracker.session_id
+                );
+            } else if self.ltx_proof_jobs.read().await.contains(&job_id) {
+                // Expected: LTX/video sessions claim tokens via submitProofOfWork,
+                // not via LLM token tracking. Payment is unaffected.
+                info!(
+                    "[CHECKPOINT-MGR]   ✓ Job {} settled via an on-chain proof (LTX or transcode) (no LLM token tracker — expected)",
+                    job_id
+                );
+            } else {
+                warn!(
+                    "[CHECKPOINT-MGR]   ⚠️ Job {} has no LLM token tracker and no LTX proof — \
+                     nothing was billed for this session",
+                    job_id
+                );
+            }
+        }
+
+        // The wait for a claim in flight and the final claim are one step
+        // with one deadline.
+        let checkpoint_result = self.final_claim_on_completion(job_id).await;
 
         // If checkpoint submission failed, we should still try to complete the session
         // but log the error
@@ -3600,6 +4495,7 @@ mod tests {
             dispute_window_secs: 30,
             completion_guard: Arc::new(CompletionGuard::new()),
             settled_sessions: Arc::new(crate::api::session_settled::SettledSessions::new()),
+            claims: Arc::new(ScriptedChain::default()),
         }
     }
 
@@ -3622,6 +4518,12 @@ mod tests {
                 last_proof_timestamp: None,
                 submission_started_at: None,
                 proof_interval: 100,
+                budget: None,
+                claimed: 0,
+                reserved: Arc::new(AtomicU64::new(0)),
+                closed: false,
+                no_budget_logged: false,
+                tail_retries: 0,
             },
         );
         if let Some(sid) = session_id {
@@ -3762,6 +4664,1900 @@ mod tests {
         assert!(publisher.get_session_state("77n").await.is_some());
     }
 
+    // ---- DX1.2: the deposit ledger, on a scripted chain ----
+    //
+    // Plan DX1 (`docs/development/IMPLEMENTATION-DEPOSIT-EXHAUSTION.md`),
+    // section 4 "In-module". Every test here was shown to fail by a named
+    // mutation: `temp/dx1/mutations/dx1.2-results.md`.
+
+    /// What the scripted chain was asked, in order.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Asked {
+        Read(u64),
+        Submit { job: u64, amount: u64, previous: u64 },
+    }
+
+    /// One scripted answer to a session read. A read with no step scripted
+    /// answers with the chain's current record.
+    enum ReadStep {
+        /// A transport failure.
+        Fail,
+        /// Wait for a permit, then answer with the current record.
+        Hold(Arc<tokio::sync::Semaphore>),
+        /// Never answer: an RPC that hangs.
+        Hang,
+    }
+
+    /// One scripted answer to a submit. A submit with no step scripted is `Ok`.
+    enum SubmitStep {
+        Ok,
+        OverDep,
+        Other,
+        /// 8.75.1 (E2): the chain's answer for a session that has ended.
+        NotActive,
+        Panic,
+        /// Wait for a permit, then go on as the inner step says.
+        Hold(Arc<tokio::sync::Semaphore>, Box<SubmitStep>),
+    }
+
+    /// The chain seam of D7, scripted: it can block a read, panic a submit,
+    /// and answer `Over dep`, another failure or `Ok` in sequence.
+    #[derive(Default)]
+    struct ScriptedChain {
+        record: std::sync::Mutex<Vec<u8>>,
+        reads: std::sync::Mutex<std::collections::VecDeque<ReadStep>>,
+        submits: std::sync::Mutex<std::collections::VecDeque<SubmitStep>>,
+        asked: std::sync::Mutex<Vec<Asked>>,
+    }
+
+    impl ScriptedChain {
+        fn set_record(&self, raw: Vec<u8>) {
+            *self.record.lock().unwrap() = raw;
+        }
+        fn script_reads(&self, steps: Vec<ReadStep>) {
+            self.reads.lock().unwrap().extend(steps);
+        }
+        fn script_submits(&self, steps: Vec<SubmitStep>) {
+            self.submits.lock().unwrap().extend(steps);
+        }
+        fn asked(&self) -> Vec<Asked> {
+            self.asked.lock().unwrap().clone()
+        }
+        /// The amounts of the claims submitted so far.
+        fn submitted(&self) -> Vec<u64> {
+            self.asked()
+                .iter()
+                .filter_map(|asked| match asked {
+                    Asked::Submit { amount, .. } => Some(*amount),
+                    Asked::Read(_) => None,
+                })
+                .collect()
+        }
+        fn reads(&self) -> usize {
+            self.asked()
+                .iter()
+                .filter(|asked| matches!(asked, Asked::Read(_)))
+                .count()
+        }
+        fn current(&self) -> Result<Vec<u8>> {
+            let raw = self.record.lock().unwrap().clone();
+            if raw.is_empty() {
+                return Err(anyhow!("scripted chain: no record"));
+            }
+            Ok(raw)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ClaimChain for ScriptedChain {
+        async fn session_raw(&self, job_id: u64) -> Result<Vec<u8>> {
+            self.asked.lock().unwrap().push(Asked::Read(job_id));
+            let step = self.reads.lock().unwrap().pop_front();
+            match step {
+                Some(ReadStep::Fail) => Err(anyhow!("scripted transport failure")),
+                Some(ReadStep::Hold(gate)) => {
+                    gate.acquire().await.unwrap().forget();
+                    self.current()
+                }
+                Some(ReadStep::Hang) => std::future::pending().await,
+                None => self.current(),
+            }
+        }
+
+        async fn submit_claim(&self, claim: ClaimRequest) -> std::result::Result<(), ClaimError> {
+            self.asked.lock().unwrap().push(Asked::Submit {
+                job: claim.job_id,
+                amount: claim.amount,
+                previous: claim.previous_checkpoint,
+            });
+            let scripted = self.submits.lock().unwrap().pop_front();
+            let mut step = scripted.unwrap_or(SubmitStep::Ok);
+            loop {
+                match step {
+                    SubmitStep::Hold(gate, then) => {
+                        gate.acquire().await.unwrap().forget();
+                        step = *then;
+                    }
+                    SubmitStep::Ok => return Ok(()),
+                    SubmitStep::OverDep => {
+                        return Err(ClaimError::OverDep(
+                            "Transaction send failed: execution reverted: Over dep".to_string(),
+                        ))
+                    }
+                    SubmitStep::Other => {
+                        return Err(ClaimError::Other("S5 upload failed".to_string()))
+                    }
+                    SubmitStep::NotActive => {
+                        return Err(claim_error_from(
+                            "Transaction send failed: execution reverted: Not active".to_string(),
+                        ))
+                    }
+                    SubmitStep::Panic => panic!("scripted: the claim's body panics"),
+                }
+            }
+        }
+    }
+
+    /// A manager on a scripted chain, and the chain.
+    async fn dx1_manager() -> (Arc<CheckpointManager>, Arc<ScriptedChain>) {
+        let chain = Arc::new(ScriptedChain::default());
+        let mut cm = d23_manager().await;
+        cm.claims = chain.clone();
+        (Arc::new(cm), chain)
+    }
+
+    /// A raw `sessionJobs` record at the page's terms (price 15,000, so 15
+    /// units of deposit pay for a token; proofInterval 1,000). Status: 0
+    /// Active, 1 Completed.
+    fn dx1_record(job_id: u64, cap: u64, tokens_used: u64, status: u64) -> Vec<u8> {
+        let mut raw = vec![0u8; crate::training::accept::SESSION_JOBS_HEAD_WORDS * 32];
+        let mut set = |i: usize, value: u64| {
+            U256::from(value).to_big_endian(&mut raw[i * 32..(i + 1) * 32]);
+        };
+        set(0, job_id);
+        set(4, cap * 15);
+        set(5, 15_000);
+        set(6, tokens_used);
+        set(10, 1_000);
+        set(12, status);
+        raw
+    }
+
+    fn dx1_budget(cap: u64, base: u64) -> Budget {
+        Budget {
+            cap,
+            base,
+            proof_interval: 1_000,
+        }
+    }
+
+    /// Put a tracker in mid-session: `counted` tokens, of which
+    /// `last_checkpoint` are claimed (and count as `claimed` of the deposit).
+    async fn dx1_seed(
+        cm: &CheckpointManager,
+        job_id: u64,
+        budget: Option<Budget>,
+        counted: u64,
+        last_checkpoint: u64,
+    ) {
+        cm.job_trackers.write().await.insert(
+            job_id,
+            JobTokenTracker {
+                job_id,
+                tokens_generated: counted,
+                last_checkpoint,
+                session_id: None,
+                submission_in_progress: false,
+                last_proof_timestamp: None,
+                submission_started_at: None,
+                proof_interval: 1_000,
+                budget,
+                claimed: last_checkpoint,
+                reserved: Arc::new(AtomicU64::new(0)),
+                closed: false,
+                no_budget_logged: false,
+                tail_retries: 0,
+            },
+        );
+    }
+
+    async fn dx1_tracker(cm: &CheckpointManager, job_id: u64) -> JobTokenTracker {
+        cm.job_trackers
+            .read()
+            .await
+            .get(&job_id)
+            .cloned()
+            .expect("the job has a tracker")
+    }
+
+    /// Wait (at most 5 s) until `done` holds.
+    async fn dx1_until(what: &str, mut done: impl FnMut() -> bool) {
+        let started = std::time::Instant::now();
+        while !done() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "timed out waiting for: {}",
+                what
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Wait until `claims` claims were submitted and the claim slot is free.
+    async fn dx1_settled(cm: &CheckpointManager, chain: &ScriptedChain, job_id: u64, claims: usize) {
+        dx1_until("the claims to be submitted", || {
+            chain.submitted().len() >= claims
+        })
+        .await;
+        let started = std::time::Instant::now();
+        while dx1_tracker(cm, job_id).await.submission_in_progress {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the claim slot of job {} stayed held",
+                job_id
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Give background tasks that are ready the time to run (to show that
+    /// they do NOT do something).
+    async fn dx1_pause() {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    /// A producer's frames as DX1.3 sends them: ask for one token, count it by
+    /// the unchanged call, then release the reservation's token. Stops at the
+    /// first token the ledger refuses; returns the frames sent.
+    async fn dx1_frames(cm: &CheckpointManager, job_id: u64, at_most: u64) -> u64 {
+        let mut sent = 0;
+        while sent < at_most {
+            let Reserve::Granted(mut reservation) = cm.reserve(job_id, 1).await else {
+                break;
+            };
+            cm.track_tokens_ahead(job_id, 1, None, None).await.unwrap();
+            reservation.release(1);
+            sent += 1;
+        }
+        sent
+    }
+
+    fn dx1_held(reserve: Reserve) -> Reservation {
+        match reserve {
+            Reserve::Granted(reservation) => reservation,
+            other => panic!("expected a grant, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn over_dep_is_recognised_by_the_revert_text() {
+        // mutation: the revert text not looked for (every refusal is then
+        // "another failure", rolled back and retried: job 1843's loop).
+        // The text is job 1843's own (`temp/ct1/paid/host-log-1843.txt:1559`).
+        let refused = "Transaction send failed: (code: 3, message: execution reverted: Over dep, data: Some(String(\"0x08c379a0\")))";
+        assert_eq!(
+            claim_error_from(refused.to_string()),
+            ClaimError::OverDep(refused.to_string())
+        );
+        for other in [
+            "Checkpoint publishing failed - proof NOT submitted: S5 upload failed",
+            "Transaction send failed: (code: 3, message: execution reverted: Low first, data: None)",
+            "Transaction send failed: nonce too low",
+        ] {
+            assert_eq!(
+                claim_error_from(other.to_string()),
+                ClaimError::Other(other.to_string())
+            );
+        }
+    }
+
+    // ---- the gate (D2) ----
+
+    #[tokio::test]
+    async fn the_gate_opens_the_ledger_from_one_read() {
+        // mutation: a second read per turn (the open ledger not asked first).
+        let (cm, chain) = dx1_manager().await;
+        chain.set_record(dx1_record(7, 40_000, 0, 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        let opened = dx1_tracker(&cm, 7).await;
+        assert_eq!(opened.budget, Some(dx1_budget(40_000, 0)));
+        assert_eq!(
+            (opened.tokens_generated, opened.claimed, opened.closed),
+            (0, 0, false)
+        );
+        assert_eq!(chain.asked(), vec![Asked::Read(7)]);
+        // Every later turn is decided from the ledger.
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        assert_eq!(chain.reads(), 1, "one read per session, not per turn");
+
+        // A tracker a count created has no budget: served, with no read.
+        d23_track(&cm, 8, None, 500, 0).await;
+        assert_eq!(cm.deposit_gate(8).await, Ok(()));
+        assert_eq!(dx1_tracker(&cm, 8).await.budget, None);
+        assert_eq!(chain.reads(), 1);
+
+        // A deposit with less than a proof of 100 left: the ledger is opened
+        // and the turn refused, now and later, from that one read.
+        chain.set_record(dx1_record(9, 40_000, 39_950, 0));
+        assert_eq!(cm.deposit_gate(9).await, Err(DepositRefusal::Exhausted));
+        assert_eq!(dx1_tracker(&cm, 9).await.budget, Some(dx1_budget(40_000, 39_950)));
+        assert_eq!(cm.deposit_gate(9).await, Err(DepositRefusal::Exhausted));
+        assert_eq!(chain.reads(), 2);
+
+        // A new session that cannot pay its own first claim: no tracker.
+        chain.set_record(dx1_record(10, 999, 0, 0));
+        assert_eq!(
+            cm.deposit_gate(10).await,
+            Err(DepositRefusal::BelowMinimum { minimum: 1_000 })
+        );
+        assert!(!cm.job_trackers.read().await.contains_key(&10));
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_refuses_and_leaves_no_tracker() {
+        // mutation: the tracker left behind by a refused read.
+        let (cm, chain) = dx1_manager().await;
+        chain.set_record(dx1_record(7, 40_000, 0, 0));
+        chain.script_reads(vec![ReadStep::Fail, ReadStep::Fail]);
+        let started = std::time::Instant::now();
+        assert_eq!(cm.deposit_gate(7).await, Err(DepositRefusal::CheckFailed));
+        assert_eq!(chain.reads(), 2, "a transport failure is tried once more");
+        assert!(started.elapsed() >= DEPOSIT_READ_RETRY_DELAY);
+        assert!(!cm.job_trackers.read().await.contains_key(&7));
+        // Nothing was left behind: the next turn reads again, and is served.
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        assert_eq!(chain.reads(), 3);
+
+        // A record that is not this job's is an answer: refused at once,
+        // with no second read.
+        let started = std::time::Instant::now();
+        assert_eq!(cm.deposit_gate(8).await, Err(DepositRefusal::CheckFailed));
+        assert_eq!(chain.reads(), 4);
+        assert!(started.elapsed() < DEPOSIT_READ_RETRY_DELAY);
+        assert!(!cm.job_trackers.read().await.contains_key(&8));
+    }
+
+    #[tokio::test]
+    async fn two_gates_at_once_keep_one_tracker() {
+        // mutation: insert replaces (the second gate's tracker wipes what the
+        // first already holds).
+        let (cm, chain) = dx1_manager().await;
+        chain.set_record(dx1_record(7, 40_000, 0, 0));
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        chain.script_reads(vec![ReadStep::Hold(hold.clone())]);
+        // The second gate is in its read when the first opens the ledger.
+        let second = {
+            let cm = cm.clone();
+            tokio::spawn(async move { cm.deposit_gate(7).await })
+        };
+        dx1_until("the second gate's read", || chain.reads() == 1).await;
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        let reservation = dx1_held(cm.reserve(7, 100).await);
+        cm.track_tokens(7, 50, None).await.unwrap();
+        let first = dx1_tracker(&cm, 7).await;
+
+        hold.add_permits(1);
+        assert_eq!(second.await.unwrap(), Ok(()));
+        let kept = dx1_tracker(&cm, 7).await;
+        assert_eq!(kept.tokens_generated, 50, "the first gate's tracker is kept");
+        assert!(Arc::ptr_eq(&kept.reserved, &first.reserved));
+        assert_eq!(kept.reserved.load(Ordering::Acquire), 100);
+        drop(reservation);
+        assert_eq!(kept.reserved.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn a_tracker_that_never_counted_is_not_in_the_sweepers_registry() {
+        // mutation: the filter removed (the sweeper would complete, with gas,
+        // a session this node never billed).
+        let (cm, chain) = dx1_manager().await;
+        chain.set_record(dx1_record(7, 40_000, 0, 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        chain.set_record(dx1_record(9, 40_000, 39_950, 0));
+        assert_eq!(cm.deposit_gate(9).await, Err(DepositRefusal::Exhausted));
+        assert!(cm.job_trackers.read().await.contains_key(&7));
+        assert!(cm.job_trackers.read().await.contains_key(&9));
+        assert_eq!(cm.tracked_job_ids().await, Vec::<u64>::new());
+        // The first count puts the job in the registry.
+        cm.track_tokens(7, 1, None).await.unwrap();
+        assert_eq!(cm.tracked_job_ids().await, vec![7]);
+        // So does a tracker whose every token is claimed.
+        dx1_seed(&cm, 11, Some(dx1_budget(40_000, 0)), 0, 0).await;
+        cm.job_trackers.write().await.get_mut(&11).unwrap().claimed = 1_000;
+        let mut jobs = cm.tracked_job_ids().await;
+        jobs.sort_unstable();
+        assert_eq!(jobs, vec![7, 11]);
+    }
+
+    #[tokio::test]
+    async fn the_gate_on_a_session_ended_on_chain_announces_it_and_leaves_no_tracker() {
+        // mutation: the `announce` dropped.
+        let registry = Arc::new(crate::api::session_settled::SettledSessions::new());
+        let chain = Arc::new(ScriptedChain::default());
+        let mut cm = d23_manager().await.with_settled_sessions(registry.clone());
+        cm.claims = chain.clone();
+        chain.set_record(dx1_record(7, 40_000, 39_400, 1));
+        assert_eq!(cm.deposit_gate(7).await, Err(DepositRefusal::Settled));
+        assert_eq!(
+            registry.reason_for(7),
+            Some(crate::api::session_settled::reason::SETTLED_ON_CHAIN)
+        );
+        assert!(
+            registry.enter_turn(7).is_err(),
+            "every later frame is refused by the settled gates"
+        );
+        assert!(!cm.job_trackers.read().await.contains_key(&7));
+    }
+
+    // ---- reservations (D3) ----
+
+    #[tokio::test]
+    async fn two_turns_reserving_on_one_job_are_granted_exactly_the_room_between_them() {
+        // mutation: the token not released after the count (the two turns
+        // are then granted half the room).
+        let (cm, chain) = dx1_manager().await;
+        chain.set_record(dx1_record(7, 3_000, 1_000, 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        let turn = |cm: Arc<CheckpointManager>| async move {
+            // The reservations are kept to the end, as a turn's billing keeps
+            // its own: what was released stays released.
+            let mut kept = Vec::new();
+            let mut sent = 0u64;
+            // Bounded, so that a ledger that never runs out fails and does not hang.
+            while sent < 10_000 {
+                let Reserve::Granted(mut reservation) = cm.reserve(7, 1).await else {
+                    break;
+                };
+                cm.track_tokens_ahead(7, 1, None, None).await.unwrap();
+                reservation.release(1);
+                kept.push(reservation);
+                sent += 1;
+                tokio::task::yield_now().await;
+            }
+            (sent, kept)
+        };
+        let one = tokio::spawn(turn(cm.clone()));
+        let two = tokio::spawn(turn(cm.clone()));
+        let (sent_one, kept_one) = one.await.unwrap();
+        let (sent_two, kept_two) = two.await.unwrap();
+        assert!(sent_one > 0 && sent_two > 0, "both turns were served");
+        assert_eq!(
+            sent_one + sent_two,
+            2_000,
+            "exactly the room: not one token over, not one short"
+        );
+        let tracker = dx1_tracker(&cm, 7).await;
+        assert_eq!(tracker.tokens_generated, 2_000);
+        assert_eq!(tracker.reserved.load(Ordering::Acquire), 0);
+        drop((kept_one, kept_two));
+        assert_eq!(tracker.reserved.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn a_frame_not_written_gives_its_token_back() {
+        // mutation: the drop does nothing.
+        let (cm, chain) = dx1_manager().await;
+        chain.set_record(dx1_record(7, 3_000, 1_000, 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        let tracker = dx1_tracker(&cm, 7).await;
+        let reservation = dx1_held(cm.reserve(7, 1).await);
+        assert_eq!(reservation.held(), 1);
+        assert_eq!(tracker.reserved.load(Ordering::Acquire), 1);
+        assert_eq!(deposit_ledger::grantable(&tracker.ledger()), 1_999);
+        // The frame was not written: its reservation is dropped, not counted.
+        drop(reservation);
+        assert_eq!(tracker.reserved.load(Ordering::Acquire), 0);
+        assert_eq!(deposit_ledger::grantable(&tracker.ledger()), 2_000);
+        assert_eq!(dx1_frames(&cm, 7, 10_000).await, 2_000);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_reservation_gives_back_what_was_not_counted() {
+        // mutation: the drop does nothing (a failed lump would then leave
+        // the session refused for good with money left).
+        let (cm, chain) = dx1_manager().await;
+        chain.set_record(dx1_record(7, 3_000, 1_000, 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        let reserved = dx1_tracker(&cm, 7).await.reserved;
+
+        // A lump that used part of its grant, then returned.
+        let mut lump = dx1_held(cm.reserve_up_to(7, 500).await);
+        assert_eq!((lump.held(), reserved.load(Ordering::Acquire)), (500, 500));
+        cm.track_tokens(7, 120, None).await.unwrap();
+        lump.release(120);
+        assert_eq!((lump.held(), reserved.load(Ordering::Acquire)), (380, 380));
+        drop(lump);
+        assert_eq!(reserved.load(Ordering::Acquire), 0);
+        assert_eq!(deposit_ledger::free(&dx1_tracker(&cm, 7).await.ledger()), 1_880);
+
+        // An error return after the reserve.
+        async fn fails(cm: &CheckpointManager) -> Result<()> {
+            let _lump = dx1_held(cm.reserve_up_to(7, 500).await);
+            Err(anyhow!("the engine refused the prompt"))
+        }
+        assert!(fails(&cm).await.is_err());
+        assert_eq!(reserved.load(Ordering::Acquire), 0);
+
+        // A panic while the reservation is held.
+        let panicking = {
+            let cm = cm.clone();
+            tokio::spawn(async move {
+                let _lump = dx1_held(cm.reserve_up_to(7, 500).await);
+                panic!("scripted: the handler panics");
+            })
+        };
+        assert!(panicking.await.unwrap_err().is_panic());
+        assert_eq!(reserved.load(Ordering::Acquire), 0);
+
+        // An abort while the reservation is held.
+        let aborted = {
+            let cm = cm.clone();
+            tokio::spawn(async move {
+                let _lump = dx1_held(cm.reserve_up_to(7, 500).await);
+                tokio::time::sleep(Duration::from_secs(3_600)).await;
+            })
+        };
+        dx1_until("the reservation of the task to be aborted", || {
+            reserved.load(Ordering::Acquire) == 500
+        })
+        .await;
+        aborted.abort();
+        assert!(aborted.await.unwrap_err().is_cancelled());
+        assert_eq!(reserved.load(Ordering::Acquire), 0);
+        assert_eq!(deposit_ledger::free(&dx1_tracker(&cm, 7).await.ledger()), 1_880);
+    }
+
+    #[tokio::test]
+    async fn a_reservation_on_a_job_with_no_tracker_is_gone_and_on_one_with_no_budget_is_granted() {
+        // mutation: "gone" answered as granted.
+        let (cm, chain) = dx1_manager().await;
+        assert!(matches!(cm.reserve(404, 1).await, Reserve::Gone));
+        assert!(matches!(cm.reserve_up_to(404, 4_000).await, Reserve::Gone));
+        assert!(!cm.job_trackers.read().await.contains_key(&404));
+
+        // No budget: granted, whatever is asked.
+        d23_track(&cm, 8, None, 500, 0).await;
+        assert_eq!(dx1_held(cm.reserve(8, 1).await).held(), 1);
+        assert_eq!(dx1_held(cm.reserve_up_to(8, 32_768).await).held(), 32_768);
+
+        // A budget: a lump is granted what is left, a frame or a picture all
+        // or nothing, and a grant of 0 is "used up".
+        chain.set_record(dx1_record(7, 1_300, 1_000, 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        assert!(matches!(cm.reserve(7, 301).await, Reserve::UsedUp));
+        let lump = dx1_held(cm.reserve_up_to(7, 4_000).await);
+        assert_eq!(lump.held(), 300);
+        assert!(matches!(cm.reserve(7, 1).await, Reserve::UsedUp));
+        assert!(matches!(cm.reserve_up_to(7, 4_000).await, Reserve::UsedUp));
+        drop(lump);
+        assert_eq!(dx1_held(cm.reserve(7, 300).await).held(), 300);
+    }
+
+    #[tokio::test]
+    async fn a_reservation_that_outlives_its_tracker_does_not_touch_the_next_one() {
+        // mutation: the tracker looked up by job id at drop (one count per
+        // job id, shared by every tracker of that job).
+        let (cm, chain) = dx1_manager().await;
+        chain.set_record(dx1_record(7, 2_000, 1_000, 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        let old = dx1_held(cm.reserve_up_to(7, 300).await);
+        let old_count = dx1_tracker(&cm, 7).await.reserved;
+        // A settlement removes the tracker while the reply still runs, and a
+        // later gate opens the job again.
+        cm.cleanup_after_settlement(7).await;
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        let next = dx1_tracker(&cm, 7).await;
+        assert!(!Arc::ptr_eq(&next.reserved, &old_count));
+        assert_eq!(next.reserved.load(Ordering::Acquire), 0);
+        let _new = dx1_held(cm.reserve_up_to(7, 200).await);
+        assert_eq!(next.reserved.load(Ordering::Acquire), 200);
+        drop(old);
+        assert_eq!(
+            next.reserved.load(Ordering::Acquire),
+            200,
+            "the old reservation gave back to its own tracker's count"
+        );
+        assert_eq!(old_count.load(Ordering::Acquire), 0);
+        assert_eq!(deposit_ledger::free(&next.ledger()), 800);
+    }
+
+    #[tokio::test]
+    async fn giving_back_never_goes_below_zero() {
+        // mutation: a plain subtraction (a wrap to the largest u64 leaves
+        // `free` at 0 and the session refused for good).
+        let (cm, chain) = dx1_manager().await;
+        chain.set_record(dx1_record(7, 3_000, 1_000, 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        let tracker = dx1_tracker(&cm, 7).await;
+        tracker.reserved.store(2, Ordering::Release);
+        // A reservation that holds more than the count shows.
+        drop(Reservation {
+            reserved: tracker.reserved.clone(),
+            held: 5,
+        });
+        assert_eq!(tracker.reserved.load(Ordering::Acquire), 0);
+        let mut partial = Reservation {
+            reserved: tracker.reserved.clone(),
+            held: 5,
+        };
+        partial.release(9);
+        assert_eq!((partial.held(), tracker.reserved.load(Ordering::Acquire)), (0, 0));
+        drop(partial);
+        assert_eq!(tracker.reserved.load(Ordering::Acquire), 0);
+        assert_eq!(deposit_ledger::grantable(&tracker.ledger()), 2_000);
+    }
+
+    // ---- a refused proof (D7) ----
+
+    /// The refused-proof scene of the plan's review (M5): the deposit pays
+    /// for 40,000 tokens, chat has claimed 29,000 of them, and a transcode on
+    /// the same session has put 10,500 more on chain, which the chat ledger
+    /// does not know. The chain is at 39,500; 500 still fit.
+    async fn dx1_refused_scene(job_id: u64, counted: u64) -> (Arc<CheckpointManager>, Arc<ScriptedChain>) {
+        let (cm, chain) = dx1_manager().await;
+        chain.set_record(dx1_record(job_id, 40_000, 39_500, 0));
+        dx1_seed(&cm, job_id, Some(dx1_budget(40_000, 0)), counted, 29_000).await;
+        (cm, chain)
+    }
+
+    #[tokio::test]
+    async fn an_over_dep_refusal_closes_the_ledger_holds_the_slot_reads_once_and_claims_what_fits() {
+        // mutations: see the next test (the order), and "every failure
+        // treated as `Over dep`" in `any_other_failure_still_rolls_back_and_retries`.
+        let (cm, chain) = dx1_refused_scene(7, 29_999).await;
+        chain.script_submits(vec![SubmitStep::OverDep]);
+        // The count that reaches the threshold starts the claim of 1,000.
+        cm.track_tokens(7, 1, None).await.unwrap();
+        dx1_settled(&cm, &chain, 7, 2).await;
+        assert_eq!(
+            chain.asked(),
+            vec![
+                Asked::Submit { job: 7, amount: 1_000, previous: 29_000 },
+                Asked::Read(7),
+                Asked::Submit { job: 7, amount: 500, previous: 29_000 },
+            ],
+            "one refused claim, one read, one claim of what fits"
+        );
+        let after = dx1_tracker(&cm, 7).await;
+        assert!(after.closed);
+        assert!(!after.submission_in_progress);
+        assert_eq!(after.budget, Some(dx1_budget(40_000, 39_500)));
+        assert_eq!(after.claimed, 500);
+        assert_eq!(after.last_checkpoint, 30_000, "the fitted claim covers every counted token");
+        assert!(after.last_proof_timestamp.is_some());
+        // Nothing more is granted, and a count starts no checkpoint.
+        assert!(matches!(cm.reserve(7, 1).await, Reserve::UsedUp));
+        assert_eq!(cm.deposit_gate(7).await, Err(DepositRefusal::Exhausted));
+        cm.track_tokens(7, 1_500, None).await.unwrap();
+        dx1_pause().await;
+        assert_eq!(chain.submitted(), vec![1_000, 500]);
+        assert_eq!(chain.reads(), 1);
+    }
+
+    #[tokio::test]
+    async fn during_the_re_read_a_count_starts_no_claim_and_a_turn_end_finds_the_slot_held() {
+        // mutations: closed after the read (a frame is granted during it);
+        // the slot released before the read (the turn end starts a claim
+        // during it, and `claimed` is reset under a claim in flight).
+        let (cm, chain) = dx1_refused_scene(7, 29_999).await;
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        chain.script_submits(vec![SubmitStep::OverDep]);
+        chain.script_reads(vec![ReadStep::Hold(hold.clone())]);
+        cm.track_tokens(7, 1, None).await.unwrap();
+        dx1_until("the re-read to start", || chain.reads() == 1).await;
+
+        // Step 1 has been applied and the read has not answered.
+        let during = dx1_tracker(&cm, 7).await;
+        assert!(during.closed, "closed BEFORE the read");
+        assert!(during.submission_in_progress, "the slot stays held through the read");
+        assert_eq!(during.last_checkpoint, 29_000, "rolled back");
+        assert_eq!(during.claimed, 30_000, "not touched until the chain has answered");
+        // A running reply stops at its next frame; a new turn is refused.
+        assert!(matches!(cm.reserve(7, 1).await, Reserve::UsedUp));
+        assert_eq!(cm.deposit_gate(7).await, Err(DepositRefusal::Exhausted));
+        // A count starts no claim, and a turn end finds the slot held.
+        cm.track_tokens(7, 1_500, None).await.unwrap();
+        cm.force_checkpoint(7).await.unwrap();
+        assert!(!cm.claim_tail_if_spent(7).await);
+        dx1_pause().await;
+        assert_eq!(chain.submitted(), vec![1_000], "no claim during the read");
+        assert!(dx1_tracker(&cm, 7).await.submission_in_progress);
+
+        hold.add_permits(1);
+        dx1_settled(&cm, &chain, 7, 2).await;
+        assert_eq!(chain.submitted(), vec![1_000, 500]);
+        assert_eq!(chain.reads(), 1);
+        let after = dx1_tracker(&cm, 7).await;
+        assert_eq!((after.claimed, after.last_checkpoint), (500, 31_500));
+        assert!(after.closed && !after.submission_in_progress);
+    }
+
+    #[tokio::test]
+    async fn when_nothing_fits_the_slot_is_released() {
+        // mutation: no release on none (the slot held for ever: the
+        // completion waits 120 s and then makes no final claim).
+        let (cm, chain) = dx1_refused_scene(7, 29_999).await;
+        chain.set_record(dx1_record(7, 40_000, 39_950, 0));
+        chain.script_submits(vec![SubmitStep::OverDep]);
+        cm.track_tokens(7, 1, None).await.unwrap();
+        dx1_until("the re-read", || chain.reads() == 1).await;
+        dx1_settled(&cm, &chain, 7, 1).await;
+        let after = dx1_tracker(&cm, 7).await;
+        assert!(after.closed);
+        assert_eq!(after.budget, Some(dx1_budget(40_000, 39_950)));
+        assert_eq!((after.claimed, after.last_checkpoint), (0, 29_000));
+        assert_eq!(chain.submitted(), vec![1_000], "50 tokens of room make no proof");
+        // The completion finds the slot free and has nothing it can claim.
+        assert!(cm.force_checkpoint_on_completion(7).await.is_ok());
+        assert_eq!(chain.submitted(), vec![1_000]);
+        assert!(!dx1_tracker(&cm, 7).await.submission_in_progress);
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_panics_releases_the_slot_and_gives_its_amount_back() {
+        // mutation: the panic arm removed (the panic is passed on, the
+        // result never applied, the slot held for ever).
+        let (cm, chain) = dx1_manager().await;
+        chain.set_record(dx1_record(7, 1_200, 0, 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        assert_eq!(dx1_frames(&cm, 7, 150).await, 150);
+        chain.script_submits(vec![SubmitStep::Panic]);
+        // The turn ends: a first claim, raised to the session's 1,000.
+        cm.force_checkpoint(7).await.unwrap();
+        dx1_settled(&cm, &chain, 7, 1).await;
+        assert_eq!(chain.submitted(), vec![1_000]);
+        let after = dx1_tracker(&cm, 7).await;
+        assert!(!after.submission_in_progress, "the slot is released");
+        assert_eq!(after.last_checkpoint, 0);
+        assert_eq!(after.claimed, 0, "the padded AMOUNT is given back, not the delta of 150");
+        assert_eq!(deposit_ledger::free(&after.ledger()), 1_050);
+        assert!(!after.closed);
+        assert_eq!(chain.reads(), 1, "the gate's read only");
+        // An ordinary failure: the next turn end claims again.
+        cm.force_checkpoint(7).await.unwrap();
+        dx1_settled(&cm, &chain, 7, 2).await;
+        assert_eq!(chain.submitted(), vec![1_000, 1_000]);
+        assert_eq!(dx1_tracker(&cm, 7).await.claimed, 1_000);
+    }
+
+    #[tokio::test]
+    async fn a_failed_re_read_gives_the_refused_amount_back_and_the_completion_still_fits_its_claim() {
+        // mutations: the amount not taken back; step 5's rule ("not followed
+        // up on a closed ledger") applied on the completion path.
+        let (cm, chain) = dx1_refused_scene(7, 29_999).await;
+        chain.script_submits(vec![SubmitStep::OverDep]);
+        chain.script_reads(vec![ReadStep::Fail, ReadStep::Fail]);
+        cm.track_tokens(7, 1, None).await.unwrap();
+        dx1_until("both tries of the re-read", || chain.reads() == 2).await;
+        dx1_settled(&cm, &chain, 7, 1).await;
+        let after = dx1_tracker(&cm, 7).await;
+        assert!(after.closed, "the ledger stays closed");
+        assert!(!after.submission_in_progress, "the slot is released");
+        assert_eq!(after.last_checkpoint, 29_000);
+        assert_eq!(after.claimed, 29_000, "the refused 1,000 are taken back");
+        assert_eq!(after.budget, Some(dx1_budget(40_000, 0)), "not re-anchored");
+        assert_eq!(chain.submitted(), vec![1_000]);
+
+        // The completion's claim is refused as well (the node's numbers are
+        // still the old ones), is read against the chain, and is fitted,
+        // all before `force_checkpoint_on_completion` returns.
+        chain.script_submits(vec![SubmitStep::OverDep]);
+        assert!(cm.force_checkpoint_on_completion(7).await.is_ok());
+        assert_eq!(chain.submitted(), vec![1_000, 1_000, 500]);
+        assert_eq!(chain.reads(), 3);
+        let done = dx1_tracker(&cm, 7).await;
+        assert_eq!(done.budget, Some(dx1_budget(40_000, 39_500)));
+        assert_eq!((done.claimed, done.last_checkpoint), (500, 30_000));
+        assert!(!done.submission_in_progress);
+    }
+
+    #[tokio::test]
+    async fn the_completions_refused_final_claim_is_fitted_before_it_returns_also_on_a_closed_ledger() {
+        // mutations: the re-read skipped on the completion path; step 5's
+        // rule applied on the completion path.
+        // An open ledger: job 1843's last proof, refused 0.03 s before
+        // `completeSessionJob` was sent.
+        let (cm, chain) = dx1_refused_scene(7, 30_000).await;
+        chain.script_submits(vec![SubmitStep::OverDep]);
+        assert!(cm.force_checkpoint_on_completion(7).await.is_ok());
+        assert_eq!(
+            chain.asked(),
+            vec![
+                Asked::Submit { job: 7, amount: 1_000, previous: 29_000 },
+                Asked::Read(7),
+                Asked::Submit { job: 7, amount: 500, previous: 29_000 },
+            ],
+            "the fitted claim is out before the completion goes on"
+        );
+        let done = dx1_tracker(&cm, 7).await;
+        assert!(done.closed && !done.submission_in_progress);
+        assert_eq!((done.claimed, done.last_checkpoint), (500, 30_000));
+
+        // A ledger that is already closed: the completion's claim is still
+        // read against the chain and fitted.
+        let (cm, chain) = dx1_refused_scene(8, 30_000).await;
+        cm.job_trackers.write().await.get_mut(&8).unwrap().closed = true;
+        chain.script_submits(vec![SubmitStep::OverDep]);
+        assert!(cm.force_checkpoint_on_completion(8).await.is_ok());
+        assert_eq!(chain.submitted(), vec![1_000, 500]);
+        assert_eq!(chain.reads(), 1);
+        assert_eq!(dx1_tracker(&cm, 8).await.claimed, 500);
+
+        // One re-read and one fitted claim, no more: a fitted claim that is
+        // refused in its turn is an ordinary failure.
+        let (cm, chain) = dx1_refused_scene(9, 30_000).await;
+        chain.script_submits(vec![SubmitStep::OverDep, SubmitStep::OverDep]);
+        assert!(cm.force_checkpoint_on_completion(9).await.is_err());
+        assert_eq!(chain.submitted(), vec![1_000, 500]);
+        assert_eq!(chain.reads(), 1);
+        let failed = dx1_tracker(&cm, 9).await;
+        assert!(!failed.submission_in_progress);
+        assert_eq!((failed.claimed, failed.last_checkpoint), (0, 29_000));
+    }
+
+    #[tokio::test]
+    async fn a_background_over_dep_on_a_closed_ledger_is_not_followed_up() {
+        // mutation: the follow-up left in (a read and a second proof for
+        // every refused background claim: job 1843's loop at half speed).
+        let (cm, chain) = dx1_refused_scene(7, 30_000).await;
+        cm.job_trackers.write().await.get_mut(&7).unwrap().closed = true;
+        chain.script_submits(vec![SubmitStep::OverDep]);
+        // A turn end still claims on a closed ledger.
+        cm.force_checkpoint(7).await.unwrap();
+        dx1_settled(&cm, &chain, 7, 1).await;
+        dx1_pause().await;
+        assert_eq!(chain.asked(), vec![Asked::Submit { job: 7, amount: 1_000, previous: 29_000 }]);
+        let after = dx1_tracker(&cm, 7).await;
+        assert!(after.closed && !after.submission_in_progress);
+        assert_eq!((after.claimed, after.last_checkpoint), (29_000, 29_000), "rolled back like any failure");
+        assert_eq!(after.budget, Some(dx1_budget(40_000, 0)));
+    }
+
+    #[tokio::test]
+    async fn a_tracker_with_no_budget_gets_one_from_the_re_read() {
+        // mutation (item 0, `deposit_ledger.rs`): a closed ledger with no
+        // budget still grants.
+        // Job 1843 as a tracker no gate opened: 39,400 claimed, and the claim
+        // that would take the session to 40,400 is refused.
+        let (cm, chain) = dx1_manager().await;
+        chain.set_record(dx1_record(7, 40_000, 39_400, 0));
+        dx1_seed(&cm, 7, None, 40_399, 39_400).await;
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        chain.script_submits(vec![SubmitStep::OverDep]);
+        chain.script_reads(vec![ReadStep::Hold(hold.clone())]);
+        assert!(matches!(cm.reserve(7, 1).await, Reserve::Granted(_)));
+        cm.track_tokens(7, 1, None).await.unwrap();
+        dx1_until("the re-read to start", || chain.reads() == 1).await;
+        // Closed for the length of the read, with no budget yet: nothing is
+        // granted on it.
+        let during = dx1_tracker(&cm, 7).await;
+        assert!(during.closed && during.budget.is_none());
+        assert!(matches!(cm.reserve(7, 1).await, Reserve::UsedUp));
+        assert_eq!(cm.deposit_gate(7).await, Err(DepositRefusal::Exhausted));
+
+        hold.add_permits(1);
+        dx1_settled(&cm, &chain, 7, 2).await;
+        let after = dx1_tracker(&cm, 7).await;
+        assert_eq!(after.budget, Some(dx1_budget(40_000, 39_400)));
+        assert_eq!(chain.submitted(), vec![1_000, 600], "the 600 that fitted");
+        assert_eq!((after.claimed, after.last_checkpoint), (600, 40_400));
+        assert!(after.closed);
+        assert!(matches!(cm.reserve(7, 1).await, Reserve::UsedUp));
+    }
+
+    #[tokio::test]
+    async fn any_other_failure_still_rolls_back_and_retries() {
+        // mutation: every failure treated as `Over dep`.
+        let (cm, chain) = dx1_refused_scene(7, 29_999).await;
+        chain.script_submits(vec![SubmitStep::Other]);
+        cm.track_tokens(7, 1, None).await.unwrap();
+        dx1_settled(&cm, &chain, 7, 1).await;
+        let after = dx1_tracker(&cm, 7).await;
+        assert!(!after.closed, "an S5 or RPC failure does not close the ledger");
+        assert!(!after.submission_in_progress);
+        assert_eq!((after.claimed, after.last_checkpoint), (29_000, 29_000));
+        assert_eq!(chain.reads(), 0, "no re-read");
+        assert!(matches!(cm.reserve(7, 1).await, Reserve::Granted(_)));
+        // "Will retry on next token."
+        cm.track_tokens(7, 1, None).await.unwrap();
+        dx1_settled(&cm, &chain, 7, 2).await;
+        assert_eq!(chain.submitted(), vec![1_000, 1_001]);
+        let retried = dx1_tracker(&cm, 7).await;
+        assert_eq!((retried.claimed, retried.last_checkpoint), (30_001, 30_001));
+    }
+
+    // ---- the three claim sites (D5) ----
+
+    #[tokio::test]
+    async fn the_three_sites_claim_by_their_own_rules() {
+        // mutations: the turn end planned by the completion's rules, the
+        // completion by the turn end's, a count by the turn end's; a started
+        // claim not charged to the deposit.
+        let (cm, chain) = dx1_manager().await;
+        chain.set_record(dx1_record(7, 40_000, 0, 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        // A first turn of 50 tokens: its end claims nothing (under 100).
+        assert_eq!(dx1_frames(&cm, 7, 50).await, 50);
+        cm.force_checkpoint(7).await.unwrap();
+        dx1_pause().await;
+        assert_eq!(chain.submitted(), Vec::<u64>::new());
+        // The completion claims it, raised to the session's first-claim minimum.
+        assert!(cm.force_checkpoint_on_completion(7).await.is_ok());
+        assert_eq!(chain.submitted(), vec![1_000]);
+        let first = dx1_tracker(&cm, 7).await;
+        assert_eq!((first.claimed, first.last_checkpoint), (1_000, 50));
+        // After a first claim a remainder under 100 is claimed by neither.
+        assert_eq!(dx1_frames(&cm, 7, 99).await, 99);
+        cm.force_checkpoint(7).await.unwrap();
+        dx1_pause().await;
+        assert!(cm.force_checkpoint_on_completion(7).await.is_ok());
+        assert_eq!(chain.submitted(), vec![1_000]);
+        // At 100 the turn end claims them.
+        assert_eq!(dx1_frames(&cm, 7, 1).await, 1);
+        cm.force_checkpoint(7).await.unwrap();
+        dx1_settled(&cm, &chain, 7, 2).await;
+        assert_eq!(chain.submitted(), vec![1_000, 100]);
+        assert_eq!(dx1_tracker(&cm, 7).await.claimed, 1_100);
+        // A count claims at 1,000 uncovered tokens, and not before.
+        assert_eq!(dx1_frames(&cm, 7, 999).await, 999);
+        dx1_pause().await;
+        assert_eq!(chain.submitted().len(), 2);
+        assert_eq!(dx1_frames(&cm, 7, 1).await, 1);
+        dx1_settled(&cm, &chain, 7, 3).await;
+        assert_eq!(chain.submitted(), vec![1_000, 100, 1_000]);
+        // On a closed ledger a count starts no checkpoint; a turn end still claims.
+        cm.job_trackers.write().await.get_mut(&7).unwrap().closed = true;
+        cm.track_tokens(7, 1_200, None).await.unwrap();
+        dx1_pause().await;
+        assert_eq!(chain.submitted().len(), 3);
+        cm.force_checkpoint(7).await.unwrap();
+        dx1_settled(&cm, &chain, 7, 4).await;
+        assert_eq!(chain.submitted(), vec![1_000, 100, 1_000, 1_200]);
+        let done = dx1_tracker(&cm, 7).await;
+        assert_eq!((done.claimed, done.last_checkpoint), (3_300, 2_350));
+    }
+
+    // ---- the tail of a used-up deposit (D5) ----
+
+    #[tokio::test]
+    async fn a_turn_that_ended_under_a_claim_in_flight_has_its_tail_claimed_when_that_claim_lands_on_a_ledger_at_zero() {
+        // mutations: no follow-up; the follow-up always.
+        // A ledger at zero: 2,000 tokens of room, all sent in one reply.
+        let (cm, chain) = dx1_manager().await;
+        chain.set_record(dx1_record(7, 3_000, 1_000, 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        chain.script_submits(vec![SubmitStep::Hold(hold.clone(), Box::new(SubmitStep::Ok))]);
+        assert_eq!(dx1_frames(&cm, 7, 10_000).await, 2_000, "cut at the cap");
+        // The turn ends while the claim of the first 1,000 is in flight.
+        cm.force_checkpoint(7).await.unwrap();
+        dx1_pause().await;
+        assert_eq!(chain.submitted(), vec![1_000], "the turn end found the slot held");
+        // The claim lands: nothing can be granted any more, so no turn will
+        // come to carry the last 1,000. They are claimed at once.
+        hold.add_permits(1);
+        dx1_settled(&cm, &chain, 7, 2).await;
+        assert_eq!(
+            chain.asked()[1..],
+            [
+                Asked::Submit { job: 7, amount: 1_000, previous: 0 },
+                Asked::Submit { job: 7, amount: 1_000, previous: 1_000 },
+            ]
+        );
+        let spent = dx1_tracker(&cm, 7).await;
+        assert_eq!((spent.claimed, spent.last_checkpoint), (2_000, 2_000));
+
+        // A ledger with room: the same turn, cut short by its own end. The
+        // remainder waits for the next turn, as before DX1.
+        let (cm, chain) = dx1_manager().await;
+        chain.set_record(dx1_record(8, 5_000, 1_000, 0));
+        assert_eq!(cm.deposit_gate(8).await, Ok(()));
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        chain.script_submits(vec![SubmitStep::Hold(hold.clone(), Box::new(SubmitStep::Ok))]);
+        assert_eq!(dx1_frames(&cm, 8, 1_600).await, 1_600);
+        cm.force_checkpoint(8).await.unwrap();
+        dx1_pause().await;
+        hold.add_permits(1);
+        dx1_settled(&cm, &chain, 8, 1).await;
+        dx1_pause().await;
+        assert_eq!(chain.submitted(), vec![1_000], "no tail while there is room");
+        let open = dx1_tracker(&cm, 8).await;
+        assert_eq!((open.claimed, open.last_checkpoint, open.tokens_generated), (1_000, 1_000, 1_600));
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_lands_while_a_frame_is_reserved_starts_no_tail_and_the_turn_end_covers_the_whole_remainder() {
+        // mutation (`deposit_ledger.rs`): the `reserved == 0` condition removed.
+        // The scoped check's sequence: cap 40,000, the claim 38,000 to 39,000
+        // in flight, the reply at 39,999 counted with frame 40,000 reserved.
+        let (cm, chain) = dx1_manager().await;
+        dx1_seed(&cm, 7, Some(dx1_budget(40_000, 0)), 38_999, 38_000).await;
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        chain.script_submits(vec![SubmitStep::Hold(hold.clone(), Box::new(SubmitStep::Ok))]);
+        assert_eq!(dx1_frames(&cm, 7, 1_000).await, 1_000);
+        assert_eq!(chain.submitted(), vec![1_000]);
+        let mut last_frame = dx1_held(cm.reserve(7, 1).await);
+        let before = dx1_tracker(&cm, 7).await;
+        assert_eq!(before.tokens_generated, 39_999);
+        assert_eq!(deposit_ledger::grantable(&before.ledger()), 0);
+
+        // The claim lands with that frame still out: no tail.
+        hold.add_permits(1);
+        dx1_settled(&cm, &chain, 7, 1).await;
+        dx1_pause().await;
+        assert_eq!(chain.submitted(), vec![1_000], "a tail here would split off the last token");
+
+        // The frame is counted, the next is refused, the turn ends: its own
+        // claim covers the whole remainder.
+        cm.track_tokens_ahead(7, 1, None, None).await.unwrap();
+        last_frame.release(1);
+        assert!(matches!(cm.reserve(7, 1).await, Reserve::UsedUp));
+        cm.force_checkpoint(7).await.unwrap();
+        dx1_settled(&cm, &chain, 7, 2).await;
+        assert_eq!(chain.submitted(), vec![1_000, 1_000]);
+        let done = dx1_tracker(&cm, 7).await;
+        assert_eq!(
+            (done.tokens_generated, done.last_checkpoint, done.claimed),
+            (40_000, 40_000, 40_000),
+            "sent = claimed = the cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lump_that_empties_the_ledger_is_claimed_at_once() {
+        // mutation: no check after a lump.
+        // 800 tokens of room, pictures of 200.
+        let (cm, chain) = dx1_manager().await;
+        chain.set_record(dx1_record(7, 1_800, 1_000, 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        for picture in 1..=4u64 {
+            let reservation = dx1_held(cm.reserve(7, 200).await);
+            cm.track_tokens(7, 200, None).await.unwrap();
+            drop(reservation);
+            let claimed_now = cm.claim_tail_if_spent(7).await;
+            assert_eq!(claimed_now, picture == 4, "picture {}", picture);
+        }
+        dx1_settled(&cm, &chain, 7, 1).await;
+        assert_eq!(chain.submitted(), vec![800], "claimed without waiting for a completion");
+        assert!(matches!(cm.reserve(7, 200).await, Reserve::UsedUp));
+        // Nothing more to claim: the check starts nothing.
+        assert!(!cm.claim_tail_if_spent(7).await);
+        assert!(!cm.claim_tail_if_spent(404).await);
+    }
+
+    #[tokio::test]
+    async fn the_tail_takes_the_slot_in_the_step_that_frees_it() {
+        // mutation: the tail spawned after the slot is released (a
+        // completion polling the slot passes between the two claims, skips
+        // its own final claim, and the tail lands after `completeSessionJob`).
+        let (cm, chain) = dx1_manager().await;
+        chain.set_record(dx1_record(7, 3_000, 1_000, 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        let first = Arc::new(tokio::sync::Semaphore::new(0));
+        let tail = Arc::new(tokio::sync::Semaphore::new(0));
+        chain.script_submits(vec![
+            SubmitStep::Hold(first.clone(), Box::new(SubmitStep::Ok)),
+            SubmitStep::Hold(tail.clone(), Box::new(SubmitStep::Ok)),
+        ]);
+        assert_eq!(dx1_frames(&cm, 7, 10_000).await, 2_000);
+        assert!(dx1_tracker(&cm, 7).await.submission_in_progress);
+
+        // A completion's poll of the slot, run between every two steps of the
+        // claim tasks.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let poll = {
+            let (cm, stop) = (cm.clone(), stop.clone());
+            tokio::spawn(async move {
+                let mut seen_free = false;
+                while !stop.load(Ordering::Acquire) {
+                    let held = cm
+                        .job_trackers
+                        .read()
+                        .await
+                        .get(&7)
+                        .map(|tracker| tracker.submission_in_progress)
+                        .unwrap_or(false);
+                    seen_free |= !held;
+                    // Back into the run queue at once, behind whatever is
+                    // ready now, so that the poll runs between every two
+                    // steps of the claim tasks. (`yield_now` would come back
+                    // only when the queue is empty, after a tail spawned late
+                    // had already taken the slot.)
+                    let mut queued = false;
+                    std::future::poll_fn(|cx| {
+                        if queued {
+                            return std::task::Poll::Ready(());
+                        }
+                        queued = true;
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    })
+                    .await;
+                }
+                seen_free
+            })
+        };
+        first.add_permits(1);
+        dx1_until("the tail claim to be in flight", || chain.submitted().len() == 2).await;
+        dx1_pause().await;
+        stop.store(true, Ordering::Release);
+        assert!(
+            !poll.await.unwrap(),
+            "the slot was free between the claim and its tail"
+        );
+        tail.add_permits(1);
+        dx1_settled(&cm, &chain, 7, 2).await;
+        assert_eq!(chain.submitted(), vec![1_000, 1_000]);
+    }
+
+    #[tokio::test]
+    async fn no_tail_after_the_completions_claim() {
+        // mutation: the tail also after a completion's claim (nothing waits
+        // for it there: it would land after `completeSessionJob`).
+        let (cm, chain) = dx1_manager().await;
+        chain.set_record(dx1_record(7, 5_000, 3_000, 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        cm.track_tokens(7, 950, None).await.unwrap();
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        chain.script_submits(vec![SubmitStep::Hold(hold.clone(), Box::new(SubmitStep::Ok))]);
+        let completion = {
+            let cm = cm.clone();
+            tokio::spawn(async move { cm.force_checkpoint_on_completion(7).await })
+        };
+        dx1_until("the completion's claim", || chain.submitted() == vec![950]).await;
+        // A lump is counted under the completion's claim and empties the ledger.
+        cm.track_tokens(7, 1_050, None).await.unwrap();
+        let spent = dx1_tracker(&cm, 7).await.ledger();
+        assert_eq!(deposit_ledger::grantable(&spent), 0);
+        hold.add_permits(1);
+        assert!(completion.await.unwrap().is_ok());
+        dx1_pause().await;
+        assert_eq!(chain.submitted(), vec![950], "the completion's claim is the last");
+        let after = dx1_tracker(&cm, 7).await;
+        assert!(!after.submission_in_progress);
+        assert!(deposit_ledger::tail_due(&after.ledger()), "a tail was due, and was not taken");
+        // The same landing at a turn end does take it.
+        cm.force_checkpoint(7).await.unwrap();
+        dx1_settled(&cm, &chain, 7, 2).await;
+        assert_eq!(chain.submitted(), vec![950, 1_050]);
+    }
+
+    // ---- review fixes (code-dx1.2-review.md, findings 1, 2, 3 and 8) ----
+
+    /// For the tests on tokio's paused clock: wait until `done` holds, for at
+    /// most `secs` of the test's own clock. `false` when it never did, so a
+    /// mutation that removes a bound fails its test instead of hanging the
+    /// suite (the clock jumps ahead whenever every task is waiting).
+    async fn dx1_within(secs: u64, mut done: impl FnMut() -> bool) -> bool {
+        tokio::time::timeout(Duration::from_secs(secs), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// The claim slot of `job_id` is free (or the job has no tracker).
+    fn dx1_slot_free(cm: &CheckpointManager, job_id: u64) -> bool {
+        match cm.job_trackers.try_read() {
+            Ok(trackers) => trackers
+                .get(&job_id)
+                .map_or(true, |tracker| !tracker.submission_in_progress),
+            Err(_) => false,
+        }
+    }
+
+    /// A deposit of 40,000 tokens with 39,400 claimed and the last 600
+    /// counted: the ledger grants nothing more, and a tail of 600 is due.
+    async fn dx1_spent_scene(job_id: u64) -> (Arc<CheckpointManager>, Arc<ScriptedChain>) {
+        let (cm, chain) = dx1_manager().await;
+        dx1_seed(&cm, job_id, Some(dx1_budget(40_000, 0)), 40_000, 39_400).await;
+        let view = dx1_tracker(&cm, job_id).await.ledger();
+        assert_eq!(deposit_ledger::grantable(&view), 0);
+        assert!(deposit_ledger::tail_due(&view));
+        (cm, chain)
+    }
+
+    #[tokio::test]
+    async fn a_session_read_that_never_answers_refuses_the_gate_within_its_bound() {
+        // mutation: the timeout on the read removed (a turn is then held for
+        // as long as the RPC hangs).
+        let (cm, chain) = dx1_manager().await;
+        chain.set_record(dx1_record(7, 40_000, 0, 0));
+        chain.script_reads(vec![ReadStep::Hang, ReadStep::Hang]);
+        // Paused only now: building the manager talks to a real socket.
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let decision = tokio::time::timeout(Duration::from_secs(60), cm.deposit_gate(7)).await;
+        assert_eq!(
+            decision.expect("the gate must answer although the read never does"),
+            Err(DepositRefusal::CheckFailed)
+        );
+        // Two reads of 4 s, 0.5 s apart.
+        let bound = DEPOSIT_READ_TIMEOUT * 2 + DEPOSIT_READ_RETRY_DELAY;
+        let took = started.elapsed();
+        assert!(
+            took >= bound && took < bound + Duration::from_millis(100),
+            "the gate took {:?}",
+            took
+        );
+        assert_eq!(chain.reads(), 2, "a read with no answer is tried once more");
+        assert!(!cm.job_trackers.read().await.contains_key(&7));
+        // Nothing was left behind: the next turn reads again, and is served.
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        assert_eq!(chain.reads(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_re_read_that_never_answers_ends_as_a_failed_re_read_and_releases_the_slot() {
+        // mutation: the timeout on the read removed (the claim slot is then
+        // held for ever: the completion waits 120 s for it and makes no
+        // final claim, so every unclaimed token is lost).
+        let (cm, chain) = dx1_refused_scene(7, 29_999).await;
+        chain.script_submits(vec![SubmitStep::OverDep]);
+        chain.script_reads(vec![ReadStep::Hang, ReadStep::Hang]);
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        cm.track_tokens(7, 1, None).await.unwrap();
+        assert!(
+            dx1_within(60, || chain.reads() == 2 && dx1_slot_free(&cm, 7)).await,
+            "the claim slot stayed held under a re-read that never answers"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "released after {:?}",
+            started.elapsed()
+        );
+        let after = dx1_tracker(&cm, 7).await;
+        assert!(after.closed, "the ledger stays closed");
+        assert!(!after.submission_in_progress, "the slot is released");
+        assert_eq!(after.last_checkpoint, 29_000);
+        assert_eq!(after.claimed, 29_000, "the refused 1,000 are taken back");
+        assert_eq!(after.budget, Some(dx1_budget(40_000, 0)), "not re-anchored");
+        assert_eq!(chain.submitted(), vec![1_000], "no fitted claim");
+        // The completion finds the slot free and makes its own claim.
+        assert!(cm.force_checkpoint_on_completion(7).await.is_ok());
+        assert_eq!(chain.submitted(), vec![1_000, 1_000]);
+    }
+
+    #[tokio::test]
+    async fn a_tracker_created_by_a_count_claims_as_8_74_0_at_all_three_sites() {
+        // mutations: the tracker's view given 100 as `tracker_interval`
+        // (every first claim of a tracker with no budget is then refused
+        // `Low first` by the chain); "first" judged by `claimed` for a
+        // tracker with no budget.
+        let (cm, chain) = dx1_manager().await;
+        // No gate before the count: the tracker has no budget, and its
+        // proofInterval is the fallback (the stub RPC has no session to read).
+        cm.track_tokens(7, 150, None).await.unwrap();
+        let created = dx1_tracker(&cm, 7).await;
+        assert_eq!((created.budget, created.proof_interval), (None, 1_000));
+        // Turn end: a first claim of 150 counted tokens is raised to 1,000.
+        cm.force_checkpoint(7).await.unwrap();
+        dx1_settled(&cm, &chain, 7, 1).await;
+        assert_eq!(
+            chain.asked(),
+            vec![Asked::Submit { job: 7, amount: 1_000, previous: 0 }]
+        );
+        assert_eq!(dx1_tracker(&cm, 7).await.last_checkpoint, 150);
+        // A later turn end under 100 claims nothing, and neither does a
+        // completion with under 100 left after a first claim.
+        cm.track_tokens(7, 99, None).await.unwrap();
+        cm.force_checkpoint(7).await.unwrap();
+        dx1_pause().await;
+        assert!(cm.force_checkpoint_on_completion(7).await.is_ok());
+        assert_eq!(chain.submitted(), vec![1_000]);
+        // The count that brings 1,000 uncovered tokens claims those 1,000.
+        cm.track_tokens(7, 901, None).await.unwrap();
+        dx1_settled(&cm, &chain, 7, 2).await;
+        assert_eq!(
+            chain.asked()[1],
+            Asked::Submit { job: 7, amount: 1_000, previous: 150 }
+        );
+        // Nothing is ever cut: no budget, so no deposit to hold a claim to.
+        cm.track_tokens(7, 5_000, None).await.unwrap();
+        dx1_settled(&cm, &chain, 7, 3).await;
+        cm.track_tokens(7, 50, None).await.unwrap();
+        assert!(cm.force_checkpoint_on_completion(7).await.is_ok());
+        assert_eq!(chain.submitted(), vec![1_000, 1_000, 5_000]);
+        let done = dx1_tracker(&cm, 7).await;
+        assert_eq!((done.tokens_generated, done.last_checkpoint), (6_200, 6_150));
+        assert_eq!((done.budget, done.closed), (None, false));
+
+        // A first claim at the threshold, and one at the completion.
+        cm.track_tokens(8, 1_000, None).await.unwrap();
+        dx1_settled(&cm, &chain, 8, 4).await;
+        cm.track_tokens(9, 150, None).await.unwrap();
+        assert!(cm.force_checkpoint_on_completion(9).await.is_ok());
+        assert_eq!(
+            chain.asked()[3..],
+            [
+                Asked::Submit { job: 8, amount: 1_000, previous: 0 },
+                Asked::Submit { job: 9, amount: 1_000, previous: 0 },
+            ]
+        );
+
+        // Without a budget "first" is read from `last_checkpoint` alone, as
+        // in 8.74.0, which had no `claimed`: a tracker that has claimed is
+        // not first whatever `claimed` says, so its 50 left make no claim.
+        d23_track(&cm, 10, None, 1_050, 1_000).await;
+        cm.force_checkpoint(10).await.unwrap();
+        dx1_pause().await;
+        assert!(cm.force_checkpoint_on_completion(10).await.is_ok());
+        assert_eq!(chain.submitted().len(), 5);
+        assert_eq!(chain.reads(), 0, "a tracker with no budget never reads the chain");
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_fails_on_a_used_up_ledger_is_retried_after_the_delay() {
+        // mutation: no retry scheduled (the 600 wait for a completion, and
+        // are lost if the client lets the session run out instead).
+        let (cm, chain) = dx1_spent_scene(7).await;
+        chain.script_submits(vec![SubmitStep::Other]);
+        tokio::time::pause();
+        // The turn ends; its claim of the last 600 fails on an S5 hiccup.
+        cm.force_checkpoint(7).await.unwrap();
+        assert!(dx1_within(5, || chain.submitted().len() == 1 && dx1_slot_free(&cm, 7)).await);
+        let failed = dx1_tracker(&cm, 7).await;
+        assert_eq!((failed.claimed, failed.last_checkpoint), (39_400, 39_400));
+        assert_eq!(failed.tail_retries, 1);
+        // No token will come to retry it: the ledger grants nothing.
+        assert!(matches!(cm.reserve(7, 1).await, Reserve::UsedUp));
+        // Not before the delay is over.
+        tokio::time::sleep(TAIL_RETRY_DELAY - Duration::from_secs(2)).await;
+        assert_eq!(chain.submitted(), vec![600]);
+        assert!(
+            dx1_within(5, || chain.submitted().len() == 2 && dx1_slot_free(&cm, 7)).await,
+            "the failed claim was not retried"
+        );
+        assert_eq!(
+            chain.asked(),
+            vec![
+                Asked::Submit { job: 7, amount: 600, previous: 39_400 },
+                Asked::Submit { job: 7, amount: 600, previous: 39_400 },
+            ]
+        );
+        let claimed = dx1_tracker(&cm, 7).await;
+        assert_eq!((claimed.claimed, claimed.last_checkpoint), (40_000, 40_000));
+        assert_eq!(claimed.tail_retries, 0, "a claim that lands starts the count again");
+
+        // The same for a claim a count started: the count that used up the
+        // deposit will not be followed by another.
+        dx1_seed(&cm, 8, Some(dx1_budget(40_000, 0)), 39_999, 39_000).await;
+        chain.script_submits(vec![SubmitStep::Other]);
+        cm.track_tokens(8, 1, None).await.unwrap();
+        assert!(dx1_within(5, || chain.submitted().len() == 3 && dx1_slot_free(&cm, 8)).await);
+        assert_eq!(dx1_tracker(&cm, 8).await.last_checkpoint, 39_000, "rolled back");
+        tokio::time::sleep(TAIL_RETRY_DELAY + Duration::from_secs(5)).await;
+        assert_eq!(chain.submitted(), vec![600, 600, 1_000, 1_000]);
+        let retried = dx1_tracker(&cm, 8).await;
+        assert_eq!((retried.claimed, retried.last_checkpoint), (40_000, 40_000));
+        // And nothing more after it.
+        tokio::time::sleep(TAIL_RETRY_DELAY * 10).await;
+        assert_eq!(chain.submitted().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn the_retry_on_a_used_up_ledger_stops_after_three_attempts() {
+        // mutation: the bound on the attempts removed (a claim that can not
+        // land is proved again every 30 s for as long as the session lives).
+        let (cm, chain) = dx1_spent_scene(7).await;
+        chain.script_submits(vec![
+            SubmitStep::Other,
+            SubmitStep::Other,
+            SubmitStep::Other,
+            SubmitStep::Other,
+        ]);
+        tokio::time::pause();
+        cm.force_checkpoint(7).await.unwrap();
+        tokio::time::sleep(TAIL_RETRY_DELAY * 20).await;
+        assert_eq!(
+            chain.submitted(),
+            vec![600, 600, 600, 600],
+            "the turn end's claim and three retries, no more"
+        );
+        let left = dx1_tracker(&cm, 7).await;
+        assert!(!left.submission_in_progress);
+        assert_eq!((left.claimed, left.last_checkpoint), (39_400, 39_400));
+        assert_eq!(left.tail_retries, TAIL_RETRY_LIMIT);
+        // The 600 are still there for the completion's claim.
+        assert!(cm.force_checkpoint_on_completion(7).await.is_ok());
+        assert_eq!(chain.submitted().len(), 5);
+        let done = dx1_tracker(&cm, 7).await;
+        assert_eq!((done.last_checkpoint, done.tail_retries), (40_000, 0));
+    }
+
+    #[tokio::test]
+    async fn a_failed_claim_on_a_ledger_with_room_schedules_no_retry() {
+        // mutation: the retry scheduled whatever the ledger still grants.
+        // 30,000 counted of 40,000: the next token retries, as before.
+        let (cm, chain) = dx1_manager().await;
+        dx1_seed(&cm, 7, Some(dx1_budget(40_000, 0)), 30_000, 29_000).await;
+        chain.script_submits(vec![SubmitStep::Other]);
+        tokio::time::pause();
+        cm.force_checkpoint(7).await.unwrap();
+        assert!(dx1_within(5, || chain.submitted().len() == 1 && dx1_slot_free(&cm, 7)).await);
+        let failed = dx1_tracker(&cm, 7).await;
+        assert_eq!((failed.claimed, failed.last_checkpoint), (29_000, 29_000));
+        assert_eq!(failed.tail_retries, 0, "nothing was scheduled");
+        tokio::time::sleep(TAIL_RETRY_DELAY * 20).await;
+        assert_eq!(chain.submitted(), vec![1_000]);
+        assert!(matches!(cm.reserve(7, 1).await, Reserve::Granted(_)));
+    }
+
+    #[tokio::test]
+    async fn the_completions_failed_claim_schedules_no_retry() {
+        // mutation: the retry scheduled from the completion's claim too (it
+        // would land after `completeSessionJob`, on a session that is over).
+        let (cm, chain) = dx1_spent_scene(7).await;
+        chain.script_submits(vec![SubmitStep::Other]);
+        tokio::time::pause();
+        assert!(cm.force_checkpoint_on_completion(7).await.is_err());
+        let failed = dx1_tracker(&cm, 7).await;
+        assert!(!failed.submission_in_progress);
+        assert_eq!((failed.claimed, failed.last_checkpoint), (39_400, 39_400));
+        assert_eq!(failed.tail_retries, 0, "nothing was scheduled");
+        assert!(deposit_ledger::tail_due(&failed.ledger()), "a tail was due, and is left alone");
+        tokio::time::sleep(TAIL_RETRY_DELAY * 20).await;
+        assert_eq!(chain.submitted(), vec![600], "the completion's claim is the last");
+    }
+
+    #[tokio::test]
+    async fn a_re_read_that_shows_the_session_ended_plans_no_fitted_claim() {
+        // mutation: the status in the re-read ignored (a proof is built and
+        // sent that can only revert `Not active`).
+        let (cm, chain) = dx1_refused_scene(7, 29_999).await;
+        // The client completed the session after its reply was cut.
+        chain.set_record(dx1_record(7, 40_000, 39_500, 1));
+        chain.script_submits(vec![SubmitStep::OverDep]);
+        cm.track_tokens(7, 1, None).await.unwrap();
+        dx1_until("the re-read", || chain.reads() == 1).await;
+        dx1_settled(&cm, &chain, 7, 1).await;
+        dx1_pause().await;
+        assert_eq!(
+            chain.asked(),
+            vec![
+                Asked::Submit { job: 7, amount: 1_000, previous: 29_000 },
+                Asked::Read(7),
+            ],
+            "500 would fit an active session; none is claimed on one that ended"
+        );
+        let after = dx1_tracker(&cm, 7).await;
+        assert!(after.closed, "the ledger stays closed");
+        assert!(!after.submission_in_progress, "the slot is released");
+        assert_eq!(after.last_checkpoint, 29_000);
+        assert_eq!(after.claimed, 29_000, "the refused 1,000 are taken back");
+        assert_eq!(after.budget, Some(dx1_budget(40_000, 0)), "not re-anchored");
+    }
+
+    // ---- 8.75.1 (plan section 9: E1, E2, E3) ----
+    //
+    // Each test here was shown to fail by a named mutation:
+    // `temp/dx1/mutations/dx1.7-results.md`.
+
+    /// A turn on `job_id` is refused at the settled gate (`SESSION_SETTLED`),
+    /// for the reason "settled on chain".
+    fn e_refused_settled(cm: &CheckpointManager, job_id: u64) -> bool {
+        let on_chain = crate::api::session_settled::reason::SETTLED_ON_CHAIN;
+        cm.settled_sessions().reason_for(job_id) == Some(on_chain)
+            && matches!(cm.settled_sessions().enter_turn(job_id), Err(why) if why == on_chain)
+    }
+
+    /// A ledger with room (30,000 counted of 40,000, 29,000 claimed) whose
+    /// turn-end claim of 1,000 is out and held on `hold`, and 300 tokens
+    /// counted under it: the completion's final claim is those 300.
+    async fn e_slot_taken_scene(
+        hold: &Arc<tokio::sync::Semaphore>,
+    ) -> (Arc<CheckpointManager>, Arc<ScriptedChain>) {
+        let (cm, chain) = dx1_manager().await;
+        dx1_seed(&cm, 7, Some(dx1_budget(40_000, 0)), 30_000, 29_000).await;
+        chain.script_submits(vec![SubmitStep::Hold(hold.clone(), Box::new(SubmitStep::Ok))]);
+        // Paused only now: building the manager talks to a real socket.
+        tokio::time::pause();
+        cm.force_checkpoint(7).await.unwrap();
+        assert!(dx1_within(5, || chain.submitted() == vec![1_000]).await);
+        cm.track_tokens(7, 300, None).await.unwrap();
+        assert!(dx1_tracker(&cm, 7).await.submission_in_progress);
+        (cm, chain)
+    }
+
+    #[tokio::test]
+    async fn a_completion_that_finds_the_slot_taken_waits_for_it_and_then_claims() {
+        // mutation: the early return put back (the completion goes on to
+        // `completeSessionJob` with a claim still out and its own final
+        // claim never made: the 300 are served and never billed).
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        let (cm, chain) = e_slot_taken_scene(&hold).await;
+        let completion = {
+            let cm = cm.clone();
+            tokio::spawn(async move { cm.force_checkpoint_on_completion(7).await })
+        };
+        // It waits for as long as the background claim is out.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(!completion.is_finished(), "the completion did not wait for the slot");
+        assert_eq!(chain.submitted(), vec![1_000]);
+        hold.add_permits(1);
+        let result = tokio::time::timeout(Duration::from_secs(5), completion).await;
+        assert!(result.expect("the completion ends once the slot is free").unwrap().is_ok());
+        assert_eq!(
+            chain.asked(),
+            vec![
+                Asked::Submit { job: 7, amount: 1_000, previous: 29_000 },
+                Asked::Submit { job: 7, amount: 300, previous: 30_000 },
+            ],
+            "the background claim, then the completion's own"
+        );
+        let after = dx1_tracker(&cm, 7).await;
+        assert!(!after.submission_in_progress);
+        assert_eq!((after.claimed, after.last_checkpoint), (30_300, 30_300));
+    }
+
+    #[tokio::test]
+    async fn a_completion_gives_up_waiting_for_the_slot_after_its_bound() {
+        // mutation: the bound removed (a claim that never ends then holds the
+        // completion, and with it the settlement, for ever).
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        let (cm, chain) = e_slot_taken_scene(&hold).await;
+        let started = tokio::time::Instant::now();
+        let result =
+            tokio::time::timeout(Duration::from_secs(600), cm.force_checkpoint_on_completion(7))
+                .await;
+        assert!(
+            result.expect("the completion must return although the slot is never freed").is_ok(),
+            "past the bound it returns as before, with no claim"
+        );
+        let took = started.elapsed();
+        assert!(
+            took >= COMPLETION_SLOT_WAIT && took < COMPLETION_SLOT_WAIT + COMPLETION_SLOT_POLL * 2,
+            "the completion waited {:?}",
+            took
+        );
+        assert_eq!(chain.submitted(), vec![1_000], "no final claim under a held slot");
+        let after = dx1_tracker(&cm, 7).await;
+        assert!(after.submission_in_progress, "the slot is still the background claim's");
+        assert_eq!((after.claimed, after.last_checkpoint), (30_000, 30_000));
+    }
+
+    #[test]
+    fn not_active_is_recognised_by_the_revert_text() {
+        // mutation: the revert text not looked for (the refusal is then
+        // "another failure" and is retried on a session that has ended).
+        // The shape is the queue's own, as in `over_dep_is_recognised_by_the_revert_text`.
+        let refused = "Transaction send failed: (code: 3, message: execution reverted: Not active, data: Some(String(\"0x08c379a0\")))";
+        assert_eq!(
+            claim_error_from(refused.to_string()),
+            ClaimError::NotActive(refused.to_string())
+        );
+        assert_eq!(ClaimError::NotActive(refused.to_string()).text(), refused);
+        let over = "Transaction send failed: execution reverted: Over dep";
+        assert_eq!(claim_error_from(over.to_string()), ClaimError::OverDep(over.to_string()));
+        for other in [
+            "Transaction send failed: (code: 3, message: execution reverted: Low first, data: None)",
+            "Checkpoint publishing failed - proof NOT submitted: S5 upload failed",
+        ] {
+            assert_eq!(
+                claim_error_from(other.to_string()),
+                ClaimError::Other(other.to_string())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claim_refused_not_active_is_not_retried_closes_the_ledger_and_announces_the_session() {
+        // mutations: treated as an ordinary failure (three more proofs are
+        // built for a session that has ended); the announce dropped (later
+        // turns are refused `DEPOSIT_EXHAUSTED`, the wrong reason).
+        let (cm, chain) = dx1_spent_scene(7).await;
+        // The client completed the session itself; the node has not heard.
+        // The record the node reads to confirm the refusal says so.
+        chain.set_record(dx1_record(7, 40_000, 39_400, 1));
+        chain.script_submits(vec![SubmitStep::NotActive]);
+        tokio::time::pause();
+        assert!(cm.settled_sessions().reason_for(7).is_none());
+        cm.force_checkpoint(7).await.unwrap();
+        assert!(dx1_within(5, || chain.submitted().len() == 1 && dx1_slot_free(&cm, 7)).await);
+        let refused = dx1_tracker(&cm, 7).await;
+        assert_eq!(
+            (refused.claimed, refused.last_checkpoint),
+            (39_400, 39_400),
+            "rolled back as any failure"
+        );
+        assert!(refused.closed, "the ledger is closed");
+        assert_eq!(refused.tail_retries, 0, "no retry was scheduled");
+        assert!(e_refused_settled(&cm, 7), "the session was not announced as ended");
+        // A tail is due on this ledger: an ordinary failure would be retried.
+        tokio::time::sleep(TAIL_RETRY_DELAY * 20).await;
+        assert_eq!(chain.submitted(), vec![600], "the refused claim was sent again");
+        assert_eq!(chain.reads(), 1, "one read, which confirms the refusal");
+        assert!(!dx1_tracker(&cm, 7).await.submission_in_progress);
+
+        // The completion's own claim refused this way fails as any other
+        // does, and the session is announced all the same.
+        dx1_seed(&cm, 8, Some(dx1_budget(40_000, 0)), 40_000, 39_400).await;
+        chain.set_record(dx1_record(8, 40_000, 39_400, 1));
+        chain.script_submits(vec![SubmitStep::NotActive]);
+        assert!(cm.settled_sessions().reason_for(8).is_none());
+        assert!(cm.force_checkpoint_on_completion(8).await.is_err());
+        let failed = dx1_tracker(&cm, 8).await;
+        assert!(!failed.submission_in_progress);
+        assert_eq!((failed.claimed, failed.last_checkpoint), (39_400, 39_400));
+        assert!(e_refused_settled(&cm, 8), "the session was not announced as ended");
+        tokio::time::sleep(TAIL_RETRY_DELAY * 20).await;
+        assert_eq!(chain.submitted(), vec![600, 600]);
+        assert_eq!(chain.reads(), 2, "one confirming read for each refusal");
+    }
+
+    // ---- review fixes (code-8.75.1-review.md, findings 1 and 2) ----
+    //
+    // Each test here was shown to fail by a named mutation:
+    // `temp/dx1/mutations/dx1.7-results.md`, section "review fixes".
+
+    /// A refusal `Not active` that the session record does not confirm was
+    /// handled as an ordinary failure: nothing announced, the ledger open,
+    /// the slot free, the refused 600 taken back, and a turn can still enter.
+    async fn e_assert_ordinary_failure(cm: &CheckpointManager, job_id: u64) {
+        assert!(
+            cm.settled_sessions().reason_for(job_id).is_none(),
+            "a session the chain did not confirm as ended was announced as settled"
+        );
+        let after = dx1_tracker(cm, job_id).await;
+        assert!(!after.closed, "the ledger was closed");
+        assert!(!after.submission_in_progress, "the slot is released");
+        assert_eq!(
+            (after.claimed, after.last_checkpoint),
+            (39_400, 39_400),
+            "the refused 600 are taken back once"
+        );
+        assert_eq!(after.tail_retries, 1, "retried as an ordinary failure is");
+        assert!(
+            cm.settled_sessions().enter_turn(job_id).is_ok(),
+            "a turn must still be able to enter"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_not_active_refusal_on_a_session_the_chain_reports_active_is_an_ordinary_failure_and_announces_nothing() {
+        // mutations: the announce made from the text alone (no re-read); an
+        // Active record treated as ended. Either refuses every later turn of
+        // a session that is still open (`SESSION_SETTLED`): paid work refused.
+        let (cm, chain) = dx1_spent_scene(7).await;
+        chain.set_record(dx1_record(7, 40_000, 39_400, 0));
+        chain.script_submits(vec![SubmitStep::NotActive]);
+        tokio::time::pause();
+        cm.force_checkpoint(7).await.unwrap();
+        assert!(dx1_within(5, || chain.submitted().len() == 1 && dx1_slot_free(&cm, 7)).await);
+        assert_eq!(
+            chain.asked(),
+            vec![Asked::Submit { job: 7, amount: 600, previous: 39_400 }, Asked::Read(7)],
+            "the refusal is checked against the session record, once"
+        );
+        e_assert_ordinary_failure(&cm, 7).await;
+    }
+
+    #[tokio::test]
+    async fn a_not_active_refusal_whose_re_read_fails_announces_nothing() {
+        // mutation: a failed re-read treated as ended (an RPC fault would
+        // then end a session on the word of the revert text alone).
+        let (cm, chain) = dx1_spent_scene(7).await;
+        // The record itself says ended, but it cannot be read: both tries of
+        // the bounded read fail in transport.
+        chain.set_record(dx1_record(7, 40_000, 39_400, 1));
+        chain.script_reads(vec![ReadStep::Fail, ReadStep::Fail]);
+        chain.script_submits(vec![SubmitStep::NotActive]);
+        tokio::time::pause();
+        cm.force_checkpoint(7).await.unwrap();
+        assert!(dx1_within(5, || chain.reads() == 2 && dx1_slot_free(&cm, 7)).await);
+        assert_eq!(chain.submitted(), vec![600]);
+        e_assert_ordinary_failure(&cm, 7).await;
+    }
+
+    #[tokio::test]
+    async fn the_completions_two_waits_share_one_deadline() {
+        // mutation: the second wait started afresh (a claim that never ends
+        // then holds the settlement for 240 s and not for 130 s).
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        let (cm, chain) = e_slot_taken_scene(&hold).await;
+        let started = tokio::time::Instant::now();
+        let result =
+            tokio::time::timeout(Duration::from_secs(600), cm.final_claim_on_completion(7)).await;
+        assert!(
+            result.expect("the completion must return although the slot is never freed").is_ok(),
+            "past the deadline it goes on, with no claim"
+        );
+        let took = started.elapsed();
+        // The first wait polls every 2 s, so it ends within 2 s of its 120 s.
+        let deadline = COMPLETION_SLOT_WAIT + COMPLETION_SLOT_GRACE;
+        assert!(
+            took >= deadline && took < deadline + Duration::from_secs(3),
+            "the completion's two waits took {:?}",
+            took
+        );
+        assert_eq!(chain.submitted(), vec![1_000], "no final claim under a held slot");
+        assert!(dx1_tracker(&cm, 7).await.submission_in_progress);
+    }
+
+    #[tokio::test]
+    async fn a_re_read_that_shows_the_session_ended_announces_it() {
+        // mutation: the announce dropped (the closed ledger then refuses
+        // every later turn `DEPOSIT_EXHAUSTED` on a session that is over).
+        let (cm, chain) = dx1_refused_scene(7, 29_999).await;
+        chain.set_record(dx1_record(7, 40_000, 39_500, 1));
+        chain.script_submits(vec![SubmitStep::OverDep]);
+        tokio::time::pause();
+        assert!(cm.settled_sessions().reason_for(7).is_none());
+        cm.track_tokens(7, 1, None).await.unwrap();
+        assert!(dx1_within(5, || chain.reads() == 1 && dx1_slot_free(&cm, 7)).await);
+        assert!(e_refused_settled(&cm, 7), "the session was not announced as ended");
+        let after = dx1_tracker(&cm, 7).await;
+        assert!(after.closed && !after.submission_in_progress);
+        assert_eq!(after.claimed, 29_000, "the refused 1,000 are taken back");
+        // A re-read that shows the session still active announces nothing.
+        dx1_seed(&cm, 8, Some(dx1_budget(40_000, 0)), 29_999, 29_000).await;
+        chain.set_record(dx1_record(8, 40_000, 39_500, 0));
+        chain.script_submits(vec![SubmitStep::OverDep]);
+        cm.track_tokens(8, 1, None).await.unwrap();
+        assert!(dx1_within(5, || chain.submitted().len() == 3 && dx1_slot_free(&cm, 8)).await);
+        assert!(cm.settled_sessions().reason_for(8).is_none());
+    }
+
+    // ---- the node's own billing on a real ledger (code-dx1.3-review.md, finding 1) ----
+
+    fn dx1_token() -> Result<crate::inference::engine::TokenInfo> {
+        Ok(crate::inference::engine::TokenInfo {
+            token_id: 1,
+            text: "t".to_string(),
+            logprob: None,
+            timestamp: None,
+            raw: None,
+        })
+    }
+
+    /// The node's real billing of `job_id` on `cm`, with the turn's own flag.
+    fn dx1_billing(
+        cm: &Arc<CheckpointManager>,
+        job_id: u64,
+        flag: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> crate::api::turn_producer::JobBilling {
+        crate::api::turn_producer::JobBilling {
+            job_id: Some(job_id),
+            session_id: None,
+            checkpoint_manager: Some(cm.clone()),
+            token_tracker: Arc::new(crate::api::token_tracker::TokenTracker::new()),
+            proof_interval: Default::default(),
+            cancel_flag: Some(flag.clone()),
+            reservation: Default::default(),
+        }
+    }
+
+    /// The next frame, written at once; `None` when the turn's frames are over.
+    async fn dx1_next_frame(
+        frames: &mut crate::api::turn_producer::TurnFrames,
+    ) -> Option<crate::api::streaming::StreamingResponse> {
+        tokio::time::timeout(Duration::from_secs(5), frames.recv_as_written())
+            .await
+            .expect("the producer gave no frame in 5 s")
+    }
+
+    #[tokio::test]
+    async fn the_nodes_own_billing_hands_the_ledgers_answer_to_the_producer() {
+        // mutations (`src/api/turn_producer.rs`, `JobBilling::reserve`): the
+        // granted reservation dropped at once instead of held (two
+        // connections can then both send the last token); `UsedUp` treated
+        // as `Gone` (no deposit stop is ever marked); `Gone` treated as
+        // granted (a reply on a settled job runs on, as in 8.74.0).
+        use crate::api::turn_producer::{run_prompt_producer, TurnFrames};
+        use std::sync::atomic::AtomicBool;
+        let (cm, chain) = dx1_manager().await;
+
+        // A session already billed 1,000 with 120 tokens of room, and an
+        // engine that would give 200.
+        chain.set_record(dx1_record(7, 1_120, 1_000, 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        let flag = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let (counted_tx, counted_rx) = tokio::sync::oneshot::channel();
+        let mut frames = TurnFrames::new(rx, counted_rx);
+        let producer = tokio::spawn(run_prompt_producer(
+            futures::stream::iter((0..200).map(|_| dx1_token())),
+            tx,
+            dx1_billing(&cm, 7, &flag),
+            None,
+            counted_tx,
+        ));
+        for n in 1..=119 {
+            let frame = dx1_next_frame(&mut frames).await.expect("a frame");
+            assert_eq!(frame.tokens, 1, "frame {}", n);
+        }
+        // Frame 120 is out and not yet written: its token is HELD until the
+        // count, so with one token of room nobody else is granted it.
+        let last_token = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+            .await
+            .expect("frame 120")
+            .expect("frame 120");
+        assert_eq!(last_token.tokens, 1);
+        let out = dx1_tracker(&cm, 7).await;
+        assert_eq!(
+            (out.tokens_generated, out.reserved.load(Ordering::Acquire)),
+            (119, 1),
+            "the frame that is out is held, not yet counted"
+        );
+        assert!(
+            matches!(cm.reserve(7, 1).await, Reserve::UsedUp),
+            "a second turn was granted the token of a frame that is out"
+        );
+        last_token
+            .receipt
+            .as_ref()
+            .expect("a frame with tokens carries a receipt")
+            .confirm();
+        // The reply stops at exactly the room, and says why.
+        let end = dx1_next_frame(&mut frames).await.expect("the last frame");
+        assert_eq!(
+            (end.tokens, end.finish_reason.as_deref(), end.deposit_stop),
+            (0, Some("stop"), true),
+            "the last frame of a reply cut by the deposit carries the mark"
+        );
+        assert!(dx1_next_frame(&mut frames).await.is_none());
+        producer.await.unwrap();
+        assert!(flag.load(Ordering::Acquire), "the engine was told to stop");
+        let done = dx1_tracker(&cm, 7).await;
+        assert_eq!(
+            (done.tokens_generated, done.reserved.load(Ordering::Acquire)),
+            (120, 0)
+        );
+        dx1_settled(&cm, &chain, 7, 1).await;
+        assert_eq!(chain.submitted(), vec![120], "sent = claimed = the room");
+
+        // The tracker is removed in mid-reply, as a settlement does: the
+        // reply stops at its next token, WITHOUT the mark (the settled
+        // notice is what tells the client).
+        chain.set_record(dx1_record(9, 1_120, 1_000, 0));
+        assert_eq!(cm.deposit_gate(9).await, Ok(()));
+        let flag = Arc::new(AtomicBool::new(false));
+        let (engine, tokens) = tokio::sync::mpsc::channel(8);
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let (counted_tx, counted_rx) = tokio::sync::oneshot::channel();
+        let mut frames = TurnFrames::new(rx, counted_rx);
+        let producer = tokio::spawn(run_prompt_producer(
+            tokio_stream::wrappers::ReceiverStream::new(tokens),
+            tx,
+            dx1_billing(&cm, 9, &flag),
+            None,
+            counted_tx,
+        ));
+        for _ in 0..10 {
+            engine.send(dx1_token()).await.unwrap();
+            let frame = dx1_next_frame(&mut frames).await.expect("a frame");
+            assert_eq!(frame.tokens, 1);
+        }
+        // All ten are counted, and the producer waits for the engine.
+        dx1_until("ten frames counted", || {
+            cm.job_trackers
+                .try_read()
+                .ok()
+                .and_then(|trackers| trackers.get(&9).map(|t| t.tokens_generated))
+                == Some(10)
+        })
+        .await;
+        cm.job_trackers.write().await.remove(&9);
+        engine.send(dx1_token()).await.unwrap();
+        let end = dx1_next_frame(&mut frames).await.expect("the last frame");
+        assert_eq!(
+            (end.tokens, end.finish_reason.as_deref(), end.deposit_stop),
+            (0, Some("stop"), false),
+            "a job that is gone stops the reply, with no deposit mark"
+        );
+        assert!(dx1_next_frame(&mut frames).await.is_none());
+        producer.await.unwrap();
+        assert!(flag.load(Ordering::Acquire), "the engine was told to stop");
+        assert!(
+            !cm.job_trackers.read().await.contains_key(&9),
+            "nothing was counted after the job was gone"
+        );
+    }
+
     /// Test that session_id is properly passed through token tracking
     #[tokio::test]
     async fn test_session_id_in_job_tracker() {
@@ -3785,6 +6581,12 @@ mod tests {
                     last_proof_timestamp: None,
                     submission_started_at: None,
                     proof_interval: 1000, // Default for tests
+                    budget: None,
+                    claimed: 0,
+                    reserved: Arc::new(AtomicU64::new(0)),
+                    closed: false,
+                    no_budget_logged: false,
+                    tail_retries: 0,
                 },
             );
         }
@@ -3817,6 +6619,12 @@ mod tests {
                     last_proof_timestamp: None,
                     submission_started_at: None,
                     proof_interval: 1000, // Default for tests
+                    budget: None,
+                    claimed: 0,
+                    reserved: Arc::new(AtomicU64::new(0)),
+                    closed: false,
+                    no_budget_logged: false,
+                    tail_retries: 0,
                 },
             );
         }
@@ -3867,6 +6675,12 @@ mod tests {
                     last_proof_timestamp: None,
                     submission_started_at: None,
                     proof_interval: 1000, // Default for tests
+                    budget: None,
+                    claimed: 0,
+                    reserved: Arc::new(AtomicU64::new(0)),
+                    closed: false,
+                    no_budget_logged: false,
+                    tail_retries: 0,
                 },
             );
         }
@@ -3954,6 +6768,12 @@ mod tests {
                     last_proof_timestamp: None,
                     submission_started_at: None,
                     proof_interval: 1000, // Default for tests
+                    budget: None,
+                    claimed: 0,
+                    reserved: Arc::new(AtomicU64::new(0)),
+                    closed: false,
+                    no_budget_logged: false,
+                    tail_retries: 0,
                 },
             );
         }

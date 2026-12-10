@@ -2324,6 +2324,32 @@ The session checked is the one the work would bill: the connection's job, else t
 
 **A reply in progress is finished first (v8.74.0, feature `settles-after-reply`).** When the node decides to settle a session while work is running on it inline (a `prompt` or `inference` reply, an `encrypted_message` chat or tool-calling turn, an image generation, or a `POST /v1/inference` call), new work is refused from that moment as above, but the running work goes on to its end and is counted, and only then does the node take its final proof and complete the session: the whole reply is billed (by the usual rule: a last remainder under 100 tokens after a first checkpoint is not charged). The `session_settled` notice for the connection carrying the reply follows that reply's `stream_end`; another connection on the same session gets it at once. The wait is at most `SESSION_SETTLE_TURN_WAIT_SECS` (900; `0` = no wait, as before v8.74.0); past it the node settles anyway and the rest of that reply is not billed. Before v8.74.0 the reply also ran to its end, but what it produced after the final proof was never billed. A training run or an LTX clip is not counted as such work (each completes its own session); a completion of such a session still waits for any chat reply running on the same session. The host's stored chat history of the session is released at the decision, as before, so the reply that finishes during the wait is billed but not stored: the session takes no further turns.
 
+#### A session's deposit: the stop and the refusal (v8.75.0+, feature `deposit-guard`)
+
+**The rule: a token is served only if it can be claimed.** At a session's first billed turn the host reads the session once from the chain (deposit, price, tokens already used, `proofInterval`) and from then on holds its own count of the session to that deposit: `deposit x 1000 / pricePerToken` tokens, less what the chain had already billed. Every frame of a reply is checked against what is left before it is sent. Before v8.75.0 a host went on serving after the deposit was used up; those tokens were never paid, and the proofs for them were refused by the contract. Nothing changes for a session that never reaches its deposit.
+
+**A reply that reaches the deposit is cut at the last token the deposit pays for.** The stream ends as every stream does: `stream_end` with `reason: "complete"`, `tokens_used` (the billed count for the reply), `finish_reason: "length"` and a new field `deposit_exhausted: true`:
+
+```json
+{"type": "stream_end", "reason": "complete", "tokens_used": 412, "finish_reason": "length", "deposit_exhausted": true, "id": "<your id>"}
+```
+
+`deposit_exhausted` is present only on such a reply, and `finish_reason` is then `"length"` whatever the engine itself reported. On an encrypted session the sealed word of the final `encrypted_response` is `stop`, as always. On a tool-calling turn the final message is that of a cut reply (`finish_reason: "length"`, the partial parse). The cut reply is a normal reply: sent, stored and billed to the same frame. The last tokens of a deposit that could not make up the contract's smallest proof (100 tokens) are not served; they stay in the deposit and are refunded when the session is completed. The session is NOT settled by the host when its deposit runs out: it stays open until the client completes it, leaves, or it expires, and frames that bill nothing go on working.
+
+**A turn that cannot be paid is refused before any work**, with a plaintext error, your `id` echoed:
+
+```json
+{"type": "error", "code": "DEPOSIT_EXHAUSTED", "session_id": "<session id>", "job_id": "1843", "message": "This session's deposit is used up. Open a new session to continue.", "id": "<your id>"}
+```
+
+| Code | Meaning | `POST /v1/inference` |
+|------|---------|----------------------|
+| `DEPOSIT_EXHAUSTED` | Nothing the turn sent could be claimed: `This session's deposit is used up. Open a new session to continue.` | 402 |
+| `DEPOSIT_CHECK_FAILED` | `The session's deposit could not be read from the chain.` Nothing is kept: the host reads again on the next turn, so a client may try again | 503 |
+| `DEPOSIT_BELOW_MINIMUM` | A new session whose deposit does not cover its own first charge (`proofInterval` tokens): `This session's deposit does not cover its minimum first charge of N tokens. Open a session with a larger deposit.` | 402 |
+
+This covers plaintext `prompt` and `inference`, an `encrypted_message` chat or tool-calling turn, encrypted image generation, and `POST /v1/inference`. A prompt also gets `{"type": "stream_end", "reason": "error", "tokens_used": 0}` with its `id`, as with `SESSION_SETTLED`; an encrypted frame that names an `action` gets the `error` alone. Image generation is refused when the deposit cannot pay for the whole picture (its cost is worked out from the request), with the same plaintext `error` frame and nothing generated; a prompt the host routed to image generation gets the `stream_end` as well. `POST /v1/inference` answers with the status above and `{"error": "<code>", "code": "<code>", "job_id": "1843", "message": ...}`; a REST reply near the end of a deposit is generated with `max_tokens` cut to what the deposit pays for, and so ends with `finish_reason: "length"`. A session that has already ended on chain is refused `SESSION_SETTLED` (409 on REST) where before it was served unpaid. LTX clips, training runs and transcodes keep their own checks. A host with no chain key bills nothing and is unchanged.
+
 The notice can arrive immediately after the init's acknowledgement, before any other frame, so have the connection's frame handler in place before sending the init.
 
 The node cannot see a session settled on chain by someone else (the depositor calling `completeSessionJob`, or anyone calling `triggerSessionTimeout`) until it next reads it, so keep a chain read for those, for example after an error or a long idle.
@@ -3273,6 +3299,8 @@ Search error codes:
 | `"cancelled"` | Stopped by `stream_cancel` message |
 | `"error"` | Inference encountered an error |
 
+A `stream_end` with `reason: "complete"` can also carry `finish_reason` (the engine's: `stop`, `length`, `cancelled`) and `usage`. From v8.75.0 a reply cut because the session's deposit is used up carries `finish_reason: "length"` and `deposit_exhausted: true` (see "A session's deposit: the stop and the refusal").
+
 After cancellation the session is ready for new prompts — the next turn starts with its own cancel flag. From 8.72.0 the host first finishes counting the cancelled turn (normally at once, a few seconds at most) before it reads the next message on that connection.
 
 **What a cancelled turn is billed (v8.72.0+, feature `cancelled-turn-bills-sent`).** What was sent, what the host stores of the reply and what is billed end at the same frame, and `tokens_used` in the cancelled `stream_end` is the billed count for the reply. A frame counts as sent when the host's write to the socket returned without error, which means the host's network stack took it: tokens written to a client that has stopped reading are billed, and a peer that vanished without closing is found when a write reaches its time limit. A turn cancelled before its first frame bills nothing for the reply (the session's first-proof minimum is unchanged). On a host that reads images with a sidecar, image reading billed before generation stays billed, and the cancelled `stream_end` carries `vlm_tokens` as the complete one does. A closed socket stops generation as `stream_cancel` does. Before 8.72.0 a token was counted when it was generated: one in flight at the cancel was billed although its frame was not sent.
@@ -3295,6 +3323,9 @@ After cancellation the session is ready for new prompts — the next turn starts
 | `TOOL_CALLING_UNAVAILABLE` (v8.71.0+) | Also: `messages` or `tools` sent to a host whose `capabilities.toolCalling` is not `true`, in a session opened with a LoRA adapter, or outside an encrypted WebSocket session; nothing billed | Send it to a host whose `/v1/version` says `capabilities.toolCalling: true` |
 | `TOOL_CALLING_INVALID_REQUEST` | A `messages` request breaks a rule of `docs/TOOL-CALLING-WIRE-CONTRACT.md` (v8.71.0+); the message names the field and quotes no content; nothing billed | Correct the request |
 | `INVALID_REQUEST` | A request field has the wrong type: on the encrypted WebSocket, `client_held_conversation` that is not `true` or `false` (v8.72.0+); followed by `stream_end` with `tokens_used` 0; nothing billed | Correct the request |
+| `DEPOSIT_EXHAUSTED` | The session's deposit is used up (v8.75.0+); a prompt is followed by `stream_end` with `tokens_used` 0, 402 on REST; nothing billed | Open a new session |
+| `DEPOSIT_CHECK_FAILED` | The host could not read the session's deposit from the chain (v8.75.0+); a prompt is followed by `stream_end` with `tokens_used` 0, 503 on REST; nothing billed | Try again |
+| `DEPOSIT_BELOW_MINIMUM` | A new session's deposit does not cover its minimum first charge (v8.75.0+); a prompt is followed by `stream_end` with `tokens_used` 0, 402 on REST; nothing billed | Open a session with a larger deposit |
 
 ---
 

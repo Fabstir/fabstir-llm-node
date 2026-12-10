@@ -3072,6 +3072,34 @@ impl ApiServer {
         let job_id =
             crate::api::session_settled::request_job(request.job_id, request.session_id.as_deref());
 
+        // DX1 (plan D6): a REST reply is counted as one lump after the engine
+        // has run, so its tokens are promised BEFORE it runs: up to
+        // `max_tokens`, cut to what the deposit can still pay. Nothing left
+        // (the room went between the route's gate and here): refused before
+        // the engine is called. The reservation is held across the call; any
+        // early return below drops it, which gives all of it back.
+        let mut deposit_hold: Option<crate::contracts::checkpoint_manager::Reservation> = None;
+        if let (Some(jid), Some(cm)) = (job_id, self.get_checkpoint_manager().await) {
+            match cm.reserve_up_to(jid, u64::from(request.max_tokens)).await {
+                crate::contracts::checkpoint_manager::Reserve::Granted(held) => {
+                    deposit_hold = Some(held);
+                }
+                crate::contracts::checkpoint_manager::Reserve::UsedUp
+                | crate::contracts::checkpoint_manager::Reserve::Gone => {
+                    warn!(
+                        "[DX1] job {}: DEPOSIT_EXHAUSTED, POST /v1/inference refused before the engine ran",
+                        jid
+                    );
+                    return Err(ApiError::DepositExhausted { job_id: jid });
+                }
+            }
+        }
+        // The engine may generate what was granted and no more (a host with
+        // no checkpoint manager has no ledger: the client's own limit).
+        let granted_max_tokens = deposit_hold
+            .as_ref()
+            .map_or(request.max_tokens as usize, |held| held.held() as usize);
+
         // Phase 4 / NP2 (8.67.0): bind the prompt to the job's proof as a KEYED
         // commitment. The REST path has no session key, so the job gets a
         // random in-memory key; never a plain hash of the prompt.
@@ -3096,7 +3124,7 @@ impl ApiServer {
         let engine_request = crate::inference::InferenceRequest {
             model_id: model_id.clone(),
             prompt: full_prompt,
-            max_tokens: request.max_tokens as usize,
+            max_tokens: granted_max_tokens,
             temperature: request.temperature,
             top_p: 0.9,
             top_k: 40,
@@ -3181,6 +3209,11 @@ impl ApiServer {
                 {
                     warn!("Token tracking failed for job {}: {}", jid, e);
                 }
+                // DX1 (plan D6, D5): counted, so the promise is given back;
+                // and a lump has no turn end of its own, so if it used up the
+                // deposit its tail is claimed now.
+                drop(deposit_hold.take());
+                let _ = cm.claim_tail_if_spent(jid).await;
             } else {
                 self.token_tracker
                     .track_tokens(
@@ -3509,6 +3542,12 @@ impl ApiServer {
             request.max_tokens
         );
 
+        // DX1 (plan D3): a deposit stop must be able to stop the engine, so a
+        // turn that was given no flag (its session is not in the store) makes
+        // one: the same flag for the engine and for the billing.
+        let cancel_flag = Some(cancel_flag.unwrap_or_default());
+        let billing_flag = cancel_flag.clone();
+
         // Create inference request for the engine with stream=true
         let (repeat_pen, freq_pen, pres_pen, _) = crate::inference::get_penalty_defaults();
         let engine_request = crate::inference::InferenceRequest {
@@ -3558,6 +3597,8 @@ impl ApiServer {
             checkpoint_manager,
             token_tracker: self.token_tracker.clone(),
  proof_interval: Default::default(),
+ cancel_flag: billing_flag,
+ reservation: Default::default(),
         };
         tokio::spawn(crate::api::turn_producer::run_prompt_producer(
             token_stream,
@@ -3807,6 +3848,12 @@ impl ApiServer {
         // (CC1 plan D5) and ends it.
         let parser = spawn_parser(&prepared, session);
 
+        // DX1 (plan D3): a deposit stop must be able to stop the engine, so a
+        // turn that was given no flag makes one: the same flag for the engine
+        // and for the billing.
+        let cancel_flag = Some(cancel_flag.unwrap_or_default());
+        let billing_flag = cancel_flag.clone();
+
         let (repeat_pen, freq_pen, pres_pen, _) = crate::inference::get_penalty_defaults();
         let engine_request = crate::inference::InferenceRequest {
             model_id: model_id.clone(),
@@ -3861,6 +3908,8 @@ impl ApiServer {
             checkpoint_manager,
             token_tracker: self.token_tracker.clone(),
  proof_interval: Default::default(),
+ cancel_flag: billing_flag,
+ reservation: Default::default(),
         };
         tokio::spawn(crate::api::turn_producer::run_tool_producer(
             token_stream,
@@ -4467,6 +4516,15 @@ async fn simple_inference_handler(
                 .into_response();
         }
     }
+    // DX1 (plan D2): a turn the deposit cannot pay is refused before any work.
+    // After the settled gate's whole block, on the job that gate named.
+    if let Some(jid) =
+        crate::api::session_settled::request_job(request.job_id, request.session_id.as_deref())
+    {
+        if let Some(refusal) = deposit_gate_refusal(&server, jid).await {
+            return deposit_rest_response(refusal, jid);
+        }
+    }
     if carried_images > 0 {
         let refusal = crate::api::image_input::ImageRefusal::Unavailable {
             images: carried_images,
@@ -4502,6 +4560,11 @@ async fn simple_inference_handler(
 
     match server.handle_inference_request(request, client_ip).await {
         Ok(response) => (StatusCode::OK, axum::response::Json(response)).into_response(),
+        // DX1 (plan D6): the room went between the gate above and the engine call.
+        Err(ApiError::DepositExhausted { job_id }) => deposit_rest_response(
+            crate::contracts::checkpoint_manager::DepositRefusal::Exhausted,
+            job_id,
+        ),
         Err(e) => ApiServer::error_response(e),
     }
 }
@@ -5082,6 +5145,78 @@ async fn send_session_settled_refusal<S>(
             .send(axum::extract::ws::Message::Text(ended.to_string()))
             .await;
     }
+}
+
+/// DX1 (plan D2): may a turn on `job_id` start? `None`: yes (also on a host
+/// with no checkpoint manager, which has no ledger and serves as before).
+/// Called after a settled gate's whole block and before any work for the
+/// turn; it never counts a turn in flight itself.
+async fn deposit_gate_refusal(
+    server: &ApiServer,
+    job_id: u64,
+) -> Option<crate::contracts::checkpoint_manager::DepositRefusal> {
+    let cm = server.get_checkpoint_manager().await?;
+    let refusal = cm.deposit_gate(job_id).await.err()?;
+    // The wire code, so that a search of the log for the code the client
+    // was shown finds this line.
+    let code = crate::api::deposit_guard::DepositCode::of(refusal)
+        .map(|code| code.code())
+        .unwrap_or("SESSION_SETTLED");
+    warn!("[DX1] job {}: turn refused at the deposit gate: {}", job_id, code);
+    Some(refusal)
+}
+
+/// DX1 (plan D8): a deposit refusal in the shape the settled refusal has at
+/// the same place: the `error`, and the `stream_end` only for a frame with no
+/// action. A session that has ended on chain IS the settled refusal.
+async fn send_deposit_refusal<S>(
+    ws_sender: &mut S,
+    session_id: Option<&str>,
+    msg_id: Option<&serde_json::Value>,
+    request_id: Option<&serde_json::Value>,
+    job_id: u64,
+    refusal: crate::contracts::checkpoint_manager::DepositRefusal,
+    frame_action: Option<&str>,
+) where
+    S: futures::Sink<axum::extract::ws::Message> + Unpin,
+{
+    use futures::SinkExt;
+    let Some(code) = crate::api::deposit_guard::DepositCode::of(refusal) else {
+        send_session_settled_refusal(
+            ws_sender,
+            session_id,
+            msg_id,
+            request_id,
+            job_id,
+            frame_action.is_none(),
+        )
+        .await;
+        return;
+    };
+    let refused = crate::api::deposit_guard::refusal_frame(code, session_id, msg_id, job_id);
+    let refused = crate::api::deposit_guard::with_request_id(refused, request_id);
+    let _ = ws_sender
+        .send(axum::extract::ws::Message::Text(refused.to_string()))
+        .await;
+    if let Some(ended) = crate::api::deposit_guard::refusal_stream_end(frame_action, msg_id) {
+        let _ = ws_sender
+            .send(axum::extract::ws::Message::Text(ended.to_string()))
+            .await;
+    }
+}
+
+/// DX1 (plan D8): `POST /v1/inference` refused for the deposit: 402, or 503
+/// when the chain could not be read, or the settled refusal's 409.
+fn deposit_rest_response(
+    refusal: crate::contracts::checkpoint_manager::DepositRefusal,
+    job_id: u64,
+) -> Response {
+    let (status, body) = crate::api::deposit_guard::rest_refusal(refusal, job_id);
+    (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::PAYMENT_REQUIRED),
+        axum::response::Json(body),
+    )
+        .into_response()
 }
 
 async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
@@ -6590,6 +6725,33 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                                     continue;
                                                                 }
 
+                                                                // DX1 (plan D2): a turn the deposit cannot pay is refused
+                                                                // before any work. After the settled gate and the vault-host
+                                                                // check, for the frames that run as a chat turn here (no
+                                                                // action, or one the loop does not route). NOT for
+                                                                // `image_generation`: its handler checks once, in a shape
+                                                                // today's SDK can show. Leaving the iteration drops the
+                                                                // turn guard, as the settled refusal does.
+                                                                if crate::api::session_settled::encrypted_action_is_turn(frame_action)
+                                                                    && frame_action != Some("image_generation")
+                                                                {
+                                                                    if let Some(jid) = crate::api::session_settled::request_job(job_id, current_session_id.as_deref()) {
+                                                                        if let Some(refusal) = deposit_gate_refusal(&server, jid).await {
+                                                                            send_deposit_refusal(
+                                                                                &mut ws_sender,
+                                                                                current_session_id.as_deref(),
+                                                                                json_msg.get("id"),
+                                                                                decrypted_json.get("requestId").or_else(|| json_msg.get("requestId")),
+                                                                                jid,
+                                                                                refusal,
+                                                                                frame_action,
+                                                                            )
+                                                                            .await;
+                                                                            continue;
+                                                                        }
+                                                                    }
+                                                                }
+
                                                                 // Log decrypted JSON keys for debugging (v8.15.3+)
                                                                 if let Some(obj) =
                                                                     decrypted_json.as_object()
@@ -7426,6 +7588,11 @@ Ok(turn) => tool_prepared = Some(turn),
                                                                         json_msg.get("id"),
                                                                     ).await;
                                                                     let _ = ws_sender.send(axum::extract::ws::Message::Text(response_msg.to_string())).await;
+                                                                    // DX1 (plan D6): this was a PROMPT. If the handler refused it for
+                                                                    // the deposit, the prompt's caller still waits for its stream_end.
+                                                                    if let Some(ended) = crate::api::deposit_guard::routed_prompt_stream_end(&response_msg, json_msg.get("id")) {
+                                                                        let _ = ws_sender.send(axum::extract::ws::Message::Text(ended.to_string())).await;
+                                                                    }
                                                                     continue;
                                                                     }
                                                                 }
@@ -7967,6 +8134,10 @@ if let Some(receipt) = response.receipt.as_ref() {
                                                                                                                     crate::api::native_turn::add_image_usage(&mut stream_end_msg["usage"], native_turn.as_ref());
                                                                                                                 }
                                                                                                             }
+                                                                                                            // DX1 (plan D8): a reply cut by the deposit says so here, whatever the
+                                                                                                            // engine's result says and also when it has not arrived. The sealed
+                                                                                                            // word above stays the frame's own ("stop").
+                                                                                                            crate::api::deposit_guard::apply_deposit_mark(&mut stream_end_msg, response.deposit_stop);
                                                                                                             crate::api::websocket::chat_write::send_chat_frame(&mut ws_sender, axum::extract::ws::Message::Text(stream_end_msg.to_string()), crate::api::websocket::chat_write::chat_ws_write_timeout(), &mut liveness, cancel_flag.as_deref()).await;
                                                                                                         }
                                                                                                         false => {
@@ -8420,6 +8591,24 @@ receiver.settle().await;
                                 continue;
                             }
                         }
+                        // DX1 (plan D2): a turn the deposit cannot pay is refused before any
+                        // work, on the job the request bills. Leaving the iteration drops the
+                        // turn guard, as the settled refusal does.
+                        if let Some(jid) = billed_job {
+                            if let Some(refusal) = deposit_gate_refusal(&server, jid).await {
+                                send_deposit_refusal(
+                                    &mut ws_sender,
+                                    session_id.as_deref(),
+                                    json_msg.get("id"),
+                                    json_msg.get("requestId"),
+                                    jid,
+                                    refusal,
+                                    None,
+                                )
+                                .await;
+                                continue;
+                            }
+                        }
 
                         // Vision pre-processing for plaintext messages (v8.15.3+)
                         // Refuse BEFORE the vision sidecar and its on-chain token
@@ -8783,6 +8972,9 @@ if let Some(receipt) = response.receipt.as_ref() {
                                                         });
                                                     }
                                                 }
+                                                // DX1 (plan D8): a reply cut by the deposit says so here, whatever
+                                                // the engine's result says and also when it has not arrived.
+                                                crate::api::deposit_guard::apply_deposit_mark(&mut end_msg, response.deposit_stop);
 
                                                 crate::api::websocket::chat_write::send_chat_frame(&mut ws_sender, axum::extract::ws::Message::Text(end_msg.to_string()), crate::api::websocket::chat_write::chat_ws_write_timeout(), &mut liveness, cancel_flag.as_deref()).await;
                                                 break;

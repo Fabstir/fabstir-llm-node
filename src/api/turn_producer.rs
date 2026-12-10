@@ -13,7 +13,8 @@
 //! exactly what was confirmed. So on a cancelled turn what was sent, what is
 //! stored and what is billed end at the same frame.
 
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
@@ -24,11 +25,24 @@ use crate::api::streaming::{FrameReceipt, StreamingResponse};
 use crate::api::token_tracker::TokenTracker;
 use crate::api::tool_calling::serve::ParserHandle;
 use crate::api::tool_calling::turn::End;
-use crate::contracts::checkpoint_manager::CheckpointManager;
+use crate::contracts::checkpoint_manager::{CheckpointManager, Reservation, Reserve};
 use crate::inference::engine::{InferenceResult, TokenInfo};
 
 /// How long a consumer waits for its producer to finish counting (plan D1a).
 pub const COUNTED_WAIT: Duration = Duration::from_secs(5);
+
+/// DX1 (plan D3): the deposit's answer for the one frame a producer is about
+/// to send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameGrant {
+    /// The frame's token can be claimed: send it.
+    Granted,
+    /// The deposit is used up: the reply stops here and says so.
+    UsedUp,
+    /// The job is no longer tracked (a settlement removed it while the turn
+    /// ran): the reply stops; the settled notice is what tells the client.
+    Gone,
+}
 
 /// What a turn is counted with. One real version ([`JobBilling`]); tests record.
 pub trait TurnBilling: Send + Sync + 'static {
@@ -36,8 +50,21 @@ pub trait TurnBilling: Send + Sync + 'static {
     /// take time (the chain read of a job's first count), so that a frame's own
     /// count never waits.
     fn prepare(&self) -> impl std::future::Future<Output = ()> + Send;
+    /// DX1 (plan D3): before each frame, ask the deposit for its one token.
+    /// A billing with no ledger grants, so a turn runs as it did before.
+    fn reserve(&self) -> impl std::future::Future<Output = FrameGrant> + Send {
+        async { FrameGrant::Granted }
+    }
     /// One frame was written to the client: the proof's response text, then the count.
     fn frame_sent(&self, text: &str, tokens: u32) -> impl std::future::Future<Output = ()> + Send;
+    /// DX1 (plan D3): the frame that was granted was NOT written, so its
+    /// token goes back to the deposit.
+    fn not_sent(&self) -> impl std::future::Future<Output = ()> + Send {
+        async {}
+    }
+    /// DX1 (plan D3): the reply is stopped by the deposit, so the engine must
+    /// stop generating before the end-of-turn steps run.
+    fn stop_engine(&self) {}
     /// The reply has ended (or was cut off): the response hash, then the checkpoint.
     fn turn_ended(&self) -> impl std::future::Future<Output = ()> + Send;
     /// The assistant's text for the session's encrypted recovery record.
@@ -59,6 +86,21 @@ pub struct JobBilling {
     /// The session's proofInterval, read ahead by `prepare` when this turn's
     /// first count will create the job's tracker (see `proof_interval_ahead`).
     pub proof_interval: std::sync::OnceLock<u64>,
+    /// DX1 (plan D3): this turn's OWN cancel flag (one per turn since CC1), so
+    /// that a deposit stop can stop the engine.
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    /// DX1 (plan D3): the one reservation a producer has out: the token of
+    /// the frame being sent. Dropped with the billing, which gives it back.
+    pub reservation: Mutex<Option<Reservation>>,
+}
+
+impl JobBilling {
+    fn take_reservation(&self) -> Option<Reservation> {
+        self.reservation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
 }
 
 impl TurnBilling for JobBilling {
@@ -67,6 +109,21 @@ impl TurnBilling for JobBilling {
             if let Some(interval) = cm.proof_interval_ahead(jid).await {
                 let _ = self.proof_interval.set(interval);
             }
+        }
+    }
+
+    async fn reserve(&self) -> FrameGrant {
+        // No job, or a host with no checkpoint manager: no ledger, as before.
+        let (Some(jid), Some(cm)) = (self.job_id, self.checkpoint_manager.as_ref()) else {
+            return FrameGrant::Granted;
+        };
+        match cm.reserve(jid, 1).await {
+            Reserve::Granted(held) => {
+                *self.reservation.lock().unwrap_or_else(|e| e.into_inner()) = Some(held);
+                FrameGrant::Granted
+            }
+            Reserve::UsedUp => FrameGrant::UsedUp,
+            Reserve::Gone => FrameGrant::Gone,
         }
     }
 
@@ -83,12 +140,30 @@ impl TurnBilling for JobBilling {
                         self.proof_interval.get().copied(),
                     )
                     .await;
+                // Counted first, released second: in between the token is
+                // taken off the room twice, which errs on the cautious side.
+                if let Some(mut held) = self.take_reservation() {
+                    held.release(u64::from(tokens));
+                }
             }
             None => {
                 self.token_tracker
                     .track_tokens(Some(jid), tokens as usize, self.session_id.clone())
                     .await;
             }
+        }
+    }
+
+    async fn not_sent(&self) {
+        // Dropping the reservation gives its token back.
+        drop(self.take_reservation());
+    }
+
+    fn stop_engine(&self) {
+        // The flag is this turn's own, so setting it here cannot stop a later
+        // turn (the reason CC1 once kept every set in the consumer).
+        if let Some(flag) = self.cancel_flag.as_ref() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -182,7 +257,33 @@ fn frame(
         parsed: None,
         message: None,
         receipt: None,
+        deposit_stop: false,
     }
+}
+
+/// DX1 (plan D3): ask the deposit for the next frame's token. `None`: granted.
+/// `Some(marked)`: the reply stops here; the engine has been told to stop,
+/// and `marked` says whether the last frame carries the deposit mark (not when
+/// the job is gone: the settled notice tells the client).
+async fn deposit_stop_before_frame<B: TurnBilling>(billing: &B) -> Option<bool> {
+    let marked = match billing.reserve().await {
+        FrameGrant::Granted => return None,
+        FrameGrant::UsedUp => true,
+        FrameGrant::Gone => false,
+    };
+    billing.stop_engine();
+    if let Some(jid) = billing.job() {
+        info!(
+            "[DX1] job {}: reply stopped, {}",
+            jid,
+            if marked {
+                "the deposit is used up"
+            } else {
+                "the job is no longer tracked"
+            }
+        );
+    }
+    Some(marked)
 }
 
 /// Send one frame that carries tokens, wait for its receipt, and count it.
@@ -197,6 +298,7 @@ async fn send_and_count<B: TurnBilling>(
     frame.receipt = Some(receipt);
     let (text, tokens) = (frame.content.clone(), frame.tokens);
     if tx.send(frame).await.is_err() || written.await.is_err() {
+        billing.not_sent().await;
         return false;
     }
     billing.frame_sent(&text, tokens).await;
@@ -220,6 +322,8 @@ pub async fn run_prompt_producer<S, B>(
     let mut sent_text = String::new();
     let mut total_tokens = 0u64;
     let mut got_any_tokens = false;
+    // DX1 (plan D3): the last frame of a reply cut by the deposit is marked.
+    let mut deposit_stop = false;
 
     while let Some(token_result) = token_stream.next().await {
         match token_result {
@@ -229,6 +333,12 @@ pub async fn run_prompt_producer<S, B>(
                 // Skip empty tokens except for the first one
                 if token_info.text.is_empty() && total_tokens > 1 {
                     continue;
+                }
+                // DX1 (plan D3): a frame goes out only if its token can be
+                // claimed. If not, the reply ends here, with what was sent.
+                if let Some(marked) = deposit_stop_before_frame(&billing).await {
+                    deposit_stop = marked;
+                    break;
                 }
                 let response = frame(token_info.text.clone(), 1, None, chain_id);
                 if !send_and_count(&tx, response, &billing).await {
@@ -265,10 +375,12 @@ pub async fn run_prompt_producer<S, B>(
     billing.assistant_message(&sent_text).await;
     let _ = counted.send(());
 
-    // The stream's last frame: empty text, no tokens.
-    let _ = tx
-        .send(frame(String::new(), 0, Some("stop"), chain_id))
-        .await;
+    // The stream's last frame: empty text, no tokens. Its word stays "stop"
+    // on a deposit stop too (the sealed word never says why a reply ended);
+    // the mark is what the consumer puts into `stream_end`.
+    let mut last = frame(String::new(), 0, Some("stop"), chain_id);
+    last.deposit_stop = deposit_stop;
+    let _ = tx.send(last).await;
 }
 
 /// The tool-calling (`messages`) path's producer (plan TC1 D10, D11; CC1 D5).
@@ -301,6 +413,8 @@ pub async fn run_tool_producer<S, B>(
     let mut got_any_tokens = false;
     let mut failed = false;
     let mut not_sent = false;
+    // DX1 (plan D3): stopped by the deposit (`Some(marked)`, as above).
+    let mut deposit_stop: Option<bool> = None;
     // Changes the parser has ready ride on whichever frame goes out next.
     let ready_changes = |changes: &std::sync::mpsc::Receiver<Vec<serde_json::Value>>| {
         let mut ready: Vec<serde_json::Value> = Vec::new();
@@ -330,6 +444,10 @@ pub async fn run_tool_producer<S, B>(
                         let _ = raw_sink.send(group);
                     }
                     continue;
+                }
+                if let Some(marked) = deposit_stop_before_frame(&billing).await {
+                    deposit_stop = Some(marked);
+                    break;
                 }
                 let mut response = frame(token_info.text.clone(), 1, None, chain_id);
                 response.parsed = ready_changes(&changes);
@@ -372,6 +490,10 @@ pub async fn run_tool_producer<S, B>(
         // An engine error, or a frame that was not sent: no final message,
         // whatever the engine itself says about how it ended.
         None
+    } else if deposit_stop.is_some() {
+        // DX1 (plan D3): a reply the deposit stopped is a cut reply, whatever
+        // the engine says (it was told to stop, so it says "cancelled").
+        Some(End::Cut)
     } else {
         match result.as_ref().map(|r| r.finish_reason.as_str()) {
             Some("stop") => Some(End::Stopped),
@@ -421,5 +543,6 @@ pub async fn run_tool_producer<S, B>(
     let mut final_response = frame(String::new(), 0, Some("stop"), chain_id);
     final_response.parsed = last_changes;
     final_response.message = message;
+    final_response.deposit_stop = deposit_stop == Some(true);
     let _ = tx.send(final_response).await;
 }

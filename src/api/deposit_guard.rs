@@ -1,0 +1,187 @@
+// Copyright (c) 2026 Fabstir
+// SPDX-License-Identifier: BUSL-1.1
+
+//! What a client is told when a session's deposit decides something (plan
+//! DX1 D8): the refusal of a turn that cannot be paid, on the WebSocket and on
+//! REST, and the mark on the `stream_end` of a reply that was cut at the last
+//! token the deposit pays for.
+//!
+//! Pure builders, no I/O: the socket loop and the REST route send what these
+//! return, so the shapes can be tested without a socket.
+
+use serde_json::{json, Value};
+
+use crate::contracts::checkpoint_manager::DepositRefusal;
+
+/// The three codes of this plan. A session that has ended on chain is not one
+/// of them: it is refused with the existing `SESSION_SETTLED`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepositCode {
+    /// Nothing the turn sent could be claimed.
+    Exhausted,
+    /// The session record could not be read; the next turn reads again.
+    CheckFailed,
+    /// A new session whose deposit does not cover its own first claim.
+    BelowMinimum { minimum: u64 },
+}
+
+impl DepositCode {
+    /// The code of a gate's refusal; `None` for a session ended on chain,
+    /// which keeps the settled refusal it has everywhere else.
+    pub fn of(refusal: DepositRefusal) -> Option<DepositCode> {
+        match refusal {
+            DepositRefusal::Settled => None,
+            DepositRefusal::Exhausted => Some(DepositCode::Exhausted),
+            DepositRefusal::CheckFailed => Some(DepositCode::CheckFailed),
+            DepositRefusal::BelowMinimum { minimum } => Some(DepositCode::BelowMinimum { minimum }),
+        }
+    }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            DepositCode::Exhausted => "DEPOSIT_EXHAUSTED",
+            DepositCode::CheckFailed => "DEPOSIT_CHECK_FAILED",
+            DepositCode::BelowMinimum { .. } => "DEPOSIT_BELOW_MINIMUM",
+        }
+    }
+
+    /// The text an application shows as it is (today's SDK passes it up on
+    /// every path), so it says what to do next.
+    pub fn message(&self) -> String {
+        match self {
+            DepositCode::Exhausted => {
+                "This session's deposit is used up. Open a new session to continue.".to_string()
+            }
+            DepositCode::CheckFailed => {
+                "The session's deposit could not be read from the chain.".to_string()
+            }
+            DepositCode::BelowMinimum { minimum } => format!(
+                "This session's deposit does not cover its minimum first charge of {minimum} tokens. Open a session with a larger deposit."
+            ),
+        }
+    }
+
+    /// REST: payment required, except for the read that failed, which a
+    /// client may simply try again.
+    pub fn http_status(&self) -> u16 {
+        match self {
+            DepositCode::Exhausted | DepositCode::BelowMinimum { .. } => 402,
+            DepositCode::CheckFailed => 503,
+        }
+    }
+}
+
+/// The `error` frame of a refused turn. Plaintext: it carries no secret, and
+/// today's SDK shows a plaintext error's message on every path.
+pub fn refusal_frame(
+    code: DepositCode,
+    session_id: Option<&str>,
+    msg_id: Option<&Value>,
+    job_id: u64,
+) -> Value {
+    let mut frame = json!({
+        "type": "error",
+        "code": code.code(),
+        "session_id": session_id.unwrap_or("unknown"),
+        "job_id": job_id.to_string(),
+        "message": code.message(),
+    });
+    if let Some(id) = msg_id {
+        frame["id"] = id.clone();
+    }
+    frame
+}
+
+/// A refusal frame with the request's `requestId` echoed, as the settled
+/// refusal does at the same place: a caller that correlates by `requestId`
+/// and not by `id` (vector requests do) can tell which request was refused.
+pub fn with_request_id(mut frame: Value, request_id: Option<&Value>) -> Value {
+    if let Some(rid) = request_id {
+        frame["requestId"] = rid.clone();
+    }
+    frame
+}
+
+/// A gate's refusal as the one frame an action gets (and a prompt gets
+/// first): a session ended on chain keeps the settled refusal's own frame.
+pub fn gate_refusal_frame(
+    refusal: DepositRefusal,
+    session_id: Option<&str>,
+    msg_id: Option<&Value>,
+    job_id: u64,
+) -> Value {
+    match DepositCode::of(refusal) {
+        Some(code) => refusal_frame(code, session_id, msg_id, job_id),
+        None => crate::api::session_settled::refused_frame(session_id, msg_id, job_id),
+    }
+}
+
+/// The `stream_end` that follows a refusal. Only a frame with NO action owns
+/// a stream (its caller waits for this frame); an action frame, also one the
+/// loop does not route, gets the `error` alone.
+pub fn refusal_stream_end(frame_action: Option<&str>, msg_id: Option<&Value>) -> Option<Value> {
+    if frame_action.is_some() {
+        return None;
+    }
+    let mut ended = json!({
+        "type": "stream_end",
+        "reason": "error",
+        "tokens_used": 0
+    });
+    if let Some(id) = msg_id {
+        ended["id"] = id.clone();
+    }
+    Some(ended)
+}
+
+/// A prompt that was routed to image generation got `response` from the image
+/// handler. If that is a refusal of the session (the deposit's, or settled),
+/// the prompt's caller still waits for its `stream_end`: this is it. Any
+/// other response (a picture, the handler's own sealed errors) gets none, as
+/// before.
+pub fn routed_prompt_stream_end(response: &Value, msg_id: Option<&Value>) -> Option<Value> {
+    let refused = response.get("type").and_then(Value::as_str) == Some("error")
+        && matches!(
+            response.get("code").and_then(Value::as_str),
+            Some("DEPOSIT_EXHAUSTED")
+                | Some("DEPOSIT_CHECK_FAILED")
+                | Some("DEPOSIT_BELOW_MINIMUM")
+                | Some("SESSION_SETTLED")
+        );
+    if !refused {
+        return None;
+    }
+    refusal_stream_end(None, msg_id)
+}
+
+/// `POST /v1/inference`: the status and body of a refusal, in the settled
+/// refusal's body shape.
+pub fn rest_body(code: DepositCode, job_id: u64) -> Value {
+    json!({
+        "error": code.code(),
+        "code": code.code(),
+        "job_id": job_id.to_string(),
+        "message": code.message(),
+    })
+}
+
+/// `POST /v1/inference`: a gate's refusal. A session ended on chain keeps its
+/// 409 and body.
+pub fn rest_refusal(refusal: DepositRefusal, job_id: u64) -> (u16, Value) {
+    match DepositCode::of(refusal) {
+        Some(code) => (code.http_status(), rest_body(code, job_id)),
+        None => (409, crate::api::session_settled::refused_body(job_id)),
+    }
+}
+
+/// The mark of a reply cut by the deposit, applied to the `stream_end` a
+/// consumer has ALREADY built, after its engine-result block. `deposit_stop`
+/// is the last frame's own field. The engine was stopped by the node, so its
+/// own word (`cancelled`, or none yet) would mislead: the client is told
+/// `length`, a value it knows, plus the reason in a field of its own.
+pub fn apply_deposit_mark(stream_end: &mut Value, deposit_stop: bool) {
+    if deposit_stop {
+        stream_end["finish_reason"] = json!("length");
+        stream_end["deposit_exhausted"] = json!(true);
+    }
+}

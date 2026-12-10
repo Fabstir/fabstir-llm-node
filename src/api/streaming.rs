@@ -60,6 +60,12 @@ pub struct StreamingResponse {
     /// tool-calling turn. Sealed into the `encrypted_response`'s `payload.message`.
     #[serde(skip)]
     pub message: Option<serde_json::Value>,
+    /// DX1 (plan D3): on the last frame of a reply that was stopped because
+    /// the session's deposit is used up. Never serialised: the consumer reads
+    /// it and marks its `stream_end`; the frame's own `finish_reason` stays
+    /// "stop".
+    #[serde(skip)]
+    pub deposit_stop: bool,
 }
 
 pub struct StreamingHandler {
