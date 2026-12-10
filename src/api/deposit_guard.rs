@@ -13,8 +13,9 @@ use serde_json::{json, Value};
 
 use crate::contracts::checkpoint_manager::DepositRefusal;
 
-/// The three codes of this plan. A session that has ended on chain is not one
-/// of them: it is refused with the existing `SESSION_SETTLED`.
+/// The codes of a deposit-gate refusal (DX1's three, HA2's two and its
+/// registry variant of the failed check). A session that has ended on chain
+/// is not one of them: it is refused with the existing `SESSION_SETTLED`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DepositCode {
     /// Nothing the turn sent could be claimed.
@@ -23,7 +24,28 @@ pub enum DepositCode {
     CheckFailed,
     /// A new session whose deposit does not cover its own first claim.
     BelowMinimum { minimum: u64 },
+    /// HA2 (D2): this host is private and does not admit the session's
+    /// depositor.
+    HostPrivate,
+    /// HA2 (D1): the session was opened for another host.
+    WrongHost,
+    /// HA2 (D5): the host's own access rule could not be read. The wire code
+    /// is `DEPOSIT_CHECK_FAILED` (today's SDKs retry it); only the message
+    /// differs.
+    RuleUnknown,
 }
+
+/// Every wire code a deposit-gate refusal can carry, and the settled
+/// refusal's: the one list behind `routed_prompt_stream_end`, so that a new
+/// code can not be left off it.
+pub const GATE_REFUSAL_CODES: [&str; 6] = [
+    "DEPOSIT_EXHAUSTED",
+    "DEPOSIT_CHECK_FAILED",
+    "DEPOSIT_BELOW_MINIMUM",
+    "HOST_PRIVATE",
+    "SESSION_WRONG_HOST",
+    "SESSION_SETTLED",
+];
 
 impl DepositCode {
     /// The code of a gate's refusal; `None` for a session ended on chain,
@@ -34,14 +56,19 @@ impl DepositCode {
             DepositRefusal::Exhausted => Some(DepositCode::Exhausted),
             DepositRefusal::CheckFailed => Some(DepositCode::CheckFailed),
             DepositRefusal::BelowMinimum { minimum } => Some(DepositCode::BelowMinimum { minimum }),
+            DepositRefusal::Private => Some(DepositCode::HostPrivate),
+            DepositRefusal::WrongHost => Some(DepositCode::WrongHost),
+            DepositRefusal::RuleUnknown => Some(DepositCode::RuleUnknown),
         }
     }
 
     pub fn code(&self) -> &'static str {
         match self {
             DepositCode::Exhausted => "DEPOSIT_EXHAUSTED",
-            DepositCode::CheckFailed => "DEPOSIT_CHECK_FAILED",
+            DepositCode::CheckFailed | DepositCode::RuleUnknown => "DEPOSIT_CHECK_FAILED",
             DepositCode::BelowMinimum { .. } => "DEPOSIT_BELOW_MINIMUM",
+            DepositCode::HostPrivate => "HOST_PRIVATE",
+            DepositCode::WrongHost => "SESSION_WRONG_HOST",
         }
     }
 
@@ -58,6 +85,13 @@ impl DepositCode {
             DepositCode::BelowMinimum { minimum } => format!(
                 "This session's deposit does not cover its minimum first charge of {minimum} tokens. Open a session with a larger deposit."
             ),
+            DepositCode::HostPrivate => {
+                "This host is private and does not admit this session's account.".to_string()
+            }
+            DepositCode::WrongHost => "This session was opened for another host.".to_string(),
+            DepositCode::RuleUnknown => {
+                "This host's access rule could not be read from the chain.".to_string()
+            }
         }
     }
 
@@ -66,7 +100,8 @@ impl DepositCode {
     pub fn http_status(&self) -> u16 {
         match self {
             DepositCode::Exhausted | DepositCode::BelowMinimum { .. } => 402,
-            DepositCode::CheckFailed => 503,
+            DepositCode::CheckFailed | DepositCode::RuleUnknown => 503,
+            DepositCode::HostPrivate | DepositCode::WrongHost => 403,
         }
     }
 }
@@ -141,13 +176,10 @@ pub fn refusal_stream_end(frame_action: Option<&str>, msg_id: Option<&Value>) ->
 /// before.
 pub fn routed_prompt_stream_end(response: &Value, msg_id: Option<&Value>) -> Option<Value> {
     let refused = response.get("type").and_then(Value::as_str) == Some("error")
-        && matches!(
-            response.get("code").and_then(Value::as_str),
-            Some("DEPOSIT_EXHAUSTED")
-                | Some("DEPOSIT_CHECK_FAILED")
-                | Some("DEPOSIT_BELOW_MINIMUM")
-                | Some("SESSION_SETTLED")
-        );
+        && response
+            .get("code")
+            .and_then(Value::as_str)
+            .is_some_and(|code| GATE_REFUSAL_CODES.contains(&code));
     if !refused {
         return None;
     }

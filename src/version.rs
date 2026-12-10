@@ -3,25 +3,30 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.75.1-deposit-guard-2026-12-10";
+pub const VERSION: &str = "v8.76.0-host-access-rule-2026-12-10";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.75.1";
+pub const VERSION_NUMBER: &str = "8.76.0";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
 
 /// Minor version number
-pub const VERSION_MINOR: u32 = 75;
+pub const VERSION_MINOR: u32 = 76;
 
 /// Patch version number
-pub const VERSION_PATCH: u32 = 1;
+pub const VERSION_PATCH: u32 = 0;
 
 /// Build date
 pub const BUILD_DATE: &str = "2026-12-10";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.76.0 (HA2): the host enforces its own access rule (its NodeRegistry metadata "access"). At a session's
+    // first billed turn: a session whose record names another host is refused SESSION_WRONG_HOST (every host); on a
+    // private host a session whose depositor is not listed is refused HOST_PRIVATE (card sessions, funded by a
+    // configured vault, pass). 403 on REST. The rule is read at most every 30 s.
+    "host-access-rule",
     // v8.75.0 (DX1): a token is served only if it can be claimed. The host holds its own count of a session to the
     // session's deposit: a reply is cut at the last token the deposit pays for (stream_end finish_reason "length" and
     // deposit_exhausted: true), and a turn that cannot be paid is refused before any work with DEPOSIT_EXHAUSTED,
@@ -924,6 +929,8 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.76.0 - the host enforces its own access rule (Dec 2026); additive on the wire, two behaviour changes
+    "v8.76.0: BEHAVIOUR: at a session's first billed turn the host checks (1) that the session's on-chain record names THIS host, else the turn is refused with the new code SESSION_WRONG_HOST (every host; before, served unpaid), and (2) on a host whose own registry metadata says \"access\": {\"mode\": \"private\", ...}, that the session's depositor is on its list, else HOST_PRIVATE (card sessions funded by a configured vault pass). Both: error frame, then stream_end with tokens_used 0 for a prompt; HTTP 403 on POST /v1/inference; nothing billed; the deposit of a refused session stays locked until the client completes it. DEPOSIT_CHECK_FAILED now also when the host's own registry entry cannot be read for a wallet-paid session (the last good rule is used for up to 10 minutes). No SDK release is needed. Feature marker host-access-rule.",
     // v8.75.1 - follow-up to the deposit guard (Dec 2026); additive, no wire change
     "v8.75.1: additive, no wire change: a completion waits for the claim slot; a proof refused `Not active` is not retried and the session is announced as ended.",
     // v8.75.0 - the deposit guard (Dec 2026); additive on the wire, one behaviour change
@@ -1594,6 +1601,8 @@ mod tests {
         assert!(FEATURES.contains(&"settles-after-reply"));
         // v8.75.0 (DX1)
         assert!(FEATURES.contains(&"deposit-guard"));
+        // v8.76.0 (HA2)
+        assert!(FEATURES.contains(&"host-access-rule"));
         // v8.72.0
         assert!(FEATURES.contains(&"cancelled-turn-bills-sent"));
         assert!(FEATURES.contains(&"client-held-conversation-mark"));
@@ -1857,14 +1866,14 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.75.1"));
+        assert!(version.contains("8.76.0"));
         assert!(version.contains("2026-12-10"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.75.1-deposit-guard-2026-12-10");
-        assert_eq!(VERSION_NUMBER, "8.75.1");
+        assert_eq!(VERSION, "v8.76.0-host-access-rule-2026-12-10");
+        assert_eq!(VERSION_NUMBER, "8.76.0");
         assert_eq!(BUILD_DATE, "2026-12-10");
     }
 

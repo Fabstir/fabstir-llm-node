@@ -1,0 +1,215 @@
+{
+ "_about": "HA2: the cases of services/fiat-service/test/fiat-host-access.test.ts (decideHostAccess), ported; plus the serde_json/JSON.parse divergence. expect: none | public | listed | not-listed | unreadable.",
+ "cases": [
+  {
+   "name": "no access key",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\"}",
+   "account": "0xdeadbeef33333333333333333333333333333333",
+   "expect": "none"
+  },
+  {
+   "name": "public",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\",\"access\":{\"mode\":\"public\"}}",
+   "account": "0xdeadbeef33333333333333333333333333333333",
+   "expect": "public"
+  },
+  {
+   "name": "public with a list restricts nothing",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\",\"access\":{\"mode\":\"public\",\"accounts\":[\"0xabcdef1111111111111111111111111111111111\"]}}",
+   "account": "0xdeadbeef33333333333333333333333333333333",
+   "expect": "public"
+  },
+  {
+   "name": "not a JSON object: ''",
+   "metadata": "",
+   "account": "0xdeadbeef33333333333333333333333333333333",
+   "expect": "none"
+  },
+  {
+   "name": "not a JSON object: 'RTX 4090, UK'",
+   "metadata": "RTX 4090, UK",
+   "account": "0xdeadbeef33333333333333333333333333333333",
+   "expect": "none"
+  },
+  {
+   "name": "not a JSON object: '[1,2]'",
+   "metadata": "[1,2]",
+   "account": "0xdeadbeef33333333333333333333333333333333",
+   "expect": "none"
+  },
+  {
+   "name": "not a JSON object: '\"access\"'",
+   "metadata": "\"access\"",
+   "account": "0xdeadbeef33333333333333333333333333333333",
+   "expect": "none"
+  },
+  {
+   "name": "not a JSON object: 'null'",
+   "metadata": "null",
+   "account": "0xdeadbeef33333333333333333333333333333333",
+   "expect": "none"
+  },
+  {
+   "name": "not a JSON object: '42'",
+   "metadata": "42",
+   "account": "0xdeadbeef33333333333333333333333333333333",
+   "expect": "none"
+  },
+  {
+   "name": "listed, lower case asked of mixed-case entry",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\",\"access\":{\"mode\":\"private\",\"accounts\":[\"0xAbCdEf1111111111111111111111111111111111\",\"0xFEDCBA2222222222222222222222222222222222\"]}}",
+   "account": "0xabcdef1111111111111111111111111111111111",
+   "expect": "listed"
+  },
+  {
+   "name": "listed, asked as written",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\",\"access\":{\"mode\":\"private\",\"accounts\":[\"0xAbCdEf1111111111111111111111111111111111\",\"0xFEDCBA2222222222222222222222222222222222\"]}}",
+   "account": "0xAbCdEf1111111111111111111111111111111111",
+   "expect": "listed"
+  },
+  {
+   "name": "listed, entry written in capitals",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\",\"access\":{\"mode\":\"private\",\"accounts\":[\"0xAbCdEf1111111111111111111111111111111111\",\"0xFEDCBA2222222222222222222222222222222222\"]}}",
+   "account": "0xfedcba2222222222222222222222222222222222",
+   "expect": "listed"
+  },
+  {
+   "name": "not listed",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\",\"access\":{\"mode\":\"private\",\"accounts\":[\"0xAbCdEf1111111111111111111111111111111111\",\"0xFEDCBA2222222222222222222222222222222222\"]}}",
+   "account": "0xdeadbeef33333333333333333333333333333333",
+   "expect": "not-listed"
+  },
+  {
+   "name": "empty list admits nobody",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\",\"access\":{\"mode\":\"private\",\"accounts\":[]}}",
+   "account": "0xabcdef1111111111111111111111111111111111",
+   "expect": "not-listed"
+  },
+  {
+   "name": "unreadable: null",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\",\"access\":null}",
+   "account": "0xabcdef1111111111111111111111111111111111",
+   "expect": "unreadable"
+  },
+  {
+   "name": "unreadable: \"private\"",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\",\"access\":\"private\"}",
+   "account": "0xabcdef1111111111111111111111111111111111",
+   "expect": "unreadable"
+  },
+  {
+   "name": "unreadable: [\"private\"]",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\",\"access\":[\"private\"]}",
+   "account": "0xabcdef1111111111111111111111111111111111",
+   "expect": "unreadable"
+  },
+  {
+   "name": "unreadable: {}",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\",\"access\":{}}",
+   "account": "0xabcdef1111111111111111111111111111111111",
+   "expect": "unreadable"
+  },
+  {
+   "name": "unreadable: {\"mode\": \"Private\", \"accounts\": [\"0xabcdef1111111111111111111111111111111111\"]}",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\",\"access\":{\"mode\":\"Private\",\"accounts\":[\"0xabcdef1111111111111111111111111111111111\"]}}",
+   "account": "0xabcdef1111111111111111111111111111111111",
+   "expect": "unreadable"
+  },
+  {
+   "name": "unreadable: {\"mode\": \"secret\", \"accounts\": [\"0xabcdef1111111111111111111111111111111111\"]}",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\",\"access\":{\"mode\":\"secret\",\"accounts\":[\"0xabcdef1111111111111111111111111111111111\"]}}",
+   "account": "0xabcdef1111111111111111111111111111111111",
+   "expect": "unreadable"
+  },
+  {
+   "name": "unreadable: {\"accounts\": [\"0xabcdef1111111111111111111111111111111111\"]}",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\",\"access\":{\"accounts\":[\"0xabcdef1111111111111111111111111111111111\"]}}",
+   "account": "0xabcdef1111111111111111111111111111111111",
+   "expect": "unreadable"
+  },
+  {
+   "name": "unreadable: {\"mode\": \"private\"}",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\",\"access\":{\"mode\":\"private\"}}",
+   "account": "0xabcdef1111111111111111111111111111111111",
+   "expect": "unreadable"
+  },
+  {
+   "name": "unreadable: {\"mode\": \"private\", \"accounts\": \"0xabcdef1111111111111111111111111111111111\"}",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\",\"access\":{\"mode\":\"private\",\"accounts\":\"0xabcdef1111111111111111111111111111111111\"}}",
+   "account": "0xabcdef1111111111111111111111111111111111",
+   "expect": "unreadable"
+  },
+  {
+   "name": "unreadable: {\"mode\": \"private\", \"accounts\": [\"0xabcdef1111111111111111111111111111111111\", \"not-an-address\"]}",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\",\"access\":{\"mode\":\"private\",\"accounts\":[\"0xabcdef1111111111111111111111111111111111\",\"not-an-address\"]}}",
+   "account": "0xabcdef1111111111111111111111111111111111",
+   "expect": "unreadable"
+  },
+  {
+   "name": "unreadable: {\"mode\": \"private\", \"accounts\": [\"0xabcdef1111111111111111111111111111111111\", 7]}",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\",\"access\":{\"mode\":\"private\",\"accounts\":[\"0xabcdef1111111111111111111111111111111111\",7]}}",
+   "account": "0xabcdef1111111111111111111111111111111111",
+   "expect": "unreadable"
+  },
+  {
+   "name": "unreadable: {\"mode\": \"private\", \"accounts\": [\"0xabcdef111111111111111111111111111111111\"]}",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\",\"access\":{\"mode\":\"private\",\"accounts\":[\"0xabcdef111111111111111111111111111111111\"]}}",
+   "account": "0xabcdef1111111111111111111111111111111111",
+   "expect": "unreadable"
+  },
+  {
+   "name": "unreadable: entry without 0x",
+   "metadata": "{\"hardware\":{\"gpu\":\"x\",\"vram\":96},\"location\":\"uk\",\"access\":{\"mode\":\"private\",\"accounts\":[\"abcdef111111111111111111111111111111111100\"]}}",
+   "account": "0xabcdef1111111111111111111111111111111111",
+   "expect": "unreadable"
+  },
+  {
+   "name": "only the top-level key is the rule",
+   "metadata": "{\"hardware\": {\"access\": {\"mode\": \"private\", \"accounts\": []}}}",
+   "account": "0xdeadbeef33333333333333333333333333333333",
+   "expect": "none"
+  },
+  {
+   "name": "divergence: 1e400 beside a private rule",
+   "metadata": "{\"big\":1e400,\"access\":{\"mode\":\"private\",\"accounts\":[\"0xabcdef1111111111111111111111111111111111\"]}}",
+   "account": "0xdeadbeef33333333333333333333333333333333",
+   "expect": "unreadable"
+  },
+  {
+   "name": "divergence: lone surrogate beside a private rule",
+   "metadata": "{\"note\":\"\\ud800\",\"access\":{\"mode\":\"private\",\"accounts\":[\"0xabcdef1111111111111111111111111111111111\"]}}",
+   "account": "0xdeadbeef33333333333333333333333333333333",
+   "expect": "unreadable"
+  },
+  {
+   "name": "divergence without the key stays no rule",
+   "metadata": "{\"big\":1e400}",
+   "account": "0xdeadbeef33333333333333333333333333333333",
+   "expect": "none"
+  },
+  {
+   "name": "divergence: the key written with an escape beside 1e400",
+   "metadata": "{\"\\u0061ccess\":{\"mode\":\"private\",\"accounts\":[]},\"x\":1e400}",
+   "account": "0xdeadbeef33333333333333333333333333333333",
+   "expect": "unreadable"
+  },
+  {
+   "name": "divergence: the key written with an escape beside a lone surrogate",
+   "metadata": "{\"\\u0061ccess\":{\"mode\":\"private\",\"accounts\":[]},\"n\":\"\\ud800\"}",
+   "account": "0xdeadbeef33333333333333333333333333333333",
+   "expect": "unreadable"
+  },
+  {
+   "name": "divergence: a byte order mark before a rule (fails closed, stated)",
+   "metadata": "﻿{\"access\":{\"mode\":\"private\",\"accounts\":[\"0xabcdef1111111111111111111111111111111111\"]}}",
+   "account": "0xabcdef1111111111111111111111111111111111",
+   "expect": "unreadable"
+  },
+  {
+   "name": "divergence: a lone surrogate and no rule at all (fails closed, stated)",
+   "metadata": "{\"note\":\"\\ud800\"}",
+   "account": "0xdeadbeef33333333333333333333333333333333",
+   "expect": "unreadable"
+  }
+ ]
+}

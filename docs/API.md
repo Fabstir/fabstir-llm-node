@@ -2350,6 +2350,23 @@ The session checked is the one the work would bill: the connection's job, else t
 
 This covers plaintext `prompt` and `inference`, an `encrypted_message` chat or tool-calling turn, encrypted image generation, and `POST /v1/inference`. A prompt also gets `{"type": "stream_end", "reason": "error", "tokens_used": 0}` with its `id`, as with `SESSION_SETTLED`; an encrypted frame that names an `action` gets the `error` alone. Image generation is refused when the deposit cannot pay for the whole picture (its cost is worked out from the request), with the same plaintext `error` frame and nothing generated; a prompt the host routed to image generation gets the `stream_end` as well. `POST /v1/inference` answers with the status above and `{"error": "<code>", "code": "<code>", "job_id": "1843", "message": ...}`; a REST reply near the end of a deposit is generated with `max_tokens` cut to what the deposit pays for, and so ends with `finish_reason: "length"`. A session that has already ended on chain is refused `SESSION_SETTLED` (409 on REST) where before it was served unpaid. LTX clips, training runs and transcodes keep their own checks. A host with no chain key bills nothing and is unchanged.
 
+#### A host's own access rule (v8.76.0+, feature `host-access-rule`)
+
+A host may state in its own NodeRegistry metadata who may use it: `"access": {"mode": "private", "accounts": ["0x...", ...]}` (only the host's key can write it, with `updateMetadata`; no key, or `"mode": "public"`, means anyone; a rule that is present but malformed admits nobody). From v8.76.0 the host applies two checks at a session's first billed turn, at the same time as the deposit check above (the session's record gives the host and the depositor; the rule is read from the registry and held for 30 s), before any work:
+
+- **The session must name this host (every host).** A session whose on-chain record names another host is refused `SESSION_WRONG_HOST`: the host could never claim for it.
+- **A private host serves only sessions funded by an account on its list.** The account is the session's on-chain depositor. A card session (funded by a configured platform vault) is admitted, because the card service applied the same rule to the user before it funded the session. Others are refused `HOST_PRIVATE`.
+
+| Code | Meaning | `POST /v1/inference` |
+|------|---------|----------------------|
+| `HOST_PRIVATE` | `This host is private and does not admit this session's account.` | 403 |
+| `SESSION_WRONG_HOST` | `This session was opened for another host.` | 403 |
+| `DEPOSIT_CHECK_FAILED` | Also when the host's own registry entry could not be read for a wallet-paid session: `This host's access rule could not be read from the chain.` Try again | 503 |
+
+The frames are those of the deposit refusals above: the plaintext `error` with your `id`, and for a prompt the `stream_end` with `tokens_used` 0. Nothing is generated or billed. **The deposit of a refused session stays locked until the client completes the session or it times out; the host does not complete a session it refused.** A client that meets `HOST_PRIVATE` should complete the session to have its deposit back at once, and should not retry on the same host. While its reads succeed the host reads its rule at most every 30 s (a changed list applies to new sessions within that time; a session already being served is not read again). If the rule cannot be read, the host does not try again for 5 s, and the last rule read is used for up to 10 minutes; after that a wallet-paid session's first turn is refused `DEPOSIT_CHECK_FAILED` (card sessions are not affected).
+
+Not covered by the rule: requests that name no session (`/v1/embed`, `/v1/ocr`, `/v1/describe-image`, `/v1/search`, `/v1/images/generate`, plaintext vector frames), LTX clips, training runs and transcodes (their own checks), and, in v8.76.0, a connection by anyone other than the depositor to a session the rule admitted: the host checks who FUNDED a session, not who is connected to it.
+
 The notice can arrive immediately after the init's acknowledgement, before any other frame, so have the connection's frame handler in place before sending the init.
 
 The node cannot see a session settled on chain by someone else (the depositor calling `completeSessionJob`, or anyone calling `triggerSessionTimeout`) until it next reads it, so keep a chain read for those, for example after an error or a long idle.
@@ -3324,8 +3341,10 @@ After cancellation the session is ready for new prompts — the next turn starts
 | `TOOL_CALLING_INVALID_REQUEST` | A `messages` request breaks a rule of `docs/TOOL-CALLING-WIRE-CONTRACT.md` (v8.71.0+); the message names the field and quotes no content; nothing billed | Correct the request |
 | `INVALID_REQUEST` | A request field has the wrong type: on the encrypted WebSocket, `client_held_conversation` that is not `true` or `false` (v8.72.0+); followed by `stream_end` with `tokens_used` 0; nothing billed | Correct the request |
 | `DEPOSIT_EXHAUSTED` | The session's deposit is used up (v8.75.0+); a prompt is followed by `stream_end` with `tokens_used` 0, 402 on REST; nothing billed | Open a new session |
-| `DEPOSIT_CHECK_FAILED` | The host could not read the session's deposit from the chain (v8.75.0+); a prompt is followed by `stream_end` with `tokens_used` 0, 503 on REST; nothing billed | Try again |
+| `DEPOSIT_CHECK_FAILED` | The host could not read the session's deposit from the chain (v8.75.0+), or, from v8.76.0, its own registry entry for a wallet-paid session (the message says which); a prompt is followed by `stream_end` with `tokens_used` 0, 503 on REST; nothing billed | Try again |
 | `DEPOSIT_BELOW_MINIMUM` | A new session's deposit does not cover its minimum first charge (v8.75.0+); a prompt is followed by `stream_end` with `tokens_used` 0, 402 on REST; nothing billed | Open a session with a larger deposit |
+| `HOST_PRIVATE` | This host is private and its access rule does not admit the session's depositor (v8.76.0+); a prompt is followed by `stream_end` with `tokens_used` 0, 403 on REST; nothing billed; the deposit stays locked until the session is completed | Complete the session; use another host |
+| `SESSION_WRONG_HOST` | The session's on-chain record names another host (v8.76.0+); a prompt is followed by `stream_end` with `tokens_used` 0, 403 on REST; nothing billed | Connect to the host the session was opened for |
 
 ---
 

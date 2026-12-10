@@ -5,6 +5,7 @@ pub mod client;
 pub mod completion_guard;
 pub mod deposit_ledger;
 pub mod expiry_sweeper;
+pub mod host_access;
 pub mod model_registry;
 pub mod monitor;
 pub mod payments;

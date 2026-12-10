@@ -262,9 +262,9 @@ fn the_one_store_in_the_producers_is_the_deposit_stop_and_the_count_call_is_unch
 #[test]
 fn the_version_lists_the_feature() {
     assert!(fabstir_llm_node::version::FEATURES.contains(&"deposit-guard"));
-    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.75.1");
+    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.76.0");
     assert_eq!(
         fabstir_llm_node::version::VERSION,
-        "v8.75.1-deposit-guard-2026-12-10"
+        "v8.76.0-host-access-rule-2026-12-10"
     );
 }

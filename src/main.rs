@@ -1204,12 +1204,29 @@ async fn node_main() -> Result<()> {
                 let web3_client = Arc::new(web3_client);
                 match CheckpointManager::new(web3_client).await {
                     Ok(checkpoint_manager) => {
-                        let checkpoint_manager = checkpoint_manager
-                            .with_settled_sessions(api_server.settled_sessions().clone());
+                        // HA2 (D7): the ONE wiring (settled registry and vault list).
+                        let checkpoint_manager = Arc::new(checkpoint_manager.joined_to(&api_server));
                         api_server
-                            .set_checkpoint_manager(Arc::new(checkpoint_manager))
+                            .set_checkpoint_manager(checkpoint_manager.clone())
                             .await;
                         println!("✅ Checkpoint manager initialized - payments enabled!");
+                        // HA2 (D7): this host's own access rule, said once at start-up.
+                        let rule = checkpoint_manager.host_rule().await;
+                        match &rule {
+                            Some(rule) => println!("🔒 Host access rule: {}", rule.describe()),
+                            None => println!("⚠️  Host access rule: could not be read"),
+                        }
+                        // The switches as the code that starts each one reads them.
+                        let env_on = |name: &str| env::var(name).map(|v| !v.trim().is_empty()).unwrap_or(false);
+                        for warning in fabstir_llm_node::contracts::host_access::startup_warnings(
+                            rule.as_ref(),
+                            !checkpoint_manager.vault_addresses().is_empty(),
+                            env_on("COMFY_URL") || env::var("RELIGHT_URL").map(|v| !v.is_empty()).unwrap_or(false),
+                            env::var("TRAIN_ENABLED").map(|v| v == "true" || v == "1").unwrap_or(false),
+                            env::var("TRANSCODER_ENDPOINT").is_ok() && env::var("FABSTIR_TRANSCODER_JWT").is_ok(),
+                        ) {
+                            println!("⚠️  {}", warning);
+                        }
                         // With S5 now available, publish the LTX allow-list bundle (if the
                         // sidecar is configured) so clients can fetch + authenticate it;
                         // the logged bundleCID is what registerNode advertises / the E2E uses.
@@ -1218,17 +1235,20 @@ async fn node_main() -> Result<()> {
                     Err(e) => {
                         println!("⚠️  Failed to initialize checkpoint manager: {}", e);
                         println!("   Node will run but automatic checkpoint submission disabled");
+                        println!("⚠️  [HA2] no checkpoint manager: this host's access rule is NOT enforced");
                     }
                 }
             }
             Err(e) => {
                 println!("⚠️  Failed to initialize Web3 client: {}", e);
                 println!("   Node will run but automatic checkpoint submission disabled");
+                println!("⚠️  [HA2] no checkpoint manager: this host's access rule is NOT enforced");
             }
         }
     } else {
         println!("ℹ️  HOST_PRIVATE_KEY not set - checkpoint submission disabled");
         println!("   To enable payments, set HOST_PRIVATE_KEY environment variable");
+        println!("ℹ️  [HA2] no checkpoint manager: this host's access rule is NOT enforced");
     }
 
     // Training M0 (T4.5): gated on TRAIN_ENABLED; needs the checkpoint

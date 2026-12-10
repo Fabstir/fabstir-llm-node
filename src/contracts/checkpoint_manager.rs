@@ -161,6 +161,15 @@ pub enum DepositRefusal {
     BelowMinimum { minimum: u64 },
     /// Nothing the turn sent could be claimed.
     Exhausted,
+    /// HA2 (D2): this host is private and its rule does not admit the
+    /// session's depositor. Nothing is left behind.
+    Private,
+    /// HA2 (D1): the session was opened for another host. Nothing is left
+    /// behind.
+    WrongHost,
+    /// HA2 (D5): the host's own rule could not be read, for a session that is
+    /// not a vault's. Nothing is left behind: the next turn reads again.
+    RuleUnknown,
 }
 
 /// DX1 (D3): tokens of a deposit promised to work that is not yet counted.
@@ -261,6 +270,9 @@ impl ClaimError {
 pub trait ClaimChain: Send + Sync {
     /// The raw `sessionJobs(jobId)` return.
     async fn session_raw(&self, job_id: u64) -> Result<Vec<u8>>;
+    /// HA2 (D7): this host's own registry metadata (the fourth value of
+    /// `getNodeFullInfo(host)`), where its access rule is written.
+    async fn host_metadata(&self) -> Result<String>;
     /// Prove and submit one claim.
     async fn submit_claim(&self, claim: ClaimRequest) -> std::result::Result<(), ClaimError>;
 }
@@ -274,12 +286,30 @@ struct NodeClaimChain {
     host_address: Address,
     checkpoint_publisher: Arc<CheckpointPublisher>,
     proof_cache: Arc<ProofSubmissionCache>,
+    /// HA2: `CONTRACT_NODE_REGISTRY` as read at start-up; `None` when unset
+    /// or invalid (every rule read then fails, and fails closed).
+    node_registry: Option<Address>,
 }
 
 #[async_trait::async_trait]
 impl ClaimChain for NodeClaimChain {
     async fn session_raw(&self, job_id: u64) -> Result<Vec<u8>> {
         read_session_jobs_raw(&self.web3_client, self.proof_system_address, job_id).await
+    }
+
+    async fn host_metadata(&self) -> Result<String> {
+        let registry = self
+            .node_registry
+            .ok_or_else(|| anyhow!("CONTRACT_NODE_REGISTRY is not set or not an address"))?;
+        let call_data = crate::contracts::host_access::node_full_info_call(self.host_address);
+        let tx = TransactionRequest::new().to(registry).data(call_data);
+        let raw = self
+            .web3_client
+            .provider
+            .call(&tx.into(), None)
+            .await
+            .map_err(|e| anyhow!("getNodeFullInfo read failed: {}", e))?;
+        crate::contracts::host_access::metadata_from_node_full_info(&raw).map_err(|e| anyhow!(e))
     }
 
     async fn submit_claim(&self, claim: ClaimRequest) -> std::result::Result<(), ClaimError> {
@@ -710,6 +740,17 @@ pub struct CheckpointManager {
     settled_sessions: Arc<crate::api::session_settled::SettledSessions>,
     /// DX1 (D7): the chain steps of a claim (the session read, the submit).
     claims: Arc<dyn ClaimChain>,
+    /// HA2 (D7): the configured fiat vaults, lower-cased; the server's own
+    /// parse, given by `joined_to`. Empty: no session is a vault's.
+    vault_addresses: Vec<String>,
+    /// HA2 (D5): this host's rule as last read. The lock is held across a
+    /// refresh, so that concurrent first turns make one read.
+    held_rule: Arc<tokio::sync::Mutex<crate::contracts::host_access::RuleHolder>>,
+    /// HA2 (D5): `RULE_FRESH_FOR`, `RULE_STALE_MAX` and `RULE_RETRY_AFTER`,
+    /// fields so that the in-module tests can shorten them.
+    rule_fresh_for: Duration,
+    rule_stale_max: Duration,
+    rule_retry_after: Duration,
 }
 
 impl CheckpointManager {
@@ -768,6 +809,9 @@ impl CheckpointManager {
             host_address,
             checkpoint_publisher: checkpoint_publisher.clone(),
             proof_cache: proof_cache.clone(),
+            node_registry: std::env::var("CONTRACT_NODE_REGISTRY")
+                .ok()
+                .and_then(|text| text.trim().parse::<Address>().ok()),
         });
 
         Ok(Self {
@@ -784,6 +828,11 @@ impl CheckpointManager {
             completion_guard: Arc::new(CompletionGuard::new()),
             settled_sessions: Arc::new(crate::api::session_settled::SettledSessions::new()),
             claims,
+            vault_addresses: Vec::new(),
+            held_rule: Arc::new(tokio::sync::Mutex::new(Default::default())),
+            rule_fresh_for: crate::contracts::host_access::RULE_FRESH_FOR,
+            rule_stale_max: crate::contracts::host_access::RULE_STALE_MAX,
+            rule_retry_after: crate::contracts::host_access::RULE_RETRY_AFTER,
         })
     }
 
@@ -2039,13 +2088,27 @@ impl CheckpointManager {
         claims: &Arc<dyn ClaimChain>,
         job_id: u64,
     ) -> std::result::Result<Vec<u8>, String> {
+        Self::read_bounded(claims, move |chain| async move { chain.session_raw(job_id).await })
+            .await
+    }
+
+    /// HA2 (D7): one chain read through the seam with the session read's
+    /// bound (4 s, one retry after 0.5 s, in its own task).
+    async fn read_bounded<T, F, Fut>(
+        claims: &Arc<dyn ClaimChain>,
+        read_once: F,
+    ) -> std::result::Result<T, String>
+    where
+        T: Send + 'static,
+        F: Fn(Arc<dyn ClaimChain>) -> Fut,
+        Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+    {
         let mut failure = String::new();
         for attempt in 0..2 {
             if attempt > 0 {
                 tokio::time::sleep(DEPOSIT_READ_RETRY_DELAY).await;
             }
-            let chain = claims.clone();
-            let mut read = tokio::spawn(async move { chain.session_raw(job_id).await });
+            let mut read = tokio::spawn(read_once(claims.clone()));
             match tokio::time::timeout(DEPOSIT_READ_TIMEOUT, &mut read).await {
                 Ok(Ok(Ok(raw))) => return Ok(raw),
                 Ok(Ok(Err(e))) => failure = e.to_string(),
@@ -2459,8 +2522,13 @@ impl CheckpointManager {
         if let Some(decision) = self.gate_on_open_ledger(job_id).await {
             return decision;
         }
-        // Step 1: no tracker yet, so the chain is read.
-        let raw = match Self::read_session_bounded(&self.claims, job_id).await {
+        // Step 1: no tracker yet, so the chain is read. HA2 (D5): the host's
+        // own rule is read (or taken from the holder) at the same time.
+        let (session_read, rule) = tokio::join!(
+            Self::read_session_bounded(&self.claims, job_id),
+            self.host_rule()
+        );
+        let raw = match session_read {
             Ok(raw) => raw,
             Err(why) => {
                 warn!(
@@ -2488,6 +2556,12 @@ impl CheckpointManager {
                 return Err(DepositRefusal::CheckFailed);
             }
         };
+        // HA2 (D1, D2): who the session is for and who funded it, decided
+        // before the record's own status, so that an ended session of
+        // ANOTHER host is never announced as settled here.
+        if let Some(refusal) = self.admission_refusal(job_id, &raw, rule.as_ref()) {
+            return Err(refusal);
+        }
         match deposit_ledger::gate_decision(&record) {
             GateOpen::NotActive => {
                 // Step 2: it ended on chain and this process did not know
@@ -2533,6 +2607,108 @@ impl CheckpointManager {
                 } else {
                     Ok(())
                 }
+            }
+        }
+    }
+
+    /// HA2 (D1, D2, D5): the refusal of a session by who it is for and who
+    /// funded it; `None` admits it. `rule` is `None` when it is unknown.
+    fn admission_refusal(
+        &self,
+        job_id: u64,
+        raw: &[u8],
+        rule: Option<&crate::contracts::host_access::HostRule>,
+    ) -> Option<DepositRefusal> {
+        use crate::contracts::host_access::{admit_session, Admission};
+        let snapshot = match crate::training::accept::decode_session_snapshot(raw) {
+            Ok(snapshot) => snapshot,
+            Err(why) => {
+                warn!(
+                    "[HA2] job {}: the session record is not readable ({}); the turn is refused",
+                    job_id, why
+                );
+                return Some(DepositRefusal::CheckFailed);
+            }
+        };
+        match admit_session(
+            self.host_address,
+            snapshot.host,
+            snapshot.depositor,
+            &self.vault_addresses,
+            rule,
+        ) {
+            Admission::Admit => None,
+            Admission::WrongHost => {
+                warn!(
+                    "[HA2] job {}: SESSION_WRONG_HOST: the session names host {:#x}, this host is {:#x}; the turn is refused",
+                    job_id, snapshot.host, self.host_address
+                );
+                Some(DepositRefusal::WrongHost)
+            }
+            Admission::NotAdmitted => {
+                warn!(
+                    "[HA2] job {}: HOST_PRIVATE: depositor {:#x} is not on this host's access list; the turn is refused",
+                    job_id, snapshot.depositor
+                );
+                Some(DepositRefusal::Private)
+            }
+            Admission::RuleUnknown => {
+                warn!(
+                    "[HA2] job {}: this host's access rule could not be read; the wallet-paid session of {:#x} is refused (DEPOSIT_CHECK_FAILED)",
+                    job_id, snapshot.depositor
+                );
+                Some(DepositRefusal::RuleUnknown)
+            }
+        }
+    }
+
+    /// HA2 (D5): this host's own access rule, from the holder while it is
+    /// fresh, else read again; `None` when it is unknown. The holder's lock
+    /// is held across the read, so concurrent callers make one read. A failed
+    /// read keeps the last good rule for at most `rule_stale_max`, and for
+    /// `rule_retry_after` after it nobody reads again (review M1).
+    pub async fn host_rule(&self) -> Option<crate::contracts::host_access::HostRule> {
+        use crate::contracts::host_access::{parse_rule, rule_after_failed_read, HeldRule};
+        let mut held = self.held_rule.lock().await;
+        if let Some(answer) = held.answer_without_read(
+            std::time::Instant::now(),
+            self.rule_fresh_for,
+            self.rule_retry_after,
+            self.rule_stale_max,
+        ) {
+            return answer;
+        }
+        let read = Self::read_bounded(&self.claims, |chain| async move {
+            chain.host_metadata().await
+        })
+        .await;
+        match read {
+            Ok(metadata) => {
+                let rule = parse_rule(&metadata);
+                if held.good.as_ref().map(|held| &held.rule) != Some(&rule) {
+                    info!("[HA2] this host's access rule: {}", rule.describe());
+                }
+                held.good = Some(HeldRule {
+                    rule: rule.clone(),
+                    read_at: std::time::Instant::now(),
+                });
+                held.failed_at = None;
+                Some(rule)
+            }
+            Err(why) => {
+                let now = std::time::Instant::now();
+                held.failed_at = Some(now);
+                let reused = rule_after_failed_read(held.good.as_ref(), now, self.rule_stale_max);
+                warn!(
+                    "[HA2] this host's registry entry could not be read ({}); {}",
+                    why,
+                    if reused.is_some() {
+                        "the last good access rule is used"
+                    } else {
+                        "the access rule is unknown"
+                    }
+                );
+                reused
             }
         }
     }
@@ -2651,6 +2827,21 @@ impl CheckpointManager {
     /// 8.63.0: the sessions this node has decided to settle.
     pub fn settled_sessions(&self) -> &Arc<crate::api::session_settled::SettledSessions> {
         &self.settled_sessions
+    }
+
+    /// HA2 (D7): the configured fiat vaults this manager exempts.
+    pub fn vault_addresses(&self) -> &[String] {
+        &self.vault_addresses
+    }
+
+    /// HA2 (D7): the ONE wiring of a manager to the API server it serves
+    /// (main.rs calls this, and a test calls it): the server's settled-session
+    /// registry and its vault list, its own parse. A manager built without it
+    /// would refuse every card session on a private host.
+    pub fn joined_to(self, server: &crate::api::server::ApiServer) -> Self {
+        let mut joined = self.with_settled_sessions(server.settled_sessions().clone());
+        joined.vault_addresses = server.fiat_vault_addresses().to_vec();
+        joined
     }
 
     /// Share the API server's settled-session registry, so its connections hear
@@ -3760,6 +3951,7 @@ impl SessionModelQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contracts::host_access::{RULE_FRESH_FOR, RULE_STALE_MAX};
 
     /// Test that encode_checkpoint_call encodes correctly (v8.14.0 - no signature)
     #[test]
@@ -4496,6 +4688,11 @@ mod tests {
             completion_guard: Arc::new(CompletionGuard::new()),
             settled_sessions: Arc::new(crate::api::session_settled::SettledSessions::new()),
             claims: Arc::new(ScriptedChain::default()),
+            vault_addresses: Vec::new(),
+            held_rule: Arc::new(tokio::sync::Mutex::new(Default::default())),
+            rule_fresh_for: crate::contracts::host_access::RULE_FRESH_FOR,
+            rule_stale_max: crate::contracts::host_access::RULE_STALE_MAX,
+            rule_retry_after: crate::contracts::host_access::RULE_RETRY_AFTER,
         }
     }
 
@@ -4708,6 +4905,14 @@ mod tests {
         reads: std::sync::Mutex<std::collections::VecDeque<ReadStep>>,
         submits: std::sync::Mutex<std::collections::VecDeque<SubmitStep>>,
         asked: std::sync::Mutex<Vec<Asked>>,
+        /// HA2: the host's registry metadata (`None`: an empty entry, no rule).
+        metadata: std::sync::Mutex<Option<String>>,
+        /// HA2: every metadata read fails while set.
+        metadata_fails: std::sync::atomic::AtomicBool,
+        /// HA2: metadata reads made.
+        metadata_reads: std::sync::atomic::AtomicUsize,
+        /// HA2: a metadata read waits for a permit while set.
+        metadata_hold: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     }
 
     impl ScriptedChain {
@@ -4716,6 +4921,15 @@ mod tests {
         }
         fn script_reads(&self, steps: Vec<ReadStep>) {
             self.reads.lock().unwrap().extend(steps);
+        }
+        fn set_metadata(&self, metadata: &str) {
+            *self.metadata.lock().unwrap() = Some(metadata.to_string());
+        }
+        fn fail_metadata(&self, fail: bool) {
+            self.metadata_fails.store(fail, Ordering::SeqCst);
+        }
+        fn metadata_reads(&self) -> usize {
+            self.metadata_reads.load(Ordering::SeqCst)
         }
         fn script_submits(&self, steps: Vec<SubmitStep>) {
             self.submits.lock().unwrap().extend(steps);
@@ -4762,6 +4976,18 @@ mod tests {
                 Some(ReadStep::Hang) => std::future::pending().await,
                 None => self.current(),
             }
+        }
+
+        async fn host_metadata(&self) -> Result<String> {
+            self.metadata_reads.fetch_add(1, Ordering::SeqCst);
+            let hold = self.metadata_hold.lock().unwrap().clone();
+            if let Some(gate) = hold {
+                gate.acquire().await.unwrap().forget();
+            }
+            if self.metadata_fails.load(Ordering::SeqCst) {
+                return Err(anyhow!("scripted registry failure"));
+            }
+            Ok(self.metadata.lock().unwrap().clone().unwrap_or_default())
         }
 
         async fn submit_claim(&self, claim: ClaimRequest) -> std::result::Result<(), ClaimError> {
@@ -7091,5 +7317,236 @@ mod tests {
         );
 
         assert_eq!(buffer, 5, "Buffer should be 5 seconds");
+    }
+
+    // ---- HA2: the host enforces its own access rule (D1, D2, D5) ----
+
+    const HA2_VAULT: &str = "0x8ba1f109551bd432803012645ac136ddd64dba72";
+    const HA2_LISTED: &str = "0xf3a15b584e8baf530063f97a82dd088bce0be659";
+    const HA2_STRANGER: &str = "0xdeadbeef33333333333333333333333333333333";
+    const HA2_OTHER_HOST: &str = "0x048afa7126a3b684832886b78e7cc1dd4019557e";
+
+    fn ha2_private_metadata() -> String {
+        format!(
+            r#"{{"location":"uk","access":{{"mode":"private","accounts":["0xF3A15B584e8Baf530063f97a82dD088Bce0Be659"]}}}}"#
+        )
+    }
+
+    /// A manager on a scripted chain with the vault configured, and the
+    /// holder's windows as given.
+    async fn ha2_manager(
+        fresh_for: Duration,
+        stale_max: Duration,
+    ) -> (Arc<CheckpointManager>, Arc<ScriptedChain>) {
+        let chain = Arc::new(ScriptedChain::default());
+        let mut cm = d23_manager().await;
+        cm.claims = chain.clone();
+        cm.vault_addresses = vec![HA2_VAULT.to_string()];
+        cm.rule_fresh_for = fresh_for;
+        cm.rule_stale_max = stale_max;
+        (Arc::new(cm), chain)
+    }
+
+    /// `dx1_record` with its depositor (w1) and host (w2) set. The test
+    /// manager's own address is zero.
+    fn ha2_record(job_id: u64, depositor: &str, host: Address, status: u64) -> Vec<u8> {
+        let mut raw = dx1_record(job_id, 40_000, 0, status);
+        let depositor: Address = depositor.parse().unwrap();
+        raw[32 + 12..64].copy_from_slice(depositor.as_bytes());
+        raw[64 + 12..96].copy_from_slice(host.as_bytes());
+        raw
+    }
+
+    fn ha2_other_host() -> Address {
+        HA2_OTHER_HOST.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn ha2_unlisted_depositor_is_refused_private_with_no_tracker() {
+        // mutation: the admission skipped (the stranger is served).
+        let (cm, chain) = ha2_manager(RULE_FRESH_FOR, RULE_STALE_MAX).await;
+        chain.set_metadata(&ha2_private_metadata());
+        chain.set_record(ha2_record(7, HA2_STRANGER, Address::zero(), 0));
+        assert_eq!(cm.deposit_gate(7).await, Err(DepositRefusal::Private));
+        assert!(!cm.job_trackers.read().await.contains_key(&7));
+        // The listed account is served on the same rule.
+        chain.set_record(ha2_record(8, HA2_LISTED, Address::zero(), 0));
+        assert_eq!(cm.deposit_gate(8).await, Ok(()));
+        assert!(cm.job_trackers.read().await.contains_key(&8));
+    }
+
+    #[tokio::test]
+    async fn ha2_private_comes_before_the_records_own_decision() {
+        // mutation: the admission after `gate_decision` (an ended session of
+        // a stranger is announced settled; a small deposit says BelowMinimum).
+        let (cm, chain) = ha2_manager(RULE_FRESH_FOR, RULE_STALE_MAX).await;
+        chain.set_metadata(&ha2_private_metadata());
+        chain.set_record(ha2_record(7, HA2_STRANGER, Address::zero(), 1));
+        assert_eq!(cm.deposit_gate(7).await, Err(DepositRefusal::Private));
+        assert!(cm.settled_sessions().reason_for(7).is_none());
+        let mut small = ha2_record(9, HA2_STRANGER, Address::zero(), 0);
+        U256::from(999u64 * 15).to_big_endian(&mut small[4 * 32..5 * 32]);
+        chain.set_record(small);
+        assert_eq!(cm.deposit_gate(9).await, Err(DepositRefusal::Private));
+    }
+
+    #[tokio::test]
+    async fn ha2_a_session_for_another_host_is_refused_on_private_and_public_hosts() {
+        // mutation: the host check skipped; the host check after the status.
+        for metadata in [ha2_private_metadata(), String::new()] {
+            let (cm, chain) = ha2_manager(RULE_FRESH_FOR, RULE_STALE_MAX).await;
+            chain.set_metadata(&metadata);
+            // A card session (the vault) opened for another host: the vault
+            // exemption does not let it past.
+            chain.set_record(ha2_record(7, HA2_VAULT, ha2_other_host(), 0));
+            assert_eq!(cm.deposit_gate(7).await, Err(DepositRefusal::WrongHost));
+            assert!(!cm.job_trackers.read().await.contains_key(&7));
+            chain.set_record(ha2_record(8, HA2_LISTED, ha2_other_host(), 0));
+            assert_eq!(cm.deposit_gate(8).await, Err(DepositRefusal::WrongHost));
+            // An ENDED session of another host is not announced settled here.
+            chain.set_record(ha2_record(9, HA2_LISTED, ha2_other_host(), 1));
+            assert_eq!(cm.deposit_gate(9).await, Err(DepositRefusal::WrongHost));
+            assert!(cm.settled_sessions().reason_for(9).is_none());
+            assert!(cm.job_trackers.read().await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn ha2_a_vault_session_passes_a_private_host_when_the_rule_read_fails() {
+        // mutation: a vault session refused on a failed rule read.
+        let (cm, chain) = ha2_manager(RULE_FRESH_FOR, RULE_STALE_MAX).await;
+        chain.fail_metadata(true);
+        chain.set_record(ha2_record(7, HA2_VAULT, Address::zero(), 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        // A wallet-paid session on the same failed read: refused, no tracker.
+        // mutation: a failed read treated as "no rule" (it would be served).
+        chain.set_record(ha2_record(8, HA2_LISTED, Address::zero(), 0));
+        assert_eq!(cm.deposit_gate(8).await, Err(DepositRefusal::RuleUnknown));
+        assert!(!cm.job_trackers.read().await.contains_key(&8));
+    }
+
+    #[tokio::test]
+    async fn ha2_a_host_with_no_rule_serves_as_before() {
+        // mutation: an empty entry, or a public rule, read as private.
+        let (cm, chain) = ha2_manager(Duration::ZERO, RULE_STALE_MAX).await;
+        chain.set_record(ha2_record(7, HA2_STRANGER, Address::zero(), 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        chain.set_metadata(r#"{"access":{"mode":"public"}}"#);
+        chain.set_record(ha2_record(8, HA2_STRANGER, Address::zero(), 0));
+        assert_eq!(cm.deposit_gate(8).await, Ok(()));
+        assert_eq!(chain.metadata_reads(), 2, "the public rule was read, not the held one");
+    }
+
+    #[tokio::test]
+    async fn ha2_a_failed_read_is_not_repeated_by_the_turns_queued_behind_it() {
+        // review M1. mutation: the failed read not remembered (every queued
+        // first turn reads again, one after another).
+        let (cm, chain) = ha2_manager(RULE_FRESH_FOR, RULE_STALE_MAX).await;
+        chain.fail_metadata(true);
+        chain.set_record(ha2_record(7, HA2_VAULT, Address::zero(), 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        let after_first = chain.metadata_reads();
+        assert_eq!(after_first, 2, "one bounded read: two attempts");
+        chain.set_record(ha2_record(8, HA2_VAULT, Address::zero(), 0));
+        assert_eq!(cm.deposit_gate(8).await, Ok(()));
+        chain.set_record(ha2_record(9, HA2_LISTED, Address::zero(), 0));
+        assert_eq!(cm.deposit_gate(9).await, Err(DepositRefusal::RuleUnknown));
+        assert_eq!(chain.metadata_reads(), after_first, "no read within the retry window");
+        // A good read clears it; after the window the node reads again.
+        let (cm, chain) = ha2_manager(RULE_FRESH_FOR, RULE_STALE_MAX).await;
+        let mut cm = Arc::try_unwrap(cm).ok().expect("one owner");
+        cm.rule_retry_after = Duration::ZERO;
+        let cm = Arc::new(cm);
+        chain.fail_metadata(true);
+        assert!(cm.host_rule().await.is_none());
+        chain.fail_metadata(false);
+        chain.set_metadata(&ha2_private_metadata());
+        assert!(cm.host_rule().await.is_some());
+        assert_eq!(chain.metadata_reads(), 3);
+    }
+
+    #[tokio::test]
+    async fn ha2_the_rule_is_read_at_most_once_in_its_window_and_never_for_an_open_ledger() {
+        // mutation: the rule read per turn (the holder not asked first).
+        let (cm, chain) = ha2_manager(RULE_FRESH_FOR, RULE_STALE_MAX).await;
+        chain.set_metadata(&ha2_private_metadata());
+        chain.set_record(ha2_record(7, HA2_LISTED, Address::zero(), 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        assert_eq!(chain.metadata_reads(), 1);
+        // The open ledger: no read of either kind.
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        assert_eq!(chain.metadata_reads(), 1);
+        assert_eq!(chain.reads(), 1);
+        // Another session within the window: the session read, not the rule.
+        chain.set_record(ha2_record(8, HA2_LISTED, Address::zero(), 0));
+        assert_eq!(cm.deposit_gate(8).await, Ok(()));
+        assert_eq!(chain.metadata_reads(), 1);
+        assert_eq!(chain.reads(), 2);
+    }
+
+    #[tokio::test]
+    async fn ha2_a_changed_list_is_obeyed_once_the_window_has_passed() {
+        // mutation: a fresh window that never ends.
+        let (cm, chain) = ha2_manager(Duration::ZERO, RULE_STALE_MAX).await;
+        chain.set_metadata(&ha2_private_metadata());
+        chain.set_record(ha2_record(7, HA2_LISTED, Address::zero(), 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        chain.set_metadata(
+            r#"{"access":{"mode":"private","accounts":["0xdeadbeef33333333333333333333333333333333"]}}"#,
+        );
+        chain.set_record(ha2_record(8, HA2_LISTED, Address::zero(), 0));
+        assert_eq!(cm.deposit_gate(8).await, Err(DepositRefusal::Private));
+        // The session opened before the change is not touched.
+        assert_eq!(cm.deposit_gate(7).await, Ok(()));
+        assert_eq!(chain.metadata_reads(), 2);
+    }
+
+    #[tokio::test]
+    async fn ha2_concurrent_first_turns_make_one_rule_read() {
+        // mutation: the holder's lock released before the read (each gate reads).
+        let (cm, chain) = ha2_manager(RULE_FRESH_FOR, RULE_STALE_MAX).await;
+        chain.set_metadata(&ha2_private_metadata());
+        chain.set_record(ha2_record(7, HA2_LISTED, Address::zero(), 0));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *chain.metadata_hold.lock().unwrap() = Some(gate.clone());
+        let first = tokio::spawn({
+            let cm = cm.clone();
+            async move { cm.deposit_gate(7).await }
+        });
+        let second = tokio::spawn({
+            let cm = cm.clone();
+            async move { cm.host_rule().await }
+        });
+        dx1_until("the first rule read to start", || chain.metadata_reads() == 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        gate.add_permits(10);
+        assert_eq!(first.await.unwrap(), Ok(()));
+        assert!(second.await.unwrap().is_some());
+        assert_eq!(chain.metadata_reads(), 1, "the second caller waited for the first's read");
+    }
+
+    #[tokio::test]
+    async fn ha2_a_failed_refresh_reuses_the_last_good_rule_only_within_its_bound() {
+        // mutation: the stale reuse unbounded (stale_max ignored).
+        let (cm, chain) = ha2_manager(Duration::ZERO, RULE_STALE_MAX).await;
+        chain.set_metadata(&ha2_private_metadata());
+        assert!(cm.host_rule().await.is_some());
+        chain.fail_metadata(true);
+        chain.set_record(ha2_record(7, HA2_LISTED, Address::zero(), 0));
+        assert_eq!(cm.deposit_gate(7).await, Ok(()), "reused within ten minutes");
+        chain.set_record(ha2_record(8, HA2_STRANGER, Address::zero(), 0));
+        assert_eq!(
+            cm.deposit_gate(8).await,
+            Err(DepositRefusal::Private),
+            "the reused rule is still the rule"
+        );
+
+        let (cm, chain) = ha2_manager(Duration::ZERO, Duration::ZERO).await;
+        chain.set_metadata(&ha2_private_metadata());
+        assert!(cm.host_rule().await.is_some());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        chain.fail_metadata(true);
+        chain.set_record(ha2_record(7, HA2_LISTED, Address::zero(), 0));
+        assert_eq!(cm.deposit_gate(7).await, Err(DepositRefusal::RuleUnknown));
     }
 }

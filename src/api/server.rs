@@ -2044,6 +2044,9 @@ impl ApiServer {
         ) {
             error!("[SCI-C] checkpoint manager does not share this server's settled-session registry: build it with with_settled_sessions(server.settled_sessions().clone()); settled sessions will not be announced");
         }
+        if checkpoint_manager.vault_addresses() != self.fiat_vault_addresses.as_slice() {
+            error!("[HA2] checkpoint manager does not hold this server's vault list: build it with joined_to(server); on a private host every card session would be refused HOST_PRIVATE");
+        }
         *self.checkpoint_manager.write().await = Some(checkpoint_manager.clone());
         self.start_expiry_sweeper(checkpoint_manager);
     }
@@ -2100,6 +2103,13 @@ impl ApiServer {
     /// 8.63.0: the sessions the node has decided to settle.
     pub fn settled_sessions(&self) -> &Arc<crate::api::session_settled::SettledSessions> {
         &self.settled_sessions
+    }
+
+    /// HA2 (D7): the configured fiat vaults (`FIAT_VAULT_ADDRESSES`, trimmed,
+    /// lower-cased, empties dropped), which the checkpoint manager is given
+    /// by `CheckpointManager::joined_to`.
+    pub fn fiat_vault_addresses(&self) -> &[String] {
+        &self.fiat_vault_addresses
     }
 
     pub async fn get_checkpoint_manager(&self) -> Option<Arc<CheckpointManager>> {
@@ -2564,6 +2574,13 @@ impl ApiServer {
     #[doc(hidden)]
     pub fn set_node_private_key_for_test(&mut self, key: [u8; 32]) {
         self.node_private_key = Some(key);
+    }
+
+    /// TEST ONLY: the configured fiat vaults (production reads
+    /// FIAT_VAULT_ADDRESSES in `ApiServer::new`, trimmed and lower-cased).
+    #[doc(hidden)]
+    pub fn set_fiat_vault_addresses_for_test(&mut self, vaults: Vec<String>) {
+        self.fiat_vault_addresses = vaults;
     }
 
     /// TEST ONLY: the `GET /v1/sessions/active` token (production reads
