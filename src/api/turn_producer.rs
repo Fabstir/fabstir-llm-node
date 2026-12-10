@@ -80,7 +80,12 @@ pub trait TurnBilling: Send + Sync + 'static {
 /// producers made themselves up to 8.71.0.
 pub struct JobBilling {
     pub job_id: Option<u64>,
-    pub session_id: Option<String>,
+    /// The session's wire label: the plain token tracker's log label only.
+    pub label: Option<String>,
+    /// SI1 (SI-D5): the caller's own (a signer's) state key: the key handed
+    /// to the job's tracker and the conversation backup. `None` on REST and
+    /// the plaintext path.
+    pub state_key: Option<crate::api::session_scope::StateKey>,
     pub checkpoint_manager: Option<Arc<CheckpointManager>>,
     pub token_tracker: Arc<TokenTracker>,
     /// The session's proofInterval, read ahead by `prepare` when this turn's
@@ -136,7 +141,7 @@ impl TurnBilling for JobBilling {
                     .track_tokens_ahead(
                         jid,
                         u64::from(tokens),
-                        self.session_id.clone(),
+                        self.state_key.clone(),
                         self.proof_interval.get().copied(),
                     )
                     .await;
@@ -148,7 +153,7 @@ impl TurnBilling for JobBilling {
             }
             None => {
                 self.token_tracker
-                    .track_tokens(Some(jid), tokens as usize, self.session_id.clone())
+                    .track_tokens(Some(jid), tokens as usize, self.label.clone())
                     .await;
             }
         }
@@ -180,10 +185,10 @@ impl TurnBilling for JobBilling {
     }
 
     async fn assistant_message(&self, text: &str) {
-        if let (Some(session_id), Some(cm)) =
-            (self.session_id.as_ref(), self.checkpoint_manager.as_ref())
+        if let (Some(state_key), Some(cm)) =
+            (self.state_key.as_ref(), self.checkpoint_manager.as_ref())
         {
-            cm.track_conversation_message(session_id, "assistant", text, false)
+            cm.track_conversation_message(state_key, "assistant", text, false)
                 .await;
         }
     }

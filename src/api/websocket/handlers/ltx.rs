@@ -447,7 +447,8 @@ pub async fn handle_encrypted_ltx_generate_from(
     };
 
     // Rate-limit (maps to CAPACITY).
-    if !server.ltx_rate_limiter().check_rate_limit(session_id) {
+    // SI1 (SI-D8): counted per job, else per label
+    if !server.ltx_rate_limiter().check_rate_limit(&crate::api::session_scope::limiter_key(job_id, session_id)) {
         return reject("CAPACITY", "LTX generation rate limit exceeded");
     }
 
@@ -746,7 +747,9 @@ pub async fn handle_encrypted_ltx_generate_from(
     };
 
     // Accept.
-    server.ltx_rate_limiter().record_request(session_id);
+    server
+        .ltx_rate_limiter()
+        .record_request(&crate::api::session_scope::limiter_key(job_id, session_id));
     let allow_list_version = store.bundle().allow_list_version;
     let sidecar = entry.and_then(|e| e.sidecar.clone());
 

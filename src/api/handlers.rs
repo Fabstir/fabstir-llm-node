@@ -159,6 +159,31 @@ pub struct InferenceRequest {
     /// Values: "enabled", "disabled", "low", "medium", "high"
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub thinking: Option<String>,
+    /// SI1 (SI-D5): the key of the caller's own conversation state, a SIGNER's
+    /// key. Never read from or written to JSON: only the encrypted WebSocket
+    /// path sets it, on the parsed value. The core uses it, and nothing else,
+    /// for the conversation backup and as the key it hands the job's tracker.
+    #[serde(skip)]
+    pub state_key: Option<crate::api::session_scope::StateKey>,
+    /// SI1 (SI-D1): set only by the encrypted WebSocket path: `job_id` is the
+    /// job of the connection or of the frame's own scope, and the session
+    /// label is never read as a job. Never read from JSON.
+    #[serde(skip)]
+    pub job_from_scope: bool,
+}
+
+impl InferenceRequest {
+    /// The job this request is billed, gated and tracked under: its
+    /// `job_id`; else, on REST and the plaintext path only, the job its
+    /// session label parses to (`request_job`). On the encrypted path
+    /// (`job_from_scope`) never the label.
+    pub fn billed_job(&self) -> Option<u64> {
+        if self.job_from_scope {
+            self.job_id
+        } else {
+            crate::api::session_settled::request_job(self.job_id, self.session_id.as_deref())
+        }
+    }
 }
 
 fn default_max_searches() -> u32 {

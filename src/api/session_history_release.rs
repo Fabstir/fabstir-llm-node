@@ -16,7 +16,8 @@
 //! On every host, with no setting. An entry whose id names no job is never
 //! touched (nothing ever settles it). Logs carry the job id and a count only.
 
-use crate::api::session_settled::{request_job, SettledSessions};
+use crate::api::session_scope::job_of_key;
+use crate::api::session_settled::SettledSessions;
 use crate::api::websocket::session_store::SessionStore;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -58,7 +59,7 @@ pub async fn sweep_settled_history(store: &SharedSessionStore, settled: &Settled
     let removed = store
         .read()
         .await
-        .remove_sessions_where(|session_id| match request_job(None, Some(session_id)) {
+        .remove_sessions_where(|session_id| match job_of_key(session_id) {
             Some(job) if settled.reason_for(job).is_some() => {
                 *per_job
                     .lock()
@@ -152,8 +153,23 @@ mod tests {
         })))
     }
 
+
+    /// SI1 (SI-D7): the store is keyed by state keys. A test id that is a
+    /// number N names a signer's key of job N, `Nn` a connection's key of job
+    /// N; anything else is kept as it is (it names no job).
+    fn k(id: &str) -> String {
+        if let Ok(n) = id.parse::<u64>() {
+            format!("{n}@0x1111111111111111111111111111111111111111")
+        } else if let Some(n) = id.strip_suffix('n').and_then(|n| n.parse::<u64>().ok()) {
+            format!("{n}@conn-n")
+        } else {
+            id.to_string()
+        }
+    }
+
     /// A session with one stored message.
     async fn put(store: &SharedSessionStore, id: &str) {
+        let id = &k(id);
         let mut s = store.write().await;
         s.create_session_with_id(id.to_string(), Default::default())
             .await
@@ -171,7 +187,7 @@ mod tests {
     }
 
     async fn has(store: &SharedSessionStore, id: &str) -> bool {
-        store.read().await.session_exists(id).await
+        store.read().await.session_exists(&k(id)).await
     }
 
     /// Wait (bounded) until `id` has left the store.
@@ -234,7 +250,7 @@ mod tests {
         for id in ["42", "chat-abc", "n", ""] {
             assert!(has(&store, id).await, "{id} must stay");
         }
-        let kept = store.read().await.get_session("42").await.unwrap();
+        let kept = store.read().await.get_session(&k("42")).await.unwrap();
         assert_eq!(kept.conversation_history().len(), 1);
         assert_eq!(sweep_settled_history(&store, &settled).await, 0);
     }
@@ -324,11 +340,11 @@ mod tests {
         let created = store
             .write()
             .await
-            .ensure_session_exists_with_chain("77".to_string(), Default::default(), 84532)
+            .ensure_session_exists_with_chain(k("77"), Default::default(), 84532)
             .await
             .unwrap();
         assert!(created, "a fresh entry, not the old one");
-        let fresh = store.read().await.get_session("77").await.unwrap();
+        let fresh = store.read().await.get_session(&k("77")).await.unwrap();
         assert!(fresh.conversation_history().is_empty());
         assert_eq!(sweep_settled_history(&store, &settled).await, 1);
         assert!(!has(&store, "77").await);
@@ -341,7 +357,7 @@ mod tests {
         {
             let mut s = store.write().await;
             for job in 0..cap {
-                s.create_session_with_id(job.to_string(), Default::default())
+                s.create_session_with_id(k(&job.to_string()), Default::default())
                     .await
                     .unwrap();
             }

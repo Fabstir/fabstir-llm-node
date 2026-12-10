@@ -263,14 +263,16 @@ fn clear_and_settlement_drop_and_zeroise_images() {
 
     // Settlement (plan D23) removes the session: the same.
     let rt = tokio::runtime::Runtime::new().unwrap();
+    // SI1 (SI-D7): settlement finds the entry by its key's job
+    let k77 = fabstir_llm_node::api::session_scope::StateKey::for_test(Some(77), "c");
     rt.block_on(async {
-        let store = store_with("77", 1).await;
-        let e = epoch(&store, "77").await;
+        let store = store_with(k77.as_str(), 1).await;
+        let e = epoch(&store, k77.as_str()).await;
         let image = held(&host, 32, 32, 100);
         let watch = Arc::downgrade(image.image().unwrap());
         store
             .store_turn(
-                "77",
+                k77.as_str(),
                 e,
                 m("user", "look"),
                 vec![image],

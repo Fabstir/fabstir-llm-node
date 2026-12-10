@@ -97,11 +97,11 @@ async fn server(engine: Arc<LlmEngine>, model_id: &str, compaction: bool) -> Api
     {
         let mut store = server.session_store().write().await;
         store
-            .create_session_with_id(SID.to_string(), Default::default())
+            .create_session_with_id(sk(SID).as_str().to_string(), Default::default())
             .await
             .unwrap();
         for m in long_chat() {
-            store.update_session(SID, m).await.unwrap();
+            store.update_session(sk(SID).as_str(), m).await.unwrap();
         }
     }
     server
@@ -138,6 +138,7 @@ async fn plan(
         .session_turn_planned(
             "conn-1",
             Some(SID),
+            (Some(SID)).map(|s| sk(s)).as_ref(),
             None,
             Some(&[9u8; 32]),
             true,
@@ -152,7 +153,7 @@ async fn plan(
 
 async fn stored(server: &ApiServer) -> Option<HistorySummary> {
     let store = server.session_store().read().await;
-    store.history_summary_state(SID).await.unwrap().1
+    store.history_summary_state(sk(SID).as_str()).await.unwrap().1
 }
 
 /// Plan the turn and write its pending summary, as the WebSocket handler does.
@@ -345,7 +346,7 @@ async fn h05_a_summary_written_during_a_cut_is_not_stored() {
         .session_store()
         .read()
         .await
-        .truncate_session_history(SID, 10)
+        .truncate_session_history(sk(SID).as_str(), 10)
         .await;
     let text = server.write_history_summary(pending).await;
     assert!(text.is_some(), "this turn still uses what it read");
@@ -594,4 +595,10 @@ async fn h10_a_request_waiting_for_a_busy_engine_gives_up_at_its_deadline() {
         "the busy reply outlasted both: the waits were real"
     );
     let _ = busy.await;
+}
+
+/// SI1: the state key a session labelled `label` is filed under in these tests
+/// (a number is that job's session; anything else names no job).
+fn sk(label: &str) -> fabstir_llm_node::api::session_scope::StateKey {
+    fabstir_llm_node::api::session_scope::StateKey::for_test(label.parse().ok(), "conn-1")
 }

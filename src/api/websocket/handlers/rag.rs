@@ -23,10 +23,11 @@ pub fn handle_upload_vectors(
     // Get vector store from session
     let (vector_store, session_id) = {
         let session_lock = session.lock().unwrap();
-        let sid = session_lock.id().clone();
+        // SI1: logs name the job, never the state key
+        let sid = crate::api::session_scope::log_label(session_lock.id());
         let vs = session_lock.get_vector_store();
         info!(
-            "📦 handle_upload_vectors: session_id={}, vector_store={}",
+            "📦 handle_upload_vectors: session={}, vector_store={}",
             sid,
             if vs.is_some() { "Some" } else { "None" }
         );
@@ -66,7 +67,7 @@ pub fn handle_upload_vectors(
     {
         let store = vector_store.lock().unwrap();
         info!(
-            "📦 handle_upload_vectors: session_id={}, final_count={}, uploaded={}, rejected={}",
+            "📦 handle_upload_vectors: session={}, final_count={}, uploaded={}, rejected={}",
             session_id,
             store.count(),
             uploaded,
@@ -110,10 +111,11 @@ pub fn handle_search_vectors(
     // Check if we have S5-loaded vectors (HNSW index path)
     let (has_vector_database, vector_loading_status, vector_index, session_id, has_vector_store) = {
         let session_lock = session.lock().unwrap();
-        let sid = session_lock.id().clone();
+        // SI1: logs name the job, never the state key
+        let sid = crate::api::session_scope::log_label(session_lock.id());
         let has_vs = session_lock.get_vector_store().is_some();
         info!(
-            "🔍 handle_search_vectors: session_id={}, has_vector_database={}, has_vector_store={}",
+            "🔍 handle_search_vectors: session={}, has_vector_database={}, has_vector_store={}",
             sid,
             session_lock.vector_database.is_some(),
             has_vs
@@ -130,7 +132,7 @@ pub fn handle_search_vectors(
     // Log if no vector store (helps debug why vectors not found)
     if !has_vector_store && !has_vector_database {
         info!(
-            "⚠️ handle_search_vectors: session_id={} has NO vector_store and NO vector_database!",
+            "⚠️ handle_search_vectors: session={} has NO vector_store and NO vector_database!",
             session_id
         );
     }
@@ -194,7 +196,7 @@ pub fn handle_search_vectors(
         let session_lock = session.lock().unwrap();
         let vs = session_lock.get_vector_store();
         info!(
-            "🔍 handle_search_vectors PATH 2: session_id={}, vector_store={}",
+            "🔍 handle_search_vectors PATH 2: session={}, vector_store={}",
             session_id,
             if vs.is_some() { "Some" } else { "None" }
         );

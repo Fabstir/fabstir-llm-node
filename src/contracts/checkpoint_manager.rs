@@ -42,7 +42,9 @@ pub struct JobTokenTracker {
     pub job_id: u64,
     pub tokens_generated: u64,
     pub last_checkpoint: u64,
-    pub session_id: Option<String>,
+    /// SI1 (SI-D6): the key of the state this job's backup is published from:
+    /// set once, by the first count that brings one. Always a signer's key.
+    pub state_key: Option<crate::api::session_scope::StateKey>,
     pub submission_in_progress: bool,
     pub last_proof_timestamp: Option<std::time::Instant>, // Track when last proof was submitted
     pub submission_started_at: Option<std::time::Instant>, // Track when current submission started (for timeout calculation)
@@ -235,7 +237,7 @@ pub struct ClaimRequest {
     /// The tokens claimed on chain (`ClaimPlan::amount`).
     pub amount: u64,
     pub content_hashes: Option<([u8; 32], [u8; 32])>,
-    pub session_id: Option<String>,
+    pub state_key: Option<crate::api::session_scope::StateKey>,
     /// Counted tokens covered before this claim (the recovery checkpoint's
     /// start token, as before DX1).
     pub previous_checkpoint: u64,
@@ -321,7 +323,7 @@ impl ClaimChain for NodeClaimChain {
             claim.job_id,
             claim.amount,
             claim.content_hashes,
-            claim.session_id,
+            claim.state_key,
             self.checkpoint_publisher.clone(),
             claim.previous_checkpoint,
             self.proof_cache.clone(),
@@ -377,7 +379,11 @@ struct StartedClaim {
     plan: ClaimPlan,
     /// `last_checkpoint` before the claim (the publisher's start token).
     previous_checkpoint: u64,
-    session_id: Option<String>,
+    state_key: Option<crate::api::session_scope::StateKey>,
+    /// SI1 (SI-D6): the job's publish is in flight from the claim's start (its
+    /// proof generation included) to the claim's end: a settlement meanwhile
+    /// removes the job's backup state only when the last holder drops this.
+    _publishing: Arc<crate::checkpoint::publisher::InFlight>,
 }
 
 /// What a claim needs to run to its end with no `self`: two of the three
@@ -390,6 +396,8 @@ struct ClaimRun {
     /// 8.75.1 (E3): the settled registry, so that a claim that finds the
     /// session ended on chain can say so, as the gate does.
     settled_sessions: Arc<crate::api::session_settled::SettledSessions>,
+    /// SI1 (SI-D6): to mark a job's publish in flight from a claim's start.
+    checkpoint_publisher: Arc<CheckpointPublisher>,
 }
 
 /// Content hashes for cryptographic proof binding (Phase 4 - v8.10.0)
@@ -1010,9 +1018,9 @@ impl CheckpointManager {
         &self,
         job_id: u64,
         tokens: u64,
-        session_id: Option<String>,
+        state_key: Option<crate::api::session_scope::StateKey>,
     ) -> Result<()> {
-        self.track_tokens_ahead(job_id, tokens, session_id, None)
+        self.track_tokens_ahead(job_id, tokens, state_key, None)
             .await
     }
 
@@ -1022,7 +1030,7 @@ impl CheckpointManager {
         &self,
         job_id: u64,
         tokens: u64,
-        session_id: Option<String>,
+        state_key: Option<crate::api::session_scope::StateKey>,
         interval_ahead: Option<u64>,
     ) -> Result<()> {
         // Check if we need to create a new tracker (requires async contract query)
@@ -1052,7 +1060,7 @@ impl CheckpointManager {
                 job_id,
                 tokens_generated: 0,
                 last_checkpoint: 0,
-                session_id: session_id.clone(),
+                state_key: state_key.clone(),
                 submission_in_progress: false,
                 last_proof_timestamp: None,
                 submission_started_at: None,
@@ -1067,9 +1075,9 @@ impl CheckpointManager {
             }
         });
 
-        // Update session_id if provided and not already set (Phase 3.3)
-        if tracker.session_id.is_none() && session_id.is_some() {
-            tracker.session_id = session_id;
+        // Update the state key if provided and not already set (Phase 3.3)
+        if tracker.state_key.is_none() && state_key.is_some() {
+            tracker.state_key = state_key;
         }
 
         tracker.tokens_generated += tokens;
@@ -1103,7 +1111,7 @@ impl CheckpointManager {
 
             // Mark submission as in progress to prevent race conditions, and
             // optimistically update the checkpoint to reflect cumulative tokens proven
-            let started = Self::start_claim(job_id, tracker, plan);
+            let started = Self::start_claim(job_id, tracker, plan, &self.checkpoint_publisher);
 
             drop(trackers); // Release lock before async operation
 
@@ -1489,7 +1497,7 @@ impl CheckpointManager {
         job_id: u64,
         tokens_generated: u64,
         content_hashes: Option<([u8; 32], [u8; 32])>,
-        session_id: Option<String>,
+        state_key: Option<crate::api::session_scope::StateKey>,
         checkpoint_publisher: Arc<CheckpointPublisher>,
         previous_checkpoint_tokens: u64,
         proof_cache: Arc<ProofSubmissionCache>,
@@ -1539,13 +1547,16 @@ impl CheckpointManager {
         // Phase 3: Publish checkpoint to S5 BEFORE chain submission (v8.11.0)
         // Phase 10: Capture delta_cid for on-chain storage (v8.12.4)
         // CRITICAL: If this fails, we MUST NOT submit proof to chain
-        let delta_cid = if let Some(ref session_id) = session_id {
+        // SI1 (SI-D6): the owner's state by the tracker's key, the public name
+        // and index by the tracker's job.
+        let delta_cid = if let Some(ref state_key) = state_key {
             let start_token = previous_checkpoint_tokens;
             let end_token = previous_checkpoint_tokens + tokens_to_submit;
 
             match checkpoint_publisher
                 .publish_checkpoint(
-                    session_id,
+                    state_key,
+                    job_id,
                     proof_hash_bytes,
                     start_token,
                     end_token,
@@ -1556,8 +1567,8 @@ impl CheckpointManager {
             {
                 Ok(cid) => {
                     info!(
-                        "✅ [ASYNC] Checkpoint published to S5: {} (session={})",
-                        cid, session_id
+                        "✅ [ASYNC] Checkpoint published to S5: {} (job={})",
+                        cid, job_id
                     );
                     cid // Capture delta_cid for on-chain submission
                 }
@@ -1883,7 +1894,7 @@ impl CheckpointManager {
                 );
 
                 // Mark as in progress and update checkpoint to reflect total tokens proven
-                let started = Self::start_claim(job_id, tracker, plan);
+                let started = Self::start_claim(job_id, tracker, plan, &self.checkpoint_publisher);
 
                 drop(trackers); // Release lock for async operation
 
@@ -1996,7 +2007,7 @@ impl CheckpointManager {
                 );
 
                 // Mark as in progress and update checkpoint
-                Self::start_claim(job_id, tracker, plan)
+                Self::start_claim(job_id, tracker, plan, &run.checkpoint_publisher)
             } else {
                 info!(
                     "⚠️ [FORCE-CHECKPOINT-BG] No tracker found for job {}",
@@ -2033,13 +2044,19 @@ impl CheckpointManager {
             claims: self.claims.clone(),
             content_hashes: self.content_hashes.clone(),
             settled_sessions: self.settled_sessions.clone(),
+            checkpoint_publisher: self.checkpoint_publisher.clone(),
         }
     }
 
     /// A planned claim becomes the tracker's claim in flight: the slot is
     /// taken and the plan charged, in the caller's lock step. The slot is
     /// given up only by `run_claim`, which every caller hands the result to.
-    fn start_claim(job_id: u64, tracker: &mut JobTokenTracker, plan: ClaimPlan) -> StartedClaim {
+    fn start_claim(
+        job_id: u64,
+        tracker: &mut JobTokenTracker,
+        plan: ClaimPlan,
+        publisher: &CheckpointPublisher,
+    ) -> StartedClaim {
         let previous_checkpoint = tracker.last_checkpoint;
         tracker.submission_in_progress = true;
         tracker.submission_started_at = Some(std::time::Instant::now());
@@ -2058,7 +2075,8 @@ impl CheckpointManager {
         StartedClaim {
             plan,
             previous_checkpoint,
-            session_id: tracker.session_id.clone(),
+            state_key: tracker.state_key.clone(),
+            _publishing: Arc::new(publisher.publish_began(job_id)),
         }
     }
 
@@ -2067,7 +2085,11 @@ impl CheckpointManager {
     /// remainder, so it is claimed now. The slot is taken in the CALLER'S lock
     /// step (handed over, never free in between), so a completion polling the
     /// slot cannot pass between the two claims and skip its own final claim.
-    fn tail_in_this_step(job_id: u64, tracker: &mut JobTokenTracker) -> Option<StartedClaim> {
+    fn tail_in_this_step(
+        job_id: u64,
+        tracker: &mut JobTokenTracker,
+        publisher: &CheckpointPublisher,
+    ) -> Option<StartedClaim> {
         let view = tracker.ledger();
         if !deposit_ledger::tail_due(&view) {
             return None;
@@ -2077,7 +2099,7 @@ impl CheckpointManager {
             "[DX1] job {}: the deposit is used up; claiming the last {} tokens now",
             job_id, plan.amount
         );
-        Some(Self::start_claim(job_id, tracker, plan))
+        Some(Self::start_claim(job_id, tracker, plan, publisher))
     }
 
     /// The session record, read through the seam and bounded (D2): each read
@@ -2171,7 +2193,7 @@ impl CheckpointManager {
                     job_id,
                     amount: claim.plan.amount,
                     content_hashes,
-                    session_id: claim.session_id.clone(),
+                    state_key: claim.state_key.clone(),
                     previous_checkpoint: claim.previous_checkpoint,
                 },
             )
@@ -2225,7 +2247,7 @@ impl CheckpointManager {
                     let tail = if at == ClaimAt::Completion {
                         None
                     } else {
-                        Self::tail_in_this_step(job_id, tracker)
+                        Self::tail_in_this_step(job_id, tracker, &run.checkpoint_publisher)
                     };
                     match tail {
                         Some(next) => {
@@ -2446,7 +2468,7 @@ impl CheckpointManager {
                 Some(plan) => {
                     // Step 4: the fitted claim is this tracker's claim now;
                     // the slot was never free.
-                    claim = Self::start_claim(job_id, tracker, plan);
+                    claim = Self::start_claim(job_id, tracker, plan, &run.checkpoint_publisher);
                     fitted = true;
                 }
                 None => {
@@ -2483,7 +2505,7 @@ impl CheckpointManager {
                 // The claim in flight runs the same check when it lands.
                 return false;
             }
-            match Self::tail_in_this_step(job_id, tracker) {
+            match Self::tail_in_this_step(job_id, tracker, &run.checkpoint_publisher) {
                 Some(started) => started,
                 None => return false,
             }
@@ -2589,7 +2611,7 @@ impl CheckpointManager {
                         job_id,
                         tokens_generated: 0,
                         last_checkpoint: 0,
-                        session_id: None,
+                        state_key: None,
                         submission_in_progress: false,
                         last_proof_timestamp: None,
                         submission_started_at: None,
@@ -2992,8 +3014,9 @@ impl CheckpointManager {
         }
         drop(trackers);
         // D23 (8.67.4): the messages buffered for the session's next
-        // encrypted checkpoint leave memory with the tracker.
-        self.drop_publisher_state_of(removed).await;
+        // encrypted checkpoint leave memory with the tracker. SI1 (SI-D6):
+        // the state of every key of the job, and the job's index.
+        self.drop_publisher_state_of(job_id, removed).await;
         self.content_hashes.clear_content_hashes(job_id).await;
         self.proof_cache.cleanup_job(job_id).await;
     }
@@ -3003,14 +3026,11 @@ impl CheckpointManager {
     /// job is still being published in the background: the publish needs the
     /// session's recovery key from that state, and without it the encrypted
     /// delta would be dropped (the proof itself is unaffected).
-    async fn drop_publisher_state_of(&self, removed: Option<JobTokenTracker>) {
-        let Some(tracker) = removed else { return };
-        if tracker.submission_in_progress {
-            return;
-        }
-        if let Some(session_id) = tracker.session_id {
-            self.checkpoint_publisher.remove_session(&session_id).await;
-        }
+    async fn drop_publisher_state_of(&self, job_id: u64, _removed: Option<JobTokenTracker>) {
+        // SI1 (SI-D6, review L3): a claim in flight holds the job's publish
+        // guard from its start, so the publisher defers this removal to the
+        // claim's end instead of it being skipped for good.
+        self.checkpoint_publisher.remove_job(job_id).await;
     }
 
     /// Cleanup when the session may NOT be settled (a failed or unknown
@@ -3038,7 +3058,9 @@ impl CheckpointManager {
         drop(trackers);
         // D23 (8.67.4): as in `cleanup_after_settlement`, only when the
         // tracker went.
-        self.drop_publisher_state_of(removed).await;
+        if removed.is_some() {
+            self.drop_publisher_state_of(job_id, removed).await;
+        }
         self.content_hashes.clear_content_hashes(job_id).await;
         self.proof_cache.cleanup_job(job_id).await;
     }
@@ -3179,8 +3201,8 @@ impl CheckpointManager {
                     tracker.last_checkpoint
                 );
                 info!(
-                    "[CHECKPOINT-MGR]     - Session ID: {:?}",
-                    tracker.session_id
+                    "[CHECKPOINT-MGR]     - Backup state held: {}",
+                    tracker.state_key.is_some()
                 );
             } else if self.ltx_proof_jobs.read().await.contains(&job_id) {
                 // Expected: LTX/video sessions claim tokens via submitProofOfWork,
@@ -3332,6 +3354,8 @@ impl CheckpointManager {
                     let proof_system_address = self.proof_system_address;
                     let job_trackers = self.job_trackers.clone();
                     let completion_guard = self.completion_guard.clone();
+                    // SI1 (SI-D6): a tracker removed here takes the job's backup state with it
+                    let checkpoint_publisher = self.checkpoint_publisher.clone();
 
                     tokio::spawn(async move {
                         // The retry loop is still this completion: it keeps the
@@ -3403,6 +3427,10 @@ impl CheckpointManager {
                                             if trackers.remove(&job_id).is_some() {
                                                 info!("Cleaned up tracker for job {} after successful retry", job_id);
                                             }
+                                            drop(trackers);
+                                            // settled: every key's backup state of the job goes
+                                            // (the publisher defers it past a publish in flight)
+                                            checkpoint_publisher.remove_job(job_id).await;
                                             break; // Success! Exit retry loop
                                         } else {
                                             error!(
@@ -3471,6 +3499,9 @@ impl CheckpointManager {
                                                 .unwrap_or(false);
                                             if !unproven && trackers.remove(&job_id).is_some() {
                                                 warn!("Cleaned up tracker for job {} after max retries", job_id);
+                                                drop(trackers);
+                                                // as `cleanup_unless_unproven`: with the tracker
+                                                checkpoint_publisher.remove_job(job_id).await;
                                             }
                                             break;
                                         }
@@ -3550,21 +3581,21 @@ impl CheckpointManager {
     /// * `recovery_public_key` - User's recovery public key (0x-prefixed hex, compressed secp256k1)
     pub async fn set_session_recovery_public_key(
         &self,
-        session_id: &str,
+        state_key: &crate::api::session_scope::StateKey,
         recovery_public_key: String,
     ) {
         self.checkpoint_publisher
-            .set_recovery_public_key(session_id, recovery_public_key)
+            .set_recovery_public_key(state_key, recovery_public_key)
             .await;
         info!(
-            "🔐 Recovery public key set for session {} (encrypted checkpoints enabled)",
-            session_id
+            "🔐 Recovery public key set for a session of job {:?} (encrypted checkpoints enabled)",
+            state_key.job()
         );
     }
 
     /// Check if a session has encrypted checkpoints enabled
-    pub async fn has_session_recovery_key(&self, session_id: &str) -> bool {
-        self.checkpoint_publisher.has_recovery_key(session_id).await
+    pub async fn has_session_recovery_key(&self, state_key: &crate::api::session_scope::StateKey) -> bool {
+        self.checkpoint_publisher.has_recovery_key(state_key).await
     }
 
     /// Get the host's Ethereum address (lowercase, 0x prefixed)
@@ -3599,7 +3630,7 @@ impl CheckpointManager {
     /// * `partial` - True if streaming response is incomplete
     pub async fn track_conversation_message(
         &self,
-        session_id: &str,
+        state_key: &crate::api::session_scope::StateKey,
         role: &str,
         content: &str,
         partial: bool,
@@ -3616,7 +3647,7 @@ impl CheckpointManager {
         };
 
         self.checkpoint_publisher
-            .buffer_message(session_id, message)
+            .buffer_message(state_key, message)
             .await;
     }
 
@@ -3624,15 +3655,15 @@ impl CheckpointManager {
     ///
     /// Call this when a session starts to check for existing checkpoint index.
     /// If found, resumes numbering from last checkpoint.
-    pub async fn init_checkpoint_session(&self, session_id: &str) -> Result<()> {
+    pub async fn init_checkpoint_session(&self, job_id: u64) -> Result<()> {
         self.checkpoint_publisher
-            .init_session(session_id, self.s5_storage.as_ref())
+            .init_session(job_id, self.s5_storage.as_ref())
             .await
     }
 
     /// Remove checkpoint session state (cleanup on disconnect)
-    pub async fn cleanup_checkpoint_session(&self, session_id: &str) {
-        self.checkpoint_publisher.remove_session(session_id).await;
+    pub async fn cleanup_checkpoint_session(&self, state_key: &crate::api::session_scope::StateKey) {
+        self.checkpoint_publisher.remove_session(state_key).await;
     }
 }
 
@@ -4586,7 +4617,7 @@ mod tests {
         use crate::checkpoint::{CheckpointMessage, CheckpointPublisher};
 
         let publisher = Arc::new(CheckpointPublisher::new("0xhost".to_string()));
-        let session_id = "test-session";
+        let session_id = &crate::api::session_scope::StateKey::for_test(Some(1), "test-session");
 
         // Simulate track_conversation_message for user
         let timestamp = std::time::SystemTime::now()
@@ -4611,7 +4642,7 @@ mod tests {
         use crate::checkpoint::{CheckpointMessage, CheckpointPublisher};
 
         let publisher = Arc::new(CheckpointPublisher::new("0xhost".to_string()));
-        let session_id = "test-session";
+        let session_id = &crate::api::session_scope::StateKey::for_test(Some(1), "test-session");
 
         // Simulate track_conversation_message for partial assistant response
         let timestamp = std::time::SystemTime::now()
@@ -4637,7 +4668,7 @@ mod tests {
         use crate::checkpoint::{CheckpointMessage, CheckpointPublisher};
 
         let publisher = Arc::new(CheckpointPublisher::new("0xhost".to_string()));
-        let session_id = "test-session";
+        let session_id = &crate::api::session_scope::StateKey::for_test(Some(1), "test-session");
 
         // Add a message
         let timestamp = 12345u64;
@@ -4696,6 +4727,11 @@ mod tests {
         }
     }
 
+    /// SI1: the state key of a test session `sid` on `job_id` (one owner).
+    fn d23_key(job_id: u64, sid: &str) -> crate::api::session_scope::StateKey {
+        crate::api::session_scope::StateKey::for_test(Some(job_id), sid)
+    }
+
     /// A tracker for `job_id` and one buffered checkpoint message for its session.
     async fn d23_track(
         cm: &CheckpointManager,
@@ -4710,7 +4746,7 @@ mod tests {
                 job_id,
                 tokens_generated,
                 last_checkpoint,
-                session_id: session_id.map(String::from),
+                state_key: session_id.map(|sid| d23_key(job_id, sid)),
                 submission_in_progress: false,
                 last_proof_timestamp: None,
                 submission_started_at: None,
@@ -4726,7 +4762,7 @@ mod tests {
         if let Some(sid) = session_id {
             cm.checkpoint_publisher
                 .buffer_message(
-                    sid,
+                    &d23_key(job_id, sid),
                     crate::checkpoint::CheckpointMessage::new_user("Test".to_string(), 1),
                 )
                 .await;
@@ -4799,16 +4835,16 @@ mod tests {
         d23_track(&cm, 78, Some("78n"), 500, 100).await;
         d23_track(&cm, 79, None, 500, 100).await;
         let publisher = cm.checkpoint_publisher.clone();
-        assert!(publisher.get_session_state("77n").await.is_some());
+        assert!(publisher.get_session_state(&d23_key(77, "77n")).await.is_some());
 
         cm.cleanup_after_settlement(77).await;
         assert!(!cm.job_trackers.read().await.contains_key(&77));
         assert!(
-            publisher.get_session_state("77n").await.is_none(),
+            publisher.get_session_state(&d23_key(77, "77n")).await.is_none(),
             "the settled job's buffered messages must leave memory"
         );
         // another job's session and tracker are untouched
-        assert!(publisher.get_session_state("78n").await.is_some());
+        assert!(publisher.get_session_state(&d23_key(78, "78n")).await.is_some());
         assert!(cm.job_trackers.read().await.contains_key(&78));
 
         // a tracker with no session id: the tracker goes, nothing else does
@@ -4830,6 +4866,8 @@ mod tests {
             .get_mut(&9)
             .unwrap()
             .submission_in_progress = true;
+        // SI1: a claim holds the job's publish guard from its start
+        let claim_in_flight = cm.checkpoint_publisher.publish_began(9);
         cm.cleanup_after_settlement(9).await;
         assert!(
             cm.job_trackers.read().await.get(&9).is_none(),
@@ -4837,10 +4875,22 @@ mod tests {
         );
         assert!(
             cm.checkpoint_publisher
-                .get_session_state("9")
+                .get_session_state(&d23_key(9, "9"))
                 .await
                 .is_some(),
             "the publisher state stays for the publish in flight"
+        );
+        // SI1 (review L3): and it goes when the claim ends, not never
+        drop(claim_in_flight);
+        for _ in 0..50 {
+            if cm.checkpoint_publisher.get_session_state(&d23_key(9, "9")).await.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            cm.checkpoint_publisher.get_session_state(&d23_key(9, "9")).await.is_none(),
+            "the deferred removal runs when the claim ends"
         );
     }
 
@@ -4852,13 +4902,13 @@ mod tests {
         d23_track(&cm, 77, Some("77n"), 500, 100).await;
         cm.cleanup_unless_unproven(77).await;
         assert!(cm.job_trackers.read().await.contains_key(&77));
-        assert!(publisher.get_session_state("77n").await.is_some());
+        assert!(publisher.get_session_state(&d23_key(77, "77n")).await.is_some());
         // fully proven: the tracker goes, and the buffer with it
         d23_track(&cm, 78, Some("78n"), 500, 500).await;
         cm.cleanup_unless_unproven(78).await;
         assert!(!cm.job_trackers.read().await.contains_key(&78));
-        assert!(publisher.get_session_state("78n").await.is_none());
-        assert!(publisher.get_session_state("77n").await.is_some());
+        assert!(publisher.get_session_state(&d23_key(78, "78n")).await.is_none());
+        assert!(publisher.get_session_state(&d23_key(77, "77n")).await.is_some());
     }
 
     // ---- DX1.2: the deposit ledger, on a scripted chain ----
@@ -5072,7 +5122,7 @@ mod tests {
                 job_id,
                 tokens_generated: counted,
                 last_checkpoint,
-                session_id: None,
+                state_key: None,
                 submission_in_progress: false,
                 last_proof_timestamp: None,
                 submission_started_at: None,
@@ -6648,7 +6698,8 @@ mod tests {
     ) -> crate::api::turn_producer::JobBilling {
         crate::api::turn_producer::JobBilling {
             job_id: Some(job_id),
-            session_id: None,
+            label: None,
+            state_key: None,
             checkpoint_manager: Some(cm.clone()),
             token_tracker: Arc::new(crate::api::token_tracker::TokenTracker::new()),
             proof_interval: Default::default(),
@@ -6791,7 +6842,7 @@ mod tests {
             Arc::new(RwLock::new(HashMap::new()));
 
         let job_id = 12345u64;
-        let session_id = Some("session-abc".to_string());
+        let session_id = Some(crate::api::session_scope::StateKey::for_test(Some(1), "session-abc"));
 
         // Create tracker with session_id
         {
@@ -6802,7 +6853,7 @@ mod tests {
                     job_id,
                     tokens_generated: 0,
                     last_checkpoint: 0,
-                    session_id: session_id.clone(),
+                    state_key: session_id.clone(),
                     submission_in_progress: false,
                     last_proof_timestamp: None,
                     submission_started_at: None,
@@ -6820,7 +6871,7 @@ mod tests {
         // Verify session_id is stored
         let trackers = job_trackers.read().await;
         let tracker = trackers.get(&job_id).unwrap();
-        assert_eq!(tracker.session_id, Some("session-abc".to_string()));
+        assert_eq!(tracker.state_key, Some(crate::api::session_scope::StateKey::for_test(Some(1), "session-abc")));
     }
 
     /// Test that session_id can be updated if initially None
@@ -6840,7 +6891,7 @@ mod tests {
                     job_id,
                     tokens_generated: 100,
                     last_checkpoint: 0,
-                    session_id: None, // Initially None
+                    state_key: None, // Initially None
                     submission_in_progress: false,
                     last_proof_timestamp: None,
                     submission_started_at: None,
@@ -6859,16 +6910,16 @@ mod tests {
         {
             let trackers = job_trackers.read().await;
             let tracker = trackers.get(&job_id).unwrap();
-            assert!(tracker.session_id.is_none());
+            assert!(tracker.state_key.is_none());
         }
 
         // Simulate update logic from track_tokens
         {
             let mut trackers = job_trackers.write().await;
             if let Some(tracker) = trackers.get_mut(&job_id) {
-                let new_session_id = Some("late-session".to_string());
-                if tracker.session_id.is_none() && new_session_id.is_some() {
-                    tracker.session_id = new_session_id;
+                let new_session_id = Some(crate::api::session_scope::StateKey::for_test(Some(1), "late-session"));
+                if tracker.state_key.is_none() && new_session_id.is_some() {
+                    tracker.state_key = new_session_id;
                 }
             }
         }
@@ -6876,7 +6927,7 @@ mod tests {
         // Verify session_id is now set
         let trackers = job_trackers.read().await;
         let tracker = trackers.get(&job_id).unwrap();
-        assert_eq!(tracker.session_id, Some("late-session".to_string()));
+        assert_eq!(tracker.state_key, Some(crate::api::session_scope::StateKey::for_test(Some(1), "late-session")));
     }
 
     /// Test that session_id is NOT overwritten if already set
@@ -6896,7 +6947,7 @@ mod tests {
                     job_id,
                     tokens_generated: 100,
                     last_checkpoint: 0,
-                    session_id: Some("original-session".to_string()),
+                    state_key: Some(crate::api::session_scope::StateKey::for_test(Some(1), "original-session")),
                     submission_in_progress: false,
                     last_proof_timestamp: None,
                     submission_started_at: None,
@@ -6915,10 +6966,10 @@ mod tests {
         {
             let mut trackers = job_trackers.write().await;
             if let Some(tracker) = trackers.get_mut(&job_id) {
-                let new_session_id = Some("different-session".to_string());
+                let new_session_id = Some(crate::api::session_scope::StateKey::for_test(Some(1), "different-session"));
                 // This should NOT update because session_id is already set
-                if tracker.session_id.is_none() && new_session_id.is_some() {
-                    tracker.session_id = new_session_id;
+                if tracker.state_key.is_none() && new_session_id.is_some() {
+                    tracker.state_key = new_session_id;
                 }
             }
         }
@@ -6926,7 +6977,7 @@ mod tests {
         // Verify session_id is STILL the original
         let trackers = job_trackers.read().await;
         let tracker = trackers.get(&job_id).unwrap();
-        assert_eq!(tracker.session_id, Some("original-session".to_string()));
+        assert_eq!(tracker.state_key, Some(crate::api::session_scope::StateKey::for_test(Some(1), "original-session")));
     }
 
     // ========================================================================
@@ -6989,7 +7040,7 @@ mod tests {
                     job_id,
                     tokens_generated: 100,
                     last_checkpoint: 0,
-                    session_id: Some("test-session".to_string()),
+                    state_key: Some(crate::api::session_scope::StateKey::for_test(Some(1), "test-session")),
                     submission_in_progress: false,
                     last_proof_timestamp: None,
                     submission_started_at: None,
@@ -7120,7 +7171,7 @@ mod tests {
         use std::sync::Arc;
 
         let publisher = Arc::new(CheckpointPublisher::new("0xhost".to_string()));
-        let session_id = "session-recovery";
+        let session_id = &crate::api::session_scope::StateKey::for_test(Some(1), "session-recovery");
         let recovery_key = "0x02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
 
         // Before setting - no recovery key
@@ -7149,17 +7200,17 @@ mod tests {
         // Session without recovery key
         publisher
             .buffer_message(
-                "session-no-key",
+                &crate::api::session_scope::StateKey::for_test(Some(1), "session-no-key"),
                 crate::checkpoint::CheckpointMessage::new_user("test".to_string(), 100),
             )
             .await;
-        assert!(!publisher.has_recovery_key("session-no-key").await);
+        assert!(!publisher.has_recovery_key(&crate::api::session_scope::StateKey::for_test(Some(1), "session-no-key")).await);
 
         // Session with recovery key
         publisher
-            .set_recovery_public_key("session-with-key", "0x02abc123".to_string())
+            .set_recovery_public_key(&crate::api::session_scope::StateKey::for_test(Some(1), "session-with-key"), "0x02abc123".to_string())
             .await;
-        assert!(publisher.has_recovery_key("session-with-key").await);
+        assert!(publisher.has_recovery_key(&crate::api::session_scope::StateKey::for_test(Some(1), "session-with-key")).await);
     }
 
     // ========================================================================
@@ -7548,5 +7599,37 @@ mod tests {
         chain.fail_metadata(true);
         chain.set_record(ha2_record(7, HA2_LISTED, Address::zero(), 0));
         assert_eq!(cm.deposit_gate(7).await, Err(DepositRefusal::RuleUnknown));
+    }
+
+    // ---- SI1 (SI-D6): the backup state of a job is every key's, removed at settlement ----
+
+    #[tokio::test]
+    async fn si1_settlement_removes_the_backup_state_of_every_key_of_the_job() {
+        let cm = d23_manager().await;
+        let publisher = cm.checkpoint_publisher.clone();
+        // two parties on job 77 (the tracker took the first's key), one on 78
+        let (a, b, c) = (d23_key(77, "a"), d23_key(77, "b"), d23_key(78, "c"));
+        for key in [&a, &b, &c] {
+            publisher.set_recovery_public_key(key, "0x02abc123".to_string()).await;
+        }
+        d23_track(&cm, 77, Some("a"), 500, 100).await;
+        cm.cleanup_after_settlement(77).await;
+        assert!(publisher.get_session_state(&a).await.is_none(), "the tracker's key goes");
+        assert!(publisher.get_session_state(&b).await.is_none(), "every key of the job goes");
+        assert!(publisher.get_session_state(&c).await.is_some(), "another job's stays");
+        // a job settled with no tracker at all: its keys go too
+        cm.cleanup_after_settlement(78).await;
+        assert!(publisher.get_session_state(&c).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn si1_the_trackers_key_is_set_once_by_the_first_count_that_brings_one() {
+        let cm = d23_manager().await;
+        let (a, b) = (d23_key(5, "0x1111111111111111111111111111111111111111"), d23_key(5, "0x2222222222222222222222222222222222222222"));
+        cm.track_tokens_ahead(5, 10, None, Some(1000)).await.unwrap();
+        assert_eq!(cm.job_trackers.read().await.get(&5).unwrap().state_key, None, "a count with no key gives none");
+        cm.track_tokens_ahead(5, 10, Some(a.clone()), Some(1000)).await.unwrap();
+        cm.track_tokens_ahead(5, 10, Some(b), Some(1000)).await.unwrap();
+        assert_eq!(cm.job_trackers.read().await.get(&5).unwrap().state_key, Some(a), "the first key stays");
     }
 }

@@ -87,7 +87,7 @@ fn the_encrypted_gate_comes_after_the_vault_host_check_and_not_for_image_generat
     let src = server();
     let vault_check = "send_session_auth_denied(&mutws_sender,current_session_id.as_deref(),json_msg.get(\"id\"),decrypted_json.get(\"action\").is_none(),).await;continue;}";
     let gate = format!(
-        "{vault_check}ifcrate::api::session_settled::encrypted_action_is_turn(frame_action)&&frame_action!=Some(\"image_generation\"){{ifletSome(jid)=crate::api::session_settled::request_job(job_id,current_session_id.as_deref()){{{GATE}send_deposit_refusal(&mutws_sender,current_session_id.as_deref(),json_msg.get(\"id\"),decrypted_json.get(\"requestId\").or_else(||json_msg.get(\"requestId\")),jid,refusal,frame_action,).await;continue;}}}}}}"
+        "{vault_check}ifcrate::api::session_settled::encrypted_action_is_turn(frame_action)&&frame_action!=Some(\"image_generation\"){{ifletSome(jid)=frame_job{{{GATE}send_deposit_refusal(&mutws_sender,current_session_id.as_deref(),json_msg.get(\"id\"),decrypted_json.get(\"requestId\").or_else(||json_msg.get(\"requestId\")),jid,refusal,frame_action,).await;continue;}}}}}}"
     );
     assert!(src.contains(&gate), "the encrypted deposit gate");
 }
@@ -165,7 +165,7 @@ fn the_rest_reply_reserves_before_the_engine_runs_and_runs_it_with_the_grant() {
             "letgranted_max_tokens=deposit_hold.as_ref().map_or(request.max_tokensasusize,|held|held.held()asusize);",
             "max_tokens:granted_max_tokens,",
             "engine.run_inference(engine_request).await",
-            ".track_tokens(jid,response.tokens_usedasu64,request.session_id.clone()).await",
+            ".track_tokens(jid,response.tokens_usedasu64,request.state_key.clone()).await",
             "drop(deposit_hold.take());let_=cm.claim_tail_if_spent(jid).await;",
         ],
     );
@@ -194,7 +194,7 @@ fn the_image_handler_reserves_before_the_sidecar_and_counts_the_actual_size() {
             "client.generate(&sidecar_request).await",
             "let(width,height)=(gen_result.width,gen_result.height);",
             "letunits=calculate_generation_units(width,height,steps,1.0);",
-            "letimage_tokens=image_tokens(units);ifletErr(e)=cm.track_tokens(jid,image_tokens,Some(session_id.to_string())).await{",
+            "letimage_tokens=image_tokens(units);ifletErr(e)=cm.track_tokens(jid,image_tokens,state_key.cloned()).await{",
             "drop(deposit_hold.take());let_=cm.claim_tail_if_spent(jid).await;",
         ],
     );
@@ -241,7 +241,7 @@ fn the_one_store_in_the_producers_is_the_deposit_stop_and_the_count_call_is_unch
     ));
     // Counted first (the pinned call), released second.
     assert!(src.contains(
-        "let_=cm.track_tokens_ahead(jid,u64::from(tokens),self.session_id.clone(),self.proof_interval.get().copied(),).await;ifletSome(mutheld)=self.take_reservation(){held.release(u64::from(tokens));}"
+        "let_=cm.track_tokens_ahead(jid,u64::from(tokens),self.state_key.clone(),self.proof_interval.get().copied(),).await;ifletSome(mutheld)=self.take_reservation(){held.release(u64::from(tokens));}"
     ));
     // One token per frame, asked for before the frame is built, in both
     // producers; a refusal stops the engine.
@@ -262,9 +262,9 @@ fn the_one_store_in_the_producers_is_the_deposit_stop_and_the_count_call_is_unch
 #[test]
 fn the_version_lists_the_feature() {
     assert!(fabstir_llm_node::version::FEATURES.contains(&"deposit-guard"));
-    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.76.0");
+    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.77.0");
     assert_eq!(
         fabstir_llm_node::version::VERSION,
-        "v8.76.0-host-access-rule-2026-12-10"
+        "v8.77.0-session-state-owned-2026-12-10"
     );
 }

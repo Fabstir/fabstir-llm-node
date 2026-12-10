@@ -3,16 +3,16 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.76.0-host-access-rule-2026-12-10";
+pub const VERSION: &str = "v8.77.0-session-state-owned-2026-12-10";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.76.0";
+pub const VERSION_NUMBER: &str = "8.77.0";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
 
 /// Minor version number
-pub const VERSION_MINOR: u32 = 76;
+pub const VERSION_MINOR: u32 = 77;
 
 /// Patch version number
 pub const VERSION_PATCH: u32 = 0;
@@ -22,6 +22,12 @@ pub const BUILD_DATE: &str = "2026-12-10";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.77.0 (SI1): a session's state belongs to its owner. The conversation the host holds, its images and
+    // summary, uploaded documents and the conversation backup's buffer and key are kept under a key the node derives
+    // from what it verified (the signed job and the recovered signer; else the connection), never under the
+    // client's session id, which is a label only. uploadVectors/searchVectors need a session on the connection
+    // (SESSION_AUTH_DENIED otherwise); stream_cancel acts on this connection's sessions only.
+    "session-state-owned",
     // v8.76.0 (HA2): the host enforces its own access rule (its NodeRegistry metadata "access"). At a session's
     // first billed turn: a session whose record names another host is refused SESSION_WRONG_HOST (every host); on a
     // private host a session whose depositor is not listed is refused HOST_PRIVATE (card sessions, funded by a
@@ -929,6 +935,8 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.77.0 - a session's state belongs to its owner (Dec 2026); no change for sdk-core clients
+    "v8.77.0: BEHAVIOUR: a session's host-held state (conversation, images, summary, uploaded document vectors, the conversation backup's buffer and recovery key) is kept per job and client key (the signed init's job and its recovered signer), or per connection for a plaintext session or an encrypted one whose jobId is not a number; the wire session_id is a label only and is never read as a job on the encrypted path. uploadVectors and searchVectors on a connection with no session start that passed are refused SESSION_AUTH_DENIED (no shared default-rag-session); stream_cancel stops only this connection's sessions. An init with no session_id takes its job number as its label. The checkpoint backup is published under the job number of the proofs it rides on; image, transcode and LTX rate limits count per job. Feature marker session-state-owned.",
     // v8.76.0 - the host enforces its own access rule (Dec 2026); additive on the wire, two behaviour changes
     "v8.76.0: BEHAVIOUR: at a session's first billed turn the host checks (1) that the session's on-chain record names THIS host, else the turn is refused with the new code SESSION_WRONG_HOST (every host; before, served unpaid), and (2) on a host whose own registry metadata says \"access\": {\"mode\": \"private\", ...}, that the session's depositor is on its list, else HOST_PRIVATE (card sessions funded by a configured vault pass). Both: error frame, then stream_end with tokens_used 0 for a prompt; HTTP 403 on POST /v1/inference; nothing billed; the deposit of a refused session stays locked until the client completes it. DEPOSIT_CHECK_FAILED now also when the host's own registry entry cannot be read for a wallet-paid session (the last good rule is used for up to 10 minutes). No SDK release is needed. Feature marker host-access-rule.",
     // v8.75.1 - follow-up to the deposit guard (Dec 2026); additive, no wire change
@@ -1601,6 +1609,8 @@ mod tests {
         assert!(FEATURES.contains(&"settles-after-reply"));
         // v8.75.0 (DX1)
         assert!(FEATURES.contains(&"deposit-guard"));
+        // v8.77.0 (SI1)
+        assert!(FEATURES.contains(&"session-state-owned"));
         // v8.76.0 (HA2)
         assert!(FEATURES.contains(&"host-access-rule"));
         // v8.72.0
@@ -1866,14 +1876,14 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.76.0"));
+        assert!(version.contains("8.77.0"));
         assert!(version.contains("2026-12-10"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.76.0-host-access-rule-2026-12-10");
-        assert_eq!(VERSION_NUMBER, "8.76.0");
+        assert_eq!(VERSION, "v8.77.0-session-state-owned-2026-12-10");
+        assert_eq!(VERSION_NUMBER, "8.77.0");
         assert_eq!(BUILD_DATE, "2026-12-10");
     }
 

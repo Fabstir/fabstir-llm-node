@@ -235,12 +235,20 @@ fn the_media_marker_survives_qwen4_cleaning() {
 
 // ---- through the real server ----
 
-async fn stored_messages(server: &ApiServer, session_id: &str) -> usize {
+/// SI1: the store is keyed by a key the node derives (the job and the client,
+/// or the connection), never by the wire label, so the messages held for a
+/// JOB are counted over every key of it. An entry for the job must exist (the
+/// init made it), so the count is never of nothing.
+async fn stored_messages(server: &ApiServer, job: u64) -> usize {
     let store = server.session_store().read().await;
-    store
-        .get_session(session_id)
+    let of_job: Vec<_> = store
+        .get_all_sessions()
         .await
-        .map_or(0, |s| s.get_all_messages().len())
+        .into_iter()
+        .filter(|s| fabstir_llm_node::api::session_scope::job_of_key(&s.id) == Some(job))
+        .collect();
+    assert!(!of_job.is_empty(), "the init stored no entry for job {job}");
+    of_job.iter().map(|s| s.get_all_messages().len()).sum()
 }
 
 /// The refusal pair for `id`, its message the fixed text.
@@ -282,7 +290,7 @@ async fn a_tools_refusal_bills_nothing_and_reaches_no_model() {
         plaintext_prompt(&mut ws, 5301, &id, &conversation).await;
         expect_tools_refusal(&mut ws, &id).await;
         assert_eq!(server.tracked_tokens_for_test(5301).await, 0, "{name}");
-        assert_eq!(stored_messages(&server, "s-5301").await, 0, "{name}");
+        assert_eq!(stored_messages(&server, 5301).await, 0, "{name}");
     }
     plaintext_prompt(&mut ws, 5301, "p-plain", &without_tools()).await;
     expect_not_refused(&mut ws, "p-plain").await;
@@ -299,7 +307,7 @@ async fn a_tools_refusal_bills_nothing_and_reaches_no_model() {
         send_encrypted(&mut ws, &key, 5302, &id, json!({"prompt": conversation})).await;
         expect_tools_refusal(&mut ws, &id).await;
         assert_eq!(server.tracked_tokens_for_test(5302).await, 0, "{name}");
-        assert_eq!(stored_messages(&server, "s-5302").await, 0, "{name}");
+        assert_eq!(stored_messages(&server, 5302).await, 0, "{name}");
     }
     send_encrypted(
         &mut ws,

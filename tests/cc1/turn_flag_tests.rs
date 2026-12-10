@@ -98,6 +98,7 @@ fn the_first_count_of_a_job_uses_the_interval_read_before_the_first_frame() {
         "ifletSome(interval)=cm.proof_interval_ahead(jid).await{let_=self.proof_interval.set(interval);}"
     ));
     assert!(producers.contains(
-        "cm.track_tokens_ahead(jid,u64::from(tokens),self.session_id.clone(),self.proof_interval.get().copied(),)"
+        // SI1 (SI-D5): the tracker is handed the caller's state key
+        "cm.track_tokens_ahead(jid,u64::from(tokens),self.state_key.clone(),self.proof_interval.get().copied(),)"
     ));
 }

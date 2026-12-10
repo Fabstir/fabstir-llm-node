@@ -217,11 +217,11 @@ async fn server_with_session(stored: &[Message]) -> ApiServer {
     let server = ApiServer::new_for_test();
     let mut store = server.session_store().write().await;
     store
-        .create_session_with_id("77".to_string(), Default::default())
+        .create_session_with_id(k77().as_str().to_string(), Default::default())
         .await
         .unwrap();
     for m in stored {
-        store.update_session("77", m.clone()).await.unwrap();
+        store.update_session(k77().as_str(), m.clone()).await.unwrap();
     }
     drop(store);
     server
@@ -236,6 +236,7 @@ async fn a_whole_conversation_is_taken_alone_and_not_stored() {
         .session_turn_inputs(
             "conn-1",
             Some("77"),
+            Some(&k77()),
             None,
             Some(&[9u8; 32]),
             true,
@@ -280,6 +281,7 @@ async fn a_ui_transcript_on_a_session_still_gets_its_stored_history() {
         .session_turn_inputs(
             "conn-1",
             Some("77"),
+            Some(&k77()),
             None,
             Some(&[9u8; 32]),
             true,
@@ -348,6 +350,7 @@ async fn on_a_non_chatml_model_the_session_keeps_its_stored_history() {
         .session_turn_inputs(
             "conn-1",
             Some("77"),
+            Some(&k77()),
             None,
             Some(&[9u8; 32]),
             true,
@@ -499,4 +502,9 @@ fn every_client_seed_is_repeatable_and_none_becomes_random() {
     }
     assert_ne!(sampler_seed(Some(1 << 32)), sampler_seed(Some(0)));
     assert_ne!(sampler_seed(Some((1 << 32) + 1)), sampler_seed(Some(1)));
+}
+
+/// SI1: the state key of the session labelled `"77"` (job 77).
+fn k77() -> fabstir_llm_node::api::session_scope::StateKey {
+    fabstir_llm_node::api::session_scope::StateKey::for_test(Some(77), "conn-1")
 }

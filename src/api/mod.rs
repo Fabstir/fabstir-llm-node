@@ -21,6 +21,7 @@ pub mod search;
 pub mod server;
 pub mod session_context_release;
 pub mod session_history_release;
+pub mod session_scope;
 pub mod session_settled;
 pub mod session_auth;
 pub mod streaming;

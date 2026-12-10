@@ -1045,9 +1045,10 @@ pub async fn handle_encrypted_transcode_for(
         .map(|v| v as u32);
 
     // Step 2: Rate limit check
+    // SI1 (SI-D8): counted per job, else per label
     if !server
         .transcoding_rate_limiter()
-        .check_rate_limit(session_id)
+        .check_rate_limit(&crate::api::session_scope::limiter_key(job_id, session_id))
     {
         warn!("Transcoding rate limit exceeded for session {}", session_id);
         return (
@@ -1254,7 +1255,9 @@ pub async fn handle_encrypted_transcode_for(
             }
 
             // Record rate limit
-            server.transcoding_rate_limiter().record_request(session_id);
+            server
+                .transcoding_rate_limiter()
+                .record_request(&crate::api::session_scope::limiter_key(job_id, session_id));
 
             let poll_interval_ms: u64 = std::env::var("TRANSCODE_POLL_INTERVAL_MS")
                 .ok()

@@ -88,7 +88,7 @@ pub async fn load_vectors_async(
     encryption_key: Option<Vec<u8>>,
 ) {
     info!(
-        session_id = %session_id,
+        session = %crate::api::session_scope::log_label(&session_id),
         manifest_path = %vdb_info.manifest_path,
         user_address = %vdb_info.user_address,
         "🚀 Starting async vector loading task"
@@ -113,7 +113,7 @@ pub async fn load_vectors_async(
         // Timeout occurred
         Err(_) => {
             error!(
-                session_id = %session_id,
+                session = %crate::api::session_scope::log_label(&session_id),
                 timeout_sec = VECTOR_LOADING_TIMEOUT.as_secs(),
                 "❌ Vector loading timed out after {} seconds",
                 VECTOR_LOADING_TIMEOUT.as_secs()
@@ -136,7 +136,7 @@ pub async fn load_vectors_async(
             .await
             {
                 warn!(
-                    session_id = %session_id,
+                    session = %crate::api::session_scope::log_label(&session_id),
                     error = %e,
                     "Failed to send timeout error message to client"
                 );
@@ -151,7 +151,7 @@ pub async fn load_vectors_async(
             .await
             {
                 error!(
-                    session_id = %session_id,
+                    session = %crate::api::session_scope::log_label(&session_id),
                     error = %e,
                     "Failed to update session status after timeout"
                 );
@@ -168,7 +168,7 @@ pub async fn load_vectors_async(
             match inner_result {
                 Ok(()) => {
                     info!(
-                        session_id = %session_id,
+                        session = %crate::api::session_scope::log_label(&session_id),
                         duration_ms,
                         "✅ Async vector loading completed successfully"
                     );
@@ -183,7 +183,7 @@ pub async fn load_vectors_async(
                     match loading_error.log_level() {
                         tracing::Level::WARN => {
                             warn!(
-                                session_id = %session_id,
+                                session = %crate::api::session_scope::log_label(&session_id),
                                 error = %loading_error,
                                 duration_ms,
                                 "⚠️ Unexpected vector loading error"
@@ -191,7 +191,7 @@ pub async fn load_vectors_async(
                         }
                         tracing::Level::INFO => {
                             info!(
-                                session_id = %session_id,
+                                session = %crate::api::session_scope::log_label(&session_id),
                                 error = %loading_error,
                                 duration_ms,
                                 "Vector loading timed out (expected for large databases)"
@@ -199,7 +199,7 @@ pub async fn load_vectors_async(
                         }
                         _ => {
                             debug!(
-                                session_id = %session_id,
+                                session = %crate::api::session_scope::log_label(&session_id),
                                 error = %loading_error,
                                 duration_ms,
                                 "Vector loading failed with known error"
@@ -212,7 +212,7 @@ pub async fn load_vectors_async(
                         send_loading_error(&session_id, &session_store, &loading_error).await
                     {
                         warn!(
-                            session_id = %session_id,
+                            session = %crate::api::session_scope::log_label(&session_id),
                             error = %send_err,
                             "Failed to send error message to client"
                         );
@@ -236,7 +236,7 @@ async fn load_vectors_with_cancellation(
 ) -> Result<()> {
     // Check if already cancelled
     if cancel_token.is_cancelled() {
-        warn!(session_id = %session_id, "⚠️  Vector loading cancelled before starting");
+        warn!(session = %crate::api::session_scope::log_label(&session_id), "⚠️  Vector loading cancelled before starting");
         return Ok(());
     }
 
@@ -303,7 +303,7 @@ async fn load_vectors_with_cancellation(
                 send_loading_progress(&session_id_clone, &session_store_clone, progress_msg).await
             {
                 warn!(
-                    session_id = %session_id_clone,
+                    session = %crate::api::session_scope::log_label(&session_id_clone),
                     error = %e,
                     "Failed to send loading progress message"
                 );
@@ -326,7 +326,7 @@ async fn load_vectors_with_cancellation(
             })?
         }
         _ = cancel_token.cancelled() => {
-            warn!(session_id = %session_id, "⚠️  Vector loading cancelled by disconnect");
+            warn!(session = %crate::api::session_scope::log_label(&session_id), "⚠️  Vector loading cancelled by disconnect");
             update_session_status(
                 &session_id,
                 &session_store,
@@ -348,7 +348,7 @@ async fn load_vectors_with_cancellation(
     };
 
     info!(
-        session_id = %session_id,
+        session = %crate::api::session_scope::log_label(&session_id),
         vector_count,
         dimensions,
         "📦 Vectors loaded, building HNSW index..."
@@ -366,7 +366,7 @@ async fn load_vectors_with_cancellation(
             result.map_err(|e| anyhow::anyhow!("Index building task failed: {}", e))??
         }
         _ = cancel_token.cancelled() => {
-            warn!(session_id = %session_id, "⚠️  Index building cancelled by disconnect");
+            warn!(session = %crate::api::session_scope::log_label(&session_id), "⚠️  Index building cancelled by disconnect");
             update_session_status(
                 &session_id,
                 &session_store,
@@ -380,7 +380,7 @@ async fn load_vectors_with_cancellation(
 
     let index_duration_ms = index_start.elapsed().as_millis() as u64;
     info!(
-        session_id = %session_id,
+        session = %crate::api::session_scope::log_label(&session_id),
         vector_count,
         index_duration_ms,
         "✅ HNSW index built successfully"
@@ -407,7 +407,7 @@ async fn load_vectors_with_cancellation(
                 load_time_ms: total_duration_ms,
             });
         } else {
-            return Err(anyhow::anyhow!("Session not found: {}", session_id));
+            return Err(anyhow::anyhow!("Session not found: {}", crate::api::session_scope::log_label(&session_id)));
         }
     }
 
@@ -431,7 +431,7 @@ async fn update_session_status(
         session.set_vector_loading_status(status);
         Ok(())
     } else {
-        Err(anyhow::anyhow!("Session not found: {}", session_id))
+        Err(anyhow::anyhow!("Session not found: {}", crate::api::session_scope::log_label(&session_id)))
     }
 }
 
@@ -442,7 +442,7 @@ async fn send_loading_progress(
     progress: LoadingProgressMessage,
 ) -> Result<()> {
     debug!(
-        session_id = %session_id,
+        session = %crate::api::session_scope::log_label(&session_id),
         progress = ?progress,
         "Sending loading progress message"
     );
@@ -457,7 +457,8 @@ async fn send_loading_progress(
             // Create WebSocket message
             let ws_message = WebSocketMessage {
                 msg_type: MessageType::VectorLoadingProgress,
-                session_id: Some(session_id.to_string()),
+                // SI1: the job number (every known client's label), never the state key
+                session_id: crate::api::session_scope::job_of_key(session_id).map(|j| j.to_string()),
                 payload: progress_payload,
             };
 
@@ -472,10 +473,10 @@ async fn send_loading_progress(
             tx.send(msg)
                 .map_err(|e| anyhow::anyhow!("Failed to send message: {}", e))?;
         } else {
-            warn!(session_id = %session_id, "No tx channel available for sending progress");
+            warn!(session = %crate::api::session_scope::log_label(&session_id), "No tx channel available for sending progress");
         }
     } else {
-        return Err(anyhow::anyhow!("Session not found: {}", session_id));
+        return Err(anyhow::anyhow!("Session not found: {}", crate::api::session_scope::log_label(&session_id)));
     }
 
     Ok(())

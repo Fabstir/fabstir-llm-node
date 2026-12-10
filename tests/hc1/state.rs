@@ -198,11 +198,14 @@ async fn a_summary_never_covers_more_than_is_stored() {
 
 #[tokio::test]
 async fn settlement_removes_the_summary_with_the_session() {
-    let server = server_with("77", 10).await;
+    // SI1 (SI-D7): settlement finds the entry by its key's job
+    let k77 = fabstir_llm_node::api::session_scope::StateKey::for_test(Some(77), "c");
+    let id = k77.as_str();
+    let server = server_with(id, 10).await;
     {
-        let epoch = epoch(&server, "77").await;
+        let epoch = epoch(&server, id).await;
         let store = server.session_store().read().await;
-        assert!(store.set_history_summary("77", epoch, summary(6)).await);
+        assert!(store.set_history_summary(id, epoch, summary(6)).await);
     }
     // the removal a settlement performs (plan D23 of UKH1): the whole entry
     let removed = server
@@ -212,7 +215,7 @@ async fn settlement_removes_the_summary_with_the_session() {
         .remove_sessions_for_job(77)
         .await;
     assert_eq!(removed, 1);
-    assert_eq!(stored(&server, "77").await, None);
+    assert_eq!(stored(&server, id).await, None);
     assert!(server.shutdown().await);
 }
 

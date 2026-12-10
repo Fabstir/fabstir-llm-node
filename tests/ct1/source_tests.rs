@@ -34,7 +34,8 @@ fn the_encrypted_gate_counts_a_turn_for_inline_work_and_keeps_it_to_the_end_of_t
     // read from `named` (a type-named cancel with no action) instead of `action`.
     let src = squeezed(server());
     let gate = format!(
-        "{DECLARED}ifletSome(jid)=crate::api::session_settled::request_job(job_id,current_session_id.as_deref(),){{"
+        // SI1 (SI-D1): the frame's own job (`frame_job`), never its label
+        "{DECLARED}ifletSome(jid)=frame_job{{"
     );
     let at = src.find(&gate).expect("the encrypted gate, with its guard declared before it");
     let body = &src[at..at + 1400];
@@ -110,5 +111,5 @@ fn the_wait_skips_a_job_confirmed_settled_and_reads_its_bound() {
 #[test]
 fn the_version_lists_the_feature() {
     assert!(fabstir_llm_node::version::FEATURES.contains(&"settles-after-reply"));
-    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.76.0");
+    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.77.0");
 }

@@ -773,11 +773,11 @@ async fn server_with(engine: Arc<LlmEngine>, model_id: &str, stored: &[Message])
     {
         let mut store = server.session_store().write().await;
         store
-            .create_session_with_id("77".to_string(), Default::default())
+            .create_session_with_id(sk("77").as_str().to_string(), Default::default())
             .await
             .unwrap();
         for m in stored {
-            store.update_session("77", m.clone()).await.unwrap();
+            store.update_session(sk("77").as_str(), m.clone()).await.unwrap();
         }
     }
     server
@@ -799,6 +799,7 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
         .session_turn_inputs(
             "conn-1",
             Some("77"),
+            (Some("77")).map(|s| sk(s)).as_ref(),
             None,
             Some(&key),
             true,
@@ -822,6 +823,7 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
         .session_turn_inputs(
             "conn-1",
             Some("77"),
+            (Some("77")).map(|s| sk(s)).as_ref(),
             Some(5),
             Some(&key),
             true,
@@ -835,7 +837,7 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
     {
         let mut store = server.session_store().write().await;
         store
-            .create_session_with_id("78".to_string(), Default::default())
+            .create_session_with_id(sk("78").as_str().to_string(), Default::default())
             .await
             .unwrap();
     }
@@ -843,6 +845,7 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
         .session_turn_inputs(
             "conn-1",
             Some("78"),
+            (Some("78")).map(|s| sk(s)).as_ref(),
             None,
             Some(&key),
             true,
@@ -862,6 +865,7 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
             .session_turn_inputs(
                 "conn-1",
                 Some(sid),
+                (Some(sid)).map(|s| sk(s)).as_ref(),
                 None,
                 key,
                 adapter_free,
@@ -878,7 +882,7 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
     {
         let mut store = server.session_store().write().await;
         store
-            .create_session_with_id("not-a-number".to_string(), Default::default())
+            .create_session_with_id(sk("not-a-number").as_str().to_string(), Default::default())
             .await
             .unwrap();
     }
@@ -886,6 +890,7 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
         .session_turn_inputs(
             "conn-1",
             Some("not-a-number"),
+            (Some("not-a-number")).map(|s| sk(s)).as_ref(),
             None,
             Some(&key),
             true,
@@ -899,6 +904,7 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
         .session_turn_inputs(
             "conn-1",
             Some("unknown"),
+            (Some("unknown")).map(|s| sk(s)).as_ref(),
             Some(1),
             Some(&key),
             true,
@@ -912,7 +918,7 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
         ("Hi", 0, true)
     );
     let (latest, window, o, _stored) = server
-        .session_turn_inputs("conn-1", None, Some(1), Some(&key), true, "", "Hi", &alive)
+        .session_turn_inputs("conn-1", None, None, Some(1), Some(&key), true, "", "Hi", &alive)
         .await;
     assert_eq!(
         (latest.as_str(), window.len(), o.is_none()),
@@ -941,6 +947,7 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
         .session_turn_inputs(
             "conn-1",
             Some("77"),
+            (Some("77")).map(|s| sk(s)).as_ref(),
             None,
             Some(&key),
             true,
@@ -1034,7 +1041,7 @@ async fn t16_a_client_that_went_back_has_its_stored_history_cut_only_with_reuse_
         async move {
             let store = store.read().await;
             store
-                .get_session("77")
+                .get_session(sk("77").as_str())
                 .await
                 .unwrap()
                 .get_all_messages()
@@ -1049,6 +1056,7 @@ async fn t16_a_client_that_went_back_has_its_stored_history_cut_only_with_reuse_
         .session_turn_inputs(
             "conn-1",
             Some("77"),
+            (Some("77")).map(|s| sk(s)).as_ref(),
             None,
             Some(&key),
             true,
@@ -1073,6 +1081,7 @@ async fn t16_a_client_that_went_back_has_its_stored_history_cut_only_with_reuse_
         .session_turn_inputs(
             "conn-1",
             Some("77"),
+            (Some("77")).map(|s| sk(s)).as_ref(),
             None,
             Some(&key),
             true,
@@ -1090,6 +1099,7 @@ async fn t16_a_client_that_went_back_has_its_stored_history_cut_only_with_reuse_
         .session_turn_inputs(
             "conn-1",
             Some("77"),
+            (Some("77")).map(|s| sk(s)).as_ref(),
             None,
             Some(&key),
             true,
@@ -1107,6 +1117,7 @@ async fn t16_a_client_that_went_back_has_its_stored_history_cut_only_with_reuse_
         .session_turn_inputs(
             "conn-1",
             Some("77"),
+            (Some("77")).map(|s| sk(s)).as_ref(),
             None,
             Some(&key),
             true,
@@ -1132,7 +1143,7 @@ async fn t17_with_reuse_off_a_client_that_went_back_has_its_history_cut_too() {
         async move {
             let store = store.read().await;
             store
-                .get_session("77")
+                .get_session(sk("77").as_str())
                 .await
                 .unwrap()
                 .get_all_messages()
@@ -1145,6 +1156,7 @@ async fn t17_with_reuse_off_a_client_that_went_back_has_its_history_cut_too() {
         .session_turn_inputs(
             "conn-1",
             Some("77"),
+            (Some("77")).map(|s| sk(s)).as_ref(),
             None,
             Some(&key),
             true,
@@ -1184,6 +1196,7 @@ async fn t19_every_host_reports_how_much_of_the_chat_the_model_sees() {
         .session_turn(
             "conn-1",
             Some("77"),
+            (Some("77")).map(|s| sk(s)).as_ref(),
             None,
             Some(&key),
             true,
@@ -1196,13 +1209,14 @@ async fn t19_every_host_reports_how_much_of_the_chat_the_model_sees() {
     assert!(turn.windowed && turn.owner.is_none() && turn.store_turn);
     assert_eq!((turn.held, turn.used()), (Some(30), Some(30)));
     assert_eq!(turn.history.len(), 30);
-    assert_eq!(server.session_history_len("77").await, 30);
+    assert_eq!(server.session_history_len(sk("77").as_str()).await, 30);
 
     // a session the host holds nothing for (a restart, a new session)
     let turn = server
         .session_turn(
             "conn-1",
             Some("99"),
+            (Some("99")).map(|s| sk(s)).as_ref(),
             None,
             Some(&key),
             true,
@@ -1213,11 +1227,12 @@ async fn t19_every_host_reports_how_much_of_the_chat_the_model_sees() {
         )
         .await;
     assert_eq!((turn.held, turn.used()), (Some(0), Some(0)));
-    assert_eq!(server.session_history_len("99").await, 0);
+    assert_eq!(server.session_history_len(sk("99").as_str()).await, 0);
     // no session at all: nothing is claimed
     let turn = server
         .session_turn(
             "conn-1",
+            None,
             None,
             None,
             Some(&key),
@@ -1236,6 +1251,7 @@ async fn t19_every_host_reports_how_much_of_the_chat_the_model_sees() {
         .session_turn(
             "conn-1",
             Some("77"),
+            (Some("77")).map(|s| sk(s)).as_ref(),
             None,
             Some(&key),
             true,
@@ -1255,6 +1271,7 @@ async fn t19_every_host_reports_how_much_of_the_chat_the_model_sees() {
         .session_turn(
             "conn-1",
             Some("77"),
+            (Some("77")).map(|s| sk(s)).as_ref(),
             None,
             Some(&key),
             true,
@@ -1265,7 +1282,7 @@ async fn t19_every_host_reports_how_much_of_the_chat_the_model_sees() {
         )
         .await;
     assert_eq!((turn.held, turn.used()), (Some(2), Some(2)));
-    assert_eq!(server.session_history_len("77").await, 2);
+    assert_eq!(server.session_history_len(sk("77").as_str()).await, 2);
 
     // more than fits: the oldest are dropped in one run, and the counts say so
     let long: Vec<Message> = (0..60)
@@ -1280,11 +1297,11 @@ async fn t19_every_host_reports_how_much_of_the_chat_the_model_sees() {
     {
         let mut store = server.session_store().write().await;
         store
-            .create_session_with_id("78".to_string(), Default::default())
+            .create_session_with_id(sk("78").as_str().to_string(), Default::default())
             .await
             .unwrap();
         for m in &long {
-            store.update_session("78", m.clone()).await.unwrap();
+            store.update_session(sk("78").as_str(), m.clone()).await.unwrap();
         }
     }
     let next = format!(
@@ -1295,6 +1312,7 @@ async fn t19_every_host_reports_how_much_of_the_chat_the_model_sees() {
         .session_turn(
             "conn-1",
             Some("78"),
+            (Some("78")).map(|s| sk(s)).as_ref(),
             None,
             Some(&key),
             true,
@@ -1322,6 +1340,7 @@ async fn t19_every_host_reports_how_much_of_the_chat_the_model_sees() {
         .session_turn(
             "conn-1",
             Some("78"),
+            (Some("78")).map(|s| sk(s)).as_ref(),
             None,
             Some(&key),
             true,
@@ -1337,7 +1356,7 @@ async fn t19_every_host_reports_how_much_of_the_chat_the_model_sees() {
         reserved.used().unwrap()
     );
     assert_eq!(
-        server.session_history_len("78").await,
+        server.session_history_len(sk("78").as_str()).await,
         60,
         "nothing is deleted by trimming"
     );
@@ -1353,11 +1372,11 @@ async fn t20_without_an_engine_the_counts_state_the_last_ten_rule() {
     {
         let mut store = server.session_store().write().await;
         store
-            .create_session_with_id("77".to_string(), Default::default())
+            .create_session_with_id(sk("77").as_str().to_string(), Default::default())
             .await
             .unwrap();
         for m in history(30) {
-            store.update_session("77", m).await.unwrap();
+            store.update_session(sk("77").as_str(), m).await.unwrap();
         }
     }
     let transcript = "User: old\n\nAssistant: Answer number 29.\n\nUser: And now?";
@@ -1365,6 +1384,7 @@ async fn t20_without_an_engine_the_counts_state_the_last_ten_rule() {
         .session_turn(
             "conn-1",
             Some("77"),
+            (Some("77")).map(|s| sk(s)).as_ref(),
             None,
             Some(&key),
             true,
@@ -1400,6 +1420,7 @@ async fn t18_an_aside_gets_no_history_no_owner_and_is_not_stored() {
         .session_turn_inputs(
             "conn-1",
             Some("77"),
+            (Some("77")).map(|s| sk(s)).as_ref(),
             None,
             Some(&key),
             true,
@@ -1418,7 +1439,7 @@ async fn t18_an_aside_gets_no_history_no_owner_and_is_not_stored() {
     let kept = {
         let store = server.session_store().read().await;
         store
-            .get_session("77")
+            .get_session(sk("77").as_str())
             .await
             .unwrap()
             .get_all_messages()
@@ -1432,6 +1453,7 @@ async fn t18_an_aside_gets_no_history_no_owner_and_is_not_stored() {
         .session_turn_inputs(
             "conn-1",
             Some("77"),
+            (Some("77")).map(|s| sk(s)).as_ref(),
             None,
             Some(&key),
             true,
@@ -1443,4 +1465,10 @@ async fn t18_an_aside_gets_no_history_no_owner_and_is_not_stored() {
     assert_eq!(latest, "User: And now?");
     assert_eq!(window.len(), 8, "the node keeps its fuller history");
     assert!(owner.is_some() && store_turn);
+}
+
+/// SI1: the state key a session labelled `label` is filed under in these tests
+/// (a number is that job's session; anything else names no job).
+fn sk(label: &str) -> fabstir_llm_node::api::session_scope::StateKey {
+    fabstir_llm_node::api::session_scope::StateKey::for_test(label.parse().ok(), "conn-1")
 }

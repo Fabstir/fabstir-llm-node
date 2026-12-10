@@ -121,11 +121,16 @@ pub async fn handle_encrypted_image_generation(
     decrypted_json: &Value,
     session_key: &[u8; 32],
     session_id: &str,
+    // SI1 (SI-D5): the key of the caller's own state, for the job's tracker.
+    // `session_id` stays a label: frames, logs, the image tracker's label.
+    state_key: Option<&crate::api::session_scope::StateKey>,
     job_id: Option<u64>,
     message_id: Option<&Value>,
 ) -> Value {
+    // SI1 (SI-D8): counted per job, else per label
+    let limiter_key = crate::api::session_scope::limiter_key(job_id, session_id);
     // Step 1: Rate limit check
-    if !server.image_gen_rate_limiter().check_rate_limit(session_id) {
+    if !server.image_gen_rate_limiter().check_rate_limit(&limiter_key) {
         warn!(
             "Image generation rate limit exceeded for session {}",
             session_id
@@ -274,7 +279,7 @@ pub async fn handle_encrypted_image_generation(
     let processing_time_ms = gen_result.processing_time_ms;
     let units = calculate_generation_units(width, height, steps, 1.0);
 
-    server.image_gen_rate_limiter().record_request(session_id);
+    server.image_gen_rate_limiter().record_request(&limiter_key);
 
     if let Some(jid) = job_id {
         server
@@ -288,7 +293,7 @@ pub async fn handle_encrypted_image_generation(
         if let Some(cm) = server.get_checkpoint_manager().await {
             let image_tokens = image_tokens(units);
             if let Err(e) = cm
-                .track_tokens(jid, image_tokens, Some(session_id.to_string()))
+                .track_tokens(jid, image_tokens, state_key.cloned())
                 .await
             {
                 warn!("Image gen token tracking failed for job {}: {}", jid, e);

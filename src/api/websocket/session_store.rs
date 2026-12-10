@@ -274,12 +274,13 @@ impl SessionStore {
         removed
     }
 
-    /// Remove every session whose id names `job_id` (plan D23): the id as a
-    /// number, with or without the SDK's trailing `n`, by the same rule the
-    /// settled gates use (`request_job`). Returns how many went.
+    /// Remove every session whose KEY names `job_id` (plan D23; SI1 SI-D7):
+    /// every state key of that job, whoever owns it, found with
+    /// `session_scope::job_of_key`, never by parsing a wire label. Returns how
+    /// many went.
     pub async fn remove_sessions_for_job(&self, job_id: u64) -> usize {
         self.remove_sessions_where(|id| {
-            crate::api::session_settled::request_job(None, Some(id)) == Some(job_id)
+            crate::api::session_scope::job_of_key(id) == Some(job_id)
         })
         .await
     }
@@ -599,11 +600,25 @@ impl SessionStore {
 mod tests {
     use super::*;
 
+
+    /// SI1 (SI-D7): the store is keyed by state keys. A test id that is a
+    /// number N names a signer's key of job N, `Nn` a connection's key of job
+    /// N; anything else is kept as it is (it names no job).
+    fn k(id: &str) -> String {
+        if let Ok(n) = id.parse::<u64>() {
+            format!("{n}@0x1111111111111111111111111111111111111111")
+        } else if let Some(n) = id.strip_suffix('n').and_then(|n| n.parse::<u64>().ok()) {
+            format!("{n}@conn-n")
+        } else {
+            id.to_string()
+        }
+    }
+
     async fn store_with(ids: &[&str]) -> SessionStore {
         let mut store = SessionStore::new(SessionStoreConfig::default());
         for id in ids {
             store
-                .create_session_with_id(id.to_string(), SessionConfig::default())
+                .create_session_with_id(k(id), SessionConfig::default())
                 .await
                 .unwrap();
         }
@@ -611,13 +626,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_sessions_for_job_takes_the_id_with_and_without_the_trailing_n() {
-        let store = store_with(&["77", "77n", "78", "78n", "7", "770", "chat-77", "n"]).await;
+    async fn remove_sessions_for_job_takes_every_key_of_the_job() {
+        // SI1: every key of job 77 (a signer's, a connection's); a bare number
+        // or a label is not a key and names no job.
+        let mut store = store_with(&["77", "77n", "78", "78n", "7", "770", "chat-77", "n"]).await;
+        store.create_session_with_id("77".into(), SessionConfig::default()).await.unwrap();
         assert_eq!(store.remove_sessions_for_job(77).await, 2);
-        assert!(!store.session_exists("77").await);
-        assert!(!store.session_exists("77n").await);
+        assert!(!store.session_exists(&k("77")).await);
+        assert!(!store.session_exists(&k("77n")).await);
+        assert!(store.session_exists("77").await, "a bare number is a label, not a key");
+        store.remove_session("77").await.unwrap();
         for id in ["78", "78n", "7", "770", "chat-77", "n"] {
-            assert!(store.session_exists(id).await, "{id} must stay");
+            assert!(store.session_exists(&k(id)).await, "{id} must stay");
         }
         assert_eq!(store.async_session_count().await, 6);
         // nothing left for that job
@@ -628,8 +648,8 @@ mod tests {
     #[tokio::test]
     async fn removing_a_session_cancels_its_background_work() {
         let store = store_with(&["77", "78"]).await;
-        let gone = store.get_session("77").await.unwrap().cancel_token.clone();
-        let kept = store.get_session("78").await.unwrap().cancel_token.clone();
+        let gone = store.get_session(&k("77")).await.unwrap().cancel_token.clone();
+        let kept = store.get_session(&k("78")).await.unwrap().cancel_token.clone();
         assert!(!gone.is_cancelled());
         assert_eq!(store.remove_sessions_for_job(77).await, 1);
         assert!(

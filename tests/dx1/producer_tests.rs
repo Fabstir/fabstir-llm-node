@@ -330,7 +330,8 @@ async fn the_nodes_own_billing_stops_its_own_turns_engine_and_grants_without_a_l
     let flag = Arc::new(AtomicBool::new(false));
     let billing = JobBilling {
         job_id: Some(4242),
-        session_id: Some("s".into()),
+        label: Some("s".into()),
+        state_key: None,
         checkpoint_manager: None,
         token_tracker: Arc::new(fabstir_llm_node::api::token_tracker::TokenTracker::new()),
         proof_interval: Default::default(),

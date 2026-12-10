@@ -394,7 +394,7 @@ async fn text_only_turns_store_as_today() {
     {
         let mut store = server.session_store().write().await;
         store
-            .create_session_with_id("s-1".into(), Default::default())
+            .create_session_with_id(k1().as_str().into(), Default::default())
             .await
             .unwrap();
     }
@@ -403,6 +403,7 @@ async fn text_only_turns_store_as_today() {
         .session_turn_planned(
             "c",
             Some("s-1"),
+            Some(&k1()),
             None,
             None,
             true,
@@ -420,6 +421,7 @@ async fn text_only_turns_store_as_today() {
         .session_turn_native(
             "c",
             Some("s-1"),
+            Some(&k1()),
             None,
             None,
             true,
@@ -459,4 +461,10 @@ async fn ws_send(ws: &mut Ws, v: serde_json::Value) {
     ws.send(tokio_tungstenite::tungstenite::Message::Text(v.to_string()))
         .await
         .unwrap();
+}
+
+/// SI1: the state key the turn functions are handed (the store is keyed by it;
+/// `"s-1"` stays the wire label).
+fn k1() -> fabstir_llm_node::api::session_scope::StateKey {
+    fabstir_llm_node::api::session_scope::StateKey::for_test(Some(1), "s-1")
 }

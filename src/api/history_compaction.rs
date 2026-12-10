@@ -474,7 +474,9 @@ pub struct SummaryJob {
 /// [`crate::api::server::ApiServer::write_history_summary`] is handed.
 #[derive(Debug, Clone)]
 pub struct PendingSummary {
-    pub session_id: String,
+    /// SI1 (SI-D3): the key of the state the summary is written into, never
+    /// a wire label.
+    pub state_key: crate::api::session_scope::StateKey,
     /// The session's history epoch when the turn read it.
     pub epoch: u64,
     /// The good summary the session held then, kept if this one fails.

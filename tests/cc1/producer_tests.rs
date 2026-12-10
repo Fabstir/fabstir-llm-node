@@ -632,7 +632,8 @@ async fn the_nodes_own_billing_counts_a_written_frame_with_the_plain_tracker() {
     let tracker = Arc::new(TokenTracker::new());
     let billing = JobBilling {
         job_id: Some(4242),
-        session_id: Some("s".into()),
+        label: Some("s".into()),
+        state_key: None,
         checkpoint_manager: None,
         token_tracker: tracker.clone(),
         proof_interval: Default::default(),
@@ -653,7 +654,8 @@ async fn the_nodes_own_billing_counts_a_written_frame_with_the_plain_tracker() {
     assert_eq!(billing.job(), Some(4242));
     let nobody = JobBilling {
         job_id: None,
-        session_id: None,
+        label: None,
+        state_key: None,
         checkpoint_manager: None,
         token_tracker: tracker.clone(),
         proof_interval: Default::default(),

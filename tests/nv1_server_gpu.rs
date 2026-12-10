@@ -304,7 +304,7 @@ async fn stored(server: &ApiServer, job: u64, want: usize) -> Vec<(String, Strin
             .session_store()
             .read()
             .await
-            .get_session(&format!("s-{job}"))
+            .get_session(key_of_job(server, job).await.as_str())
             .await;
         if let Some(s) = session {
             let msgs = s.get_all_messages();
@@ -662,6 +662,7 @@ async fn failed_regenerate(rig: &Rig, job: u64, key: &[u8; 32]) {
         .session_turn_native(
             "conn-x",
             Some(&format!("s-{job}")),
+            Some(&key_of_job(&rig.server, job).await),
             Some(job),
             Some(key),
             true,
@@ -728,6 +729,7 @@ async fn s09_a_different_message_after_a_failed_regenerate_drops_them() {
         .session_turn_native(
             "conn-x",
             Some(&format!("s-{job}")),
+            Some(&key_of_job(&rig.server, job).await),
             Some(job),
             Some(&key),
             true,
@@ -837,4 +839,19 @@ async fn s11_a_cut_that_removes_every_image_keeps_the_long_form() {
         "nothing is held, so the line is true and stays: {:?}",
         history[2].1
     );
+}
+
+/// SI1: the state key the node derived for job `job`'s socket session (the
+/// job and the signer the init recovered), found in the store.
+async fn key_of_job(server: &ApiServer, job: u64) -> fabstir_llm_node::api::session_scope::StateKey {
+    let store = server.session_store().read().await;
+    let id = store
+        .get_all_sessions()
+        .await
+        .into_iter()
+        .map(|s| s.id.clone())
+        .find(|id| fabstir_llm_node::api::session_scope::job_of_key(id) == Some(job))
+        .unwrap_or_default();
+    let owner = id.split_once('@').map(|(_, o)| o.to_string()).unwrap_or_default();
+    fabstir_llm_node::api::session_scope::StateKey::for_test(Some(job), &owner)
 }

@@ -13,6 +13,12 @@ use fabstir_llm_node::job_processor::Message;
 use serde_json::json;
 
 const SESSION: &str = "s-cc1";
+
+/// SI1: state is filed under a key the node derives; the label `SESSION`
+/// names it on the wire only.
+fn key() -> fabstir_llm_node::api::session_scope::StateKey {
+    fabstir_llm_node::api::session_scope::StateKey::for_test(Some(77), "s-cc1")
+}
 const PLAIN: &str = "Invent a name for a new colour and describe it in one sentence.";
 const ONE_TURN: &str = "<|im_start|>user\nInvent a name for a new colour and describe it in one sentence.<|im_end|>\n<|im_start|>assistant\n";
 const WHOLE: &str = "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nInvent a name for a new colour.<|im_end|>\n<|im_start|>assistant\n";
@@ -37,7 +43,7 @@ async fn server_with_history() -> ApiServer {
     let server = ApiServer::new_for_test();
     let mut store = server.session_store().write().await;
     store
-        .create_session_with_id(SESSION.to_string(), Default::default())
+        .create_session_with_id(key().as_str().to_string(), Default::default())
         .await
         .unwrap();
     for m in [
@@ -46,7 +52,7 @@ async fn server_with_history() -> ApiServer {
         message("user", "And of Italy?"),
         message("assistant", "Rome."),
     ] {
-        store.update_session(SESSION, m).await.unwrap();
+        store.update_session(key().as_str(), m).await.unwrap();
     }
     drop(store);
     server
@@ -55,7 +61,7 @@ async fn server_with_history() -> ApiServer {
 async fn stored(server: &ApiServer) -> usize {
     let store = server.session_store().read().await;
     store
-        .get_session(SESSION)
+        .get_session(key().as_str())
         .await
         .map_or(0, |s| s.get_all_messages().len())
 }
@@ -68,10 +74,13 @@ async fn plan(
     native: bool,
 ) -> TurnInputs {
     let alive = Arc::new(AtomicBool::new(true));
+    // each label its own key (the label SESSION is `key()`'s)
+    let key = session.map(|s| fabstir_llm_node::api::session_scope::StateKey::for_test(Some(77), s));
     server
         .session_turn_marked(
             "conn-1",
             session,
+            key.as_ref(),
             Some(77),
             Some(&[7u8; 32]),
             true,

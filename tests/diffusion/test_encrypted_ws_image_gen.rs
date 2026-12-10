@@ -116,6 +116,7 @@ async fn test_encrypted_image_gen_prompt_safety_rejection() {
         &decrypted_json,
         &session_key,
         "test-session-1",
+        None,
         Some(1),
         None,
     )
@@ -152,6 +153,7 @@ async fn test_encrypted_image_gen_missing_diffusion_client_error() {
         &decrypted_json,
         &session_key,
         "test-session-2",
+        None,
         Some(2),
         None,
     )
@@ -183,8 +185,10 @@ async fn test_encrypted_image_gen_rate_limit_rejection() {
 
     // Exhaust the rate limiter (test constructor allows 10/min)
     let session_id = "rate-limit-test-session";
+    // SI1 (SI-D8): the handler counts a session with a job under its job
+    let limiter_key = fabstir_llm_node::api::session_scope::limiter_key(Some(3), session_id);
     for _ in 0..10 {
-        server.image_gen_rate_limiter().record_request(session_id);
+        server.image_gen_rate_limiter().record_request(&limiter_key);
     }
 
     let result = handle_encrypted_image_generation(
@@ -192,6 +196,7 @@ async fn test_encrypted_image_gen_rate_limit_rejection() {
         &decrypted_json,
         &session_key,
         session_id,
+        None,
         Some(3),
         None,
     )
@@ -225,6 +230,7 @@ async fn test_encrypted_image_gen_empty_prompt_rejected() {
         &decrypted_json,
         &session_key,
         "test-session-empty",
+        None,
         Some(4),
         None,
     )
@@ -259,6 +265,7 @@ async fn test_encrypted_image_gen_invalid_size_returns_validation_error() {
         &decrypted_json,
         &session_key,
         "test-session-bad-size",
+        None,
         Some(5),
         None,
     )
@@ -293,6 +300,7 @@ async fn test_encrypted_image_gen_response_encrypted_format() {
         &decrypted_json,
         &session_key,
         "test-session-format",
+        None,
         Some(6),
         None,
     )
@@ -330,6 +338,7 @@ async fn test_encrypted_image_gen_error_response_is_encrypted() {
         &decrypted_json,
         &session_key,
         "test-session-encrypted-error",
+        None,
         Some(7),
         None,
     )
@@ -372,6 +381,7 @@ async fn test_encrypted_image_gen_message_id_preserved() {
         &decrypted_json,
         &session_key,
         "test-session-msgid",
+        None,
         Some(8),
         Some(&message_id),
     )
@@ -399,6 +409,7 @@ async fn test_encrypted_image_gen_session_id_in_response() {
         &decrypted_json,
         &session_key,
         "session-xyz-789",
+        None,
         Some(9),
         None,
     )

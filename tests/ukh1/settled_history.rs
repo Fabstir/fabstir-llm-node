@@ -60,30 +60,36 @@ async fn leaves(server: &ApiServer, id: &str) -> bool {
 
 #[tokio::test]
 async fn the_server_removes_a_settled_jobs_history_until_shutdown() {
+    // SI1 (SI-D7): entries are found by their KEY's job: two keys of job 77
+    // (a signer's and a connection's), one of job 78, and ids that name no
+    // job (a bare number is not a key, so it names none either).
+    use fabstir_llm_node::api::session_scope::StateKey;
+    let k77 = StateKey::for_test(Some(77), "0x1111111111111111111111111111111111111111");
+    let k77c = StateKey::for_test(Some(77), "conn-a");
+    let k78 = StateKey::for_test(Some(78), "0x1111111111111111111111111111111111111111");
+    let (a, b, c) = (k77.as_str(), k77c.as_str(), k78.as_str());
     let server = ApiServer::new_for_test();
-    for id in ["77", "77n", "78", "chat-abc"] {
+    for id in [a, b, c, "chat-abc", "77"] {
         put(&server, id).await;
     }
     // let both tasks start: the release task has subscribed and the sweeper
-    // has made its first (empty) sweep, so only the notice can remove "77"
+    // has made its first (empty) sweep, so only the notice can remove job 77
     tokio::time::sleep(Duration::from_millis(100)).await;
-    for id in ["77", "77n", "78", "chat-abc"] {
+    for id in [a, b, c, "chat-abc", "77"] {
         assert!(has(&server, id).await, "{id}: nothing is settled yet");
     }
 
     server.settled_sessions().announce(77, reason::COMPLETION);
-    assert!(leaves(&server, "77").await, "gone within a second");
-    assert!(leaves(&server, "77n").await);
-    assert!(
-        has(&server, "78").await,
-        "an unsettled job keeps its history"
-    );
+    assert!(leaves(&server, a).await, "gone within a second");
+    assert!(leaves(&server, b).await);
+    assert!(has(&server, c).await, "an unsettled job keeps its history");
     assert!(has(&server, "chat-abc").await, "an id that names no job");
+    assert!(has(&server, "77").await, "a bare number is a label, not a key");
     let kept = server
         .session_store()
         .read()
         .await
-        .get_session("78")
+        .get_session(c)
         .await
         .unwrap();
     assert_eq!(kept.conversation_history().len(), 1);
@@ -95,7 +101,7 @@ async fn the_server_removes_a_settled_jobs_history_until_shutdown() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     settled.announce(78, reason::COMPLETION);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(store.read().await.session_exists("78").await);
+    assert!(store.read().await.session_exists(c).await);
 }
 
 async fn engine(reuse: bool) -> Arc<LlmEngine> {

@@ -2544,6 +2544,17 @@ ws://localhost:8080/v1/ws
 
 This endpoint is integrated with the main HTTP server and supports streaming inference with proof generation.
 
+### Who owns a session's state (v8.77.0+, feature `session-state-owned`)
+
+A host keeps a session's state in memory: the conversation it holds for the model, its images and summary, the document vectors uploaded for it, and the buffer and recovery key of its conversation backup. From v8.77.0 that state belongs to the party that opened the session, as the host verified it:
+
+- **An encrypted session**: the job number in the signed init payload and the client address recovered from the init's signature. The same client key opening the same job again (a reconnect, a second tab, another device) finds the same state; any other key on the same job gets state of its own, starting empty.
+- **A plaintext session, or an encrypted one whose `jobId` is not a number**: the connection. Its state is private to that connection and goes when the connection closes or a later session start on it replaces it.
+
+The `session_id` a client sends is a label: it is echoed in frames and says which of this connection's sessions a frame is for. It never selects state, and on the encrypted path it is never read as a job number. A session start that sends no `session_id` takes its job number as its label (echoed in the ack, where `"unknown"` was echoed before). The ack's `history_messages_held` counts the caller's own state. Clients that use the job number as `session_id`, as sdk-core does, see no change.
+
+Three frames need a session on the connection: `uploadVectors` and `searchVectors` sent before any session start that passed are refused with `SESSION_AUTH_DENIED` (the frame's `requestId` and `id` echoed; there is no shared store), and `stream_cancel` stops only replies of sessions this connection opened (one naming a session this connection did not open acts on the connection's current session; with no session on the connection it is ignored). Settling a job removes the state of every party on that job. The conversation backup is published under the job number of the proofs it rides on (`GET /v1/checkpoints/{jobId}`), and the image, transcode and LTX rate limits count per job.
+
 ### End-to-End Encryption (Recommended)
 
 **Status**: Production Ready (January 2025)
@@ -3345,6 +3356,7 @@ After cancellation the session is ready for new prompts — the next turn starts
 | `DEPOSIT_BELOW_MINIMUM` | A new session's deposit does not cover its minimum first charge (v8.75.0+); a prompt is followed by `stream_end` with `tokens_used` 0, 402 on REST; nothing billed | Open a session with a larger deposit |
 | `HOST_PRIVATE` | This host is private and its access rule does not admit the session's depositor (v8.76.0+); a prompt is followed by `stream_end` with `tokens_used` 0, 403 on REST; nothing billed; the deposit stays locked until the session is completed | Complete the session; use another host |
 | `SESSION_WRONG_HOST` | The session's on-chain record names another host (v8.76.0+); a prompt is followed by `stream_end` with `tokens_used` 0, 403 on REST; nothing billed | Connect to the host the session was opened for |
+| `SESSION_AUTH_DENIED` | A session start was refused (vault-paid sessions, FC1.6); or (v8.77.0+) `uploadVectors` or `searchVectors` arrived on a connection with no session start that passed (`requestId` and `id` echoed) | Start a session on this connection first |
 
 ---
 

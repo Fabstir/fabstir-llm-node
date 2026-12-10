@@ -105,9 +105,19 @@ fn recovery_keypair() -> ([u8; 32], String) {
 pub(super) async fn keyed(publisher: &CheckpointPublisher, session_id: &str) -> [u8; 32] {
     let (user_priv, user_pub) = recovery_keypair();
     publisher
-        .set_recovery_public_key(session_id, user_pub)
+        .set_recovery_public_key(&k(session_id), user_pub)
         .await;
     user_priv
+}
+
+/// SI1 (SI-D6): the owner's state is kept by a state key; the backup's public
+/// name is the job it rides on. These tests name a session by its job number
+/// (as every client does) and give it one owner.
+pub(super) fn k(job: &str) -> fabstir_llm_node::api::session_scope::StateKey {
+    fabstir_llm_node::api::session_scope::StateKey::for_test(
+        Some(job.parse().expect("a job number")),
+        "0x1111111111111111111111111111111111111111",
+    )
 }
 
 /// Decrypt an uploaded delta the way the SDK does, returning the delta JSON.
@@ -142,23 +152,23 @@ async fn np1_1_no_key_uploads_nothing_and_returns_an_empty_cid() {
     let prompt = "my secret plaintext prompt";
     publisher
         .buffer_message(
-            "s-nokey",
+            &k("9101"),
             CheckpointMessage::new_user(prompt.to_string(), 1),
         )
         .await;
     publisher
         .buffer_message(
-            "s-nokey",
+            &k("9101"),
             CheckpointMessage::new_assistant("a secret reply".to_string(), 2, false),
         )
         .await;
     publisher
-        .update_streaming_response("s-nokey", "partial secret")
+        .update_streaming_response(&k("9101"), "partial secret")
         .await;
 
     // Ok is what lets the caller go on to submit the proof.
     let cid = publisher
-        .publish_checkpoint("s-nokey", [7u8; 32], 0, 1000, &host_key(), &s5)
+        .publish_checkpoint(&k("9101"), 9101, [7u8; 32], 0, 1000, &host_key(), &s5)
         .await
         .expect("no key must not block the proof");
 
@@ -168,7 +178,7 @@ async fn np1_1_no_key_uploads_nothing_and_returns_an_empty_cid() {
         "nothing may be uploaded: {:?}",
         s5.puts().iter().map(|p| &p.0).collect::<Vec<_>>()
     );
-    let state = publisher.get_session_state("s-nokey").await;
+    let state = publisher.get_session_state(&k("9101")).await;
     assert!(
         state.map_or(true, |s| s.message_buffer.is_empty()),
         "nothing buffered without a key"
@@ -181,13 +191,13 @@ async fn np1_1_with_key_the_delta_is_encrypted_and_no_plaintext_is_uploaded() {
     let publisher = CheckpointPublisher::new("0xhost".to_string());
     let (user_priv, user_pub) = recovery_keypair();
     let prompt = "what is the launch codeword zebra-42";
-    publisher.set_recovery_public_key("s-key", user_pub).await;
+    publisher.set_recovery_public_key(&k("9102"), user_pub).await;
     publisher
-        .buffer_message("s-key", CheckpointMessage::new_user(prompt.to_string(), 1))
+        .buffer_message(&k("9102"), CheckpointMessage::new_user(prompt.to_string(), 1))
         .await;
 
     let cid = publisher
-        .publish_checkpoint("s-key", [8u8; 32], 0, 500, &host_key(), &s5)
+        .publish_checkpoint(&k("9102"), 9102, [8u8; 32], 0, 500, &host_key(), &s5)
         .await
         .unwrap();
 
@@ -216,19 +226,19 @@ async fn np1_1_a_key_set_mid_session_covers_only_later_messages() {
     let early = "early message before any key";
     let late = "late message after the key";
     publisher
-        .buffer_message("s-mid", CheckpointMessage::new_user(early.to_string(), 1))
+        .buffer_message(&k("9103"), CheckpointMessage::new_user(early.to_string(), 1))
         .await;
     // A streamed reply chunk before the key is not kept either.
     publisher
-        .update_streaming_response("s-mid", "early streamed reply")
+        .update_streaming_response(&k("9103"), "early streamed reply")
         .await;
-    publisher.set_recovery_public_key("s-mid", user_pub).await;
+    publisher.set_recovery_public_key(&k("9103"), user_pub).await;
     publisher
-        .buffer_message("s-mid", CheckpointMessage::new_user(late.to_string(), 2))
+        .buffer_message(&k("9103"), CheckpointMessage::new_user(late.to_string(), 2))
         .await;
 
     publisher
-        .publish_checkpoint("s-mid", [9u8; 32], 0, 500, &host_key(), &s5)
+        .publish_checkpoint(&k("9103"), 9103, [9u8; 32], 0, 500, &host_key(), &s5)
         .await
         .unwrap();
 

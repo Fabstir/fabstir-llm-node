@@ -38,13 +38,13 @@ fn a_tool_turn_writes_nothing_to_the_checkpoint_record() {
     // CC1: the counting itself lives in `turn_producer` now, behind one
     // interface for both paths; the handler hands it the job's billing.
     let squeezed_handler = squeezed(handler);
-    assert!(squeezed_handler.contains("letbilling=crate::api::turn_producer::JobBilling{job_id,session_id,checkpoint_manager,token_tracker:self.token_tracker.clone(),proof_interval:Default::default(),cancel_flag:billing_flag,reservation:Default::default(),};"));
+    assert!(squeezed_handler.contains("letbilling=crate::api::turn_producer::JobBilling{job_id,label:None,state_key,checkpoint_manager,token_tracker:self.token_tracker.clone(),proof_interval:Default::default(),cancel_flag:billing_flag,reservation:Default::default(),};"));
     assert!(squeezed_handler.contains("tokio::spawn(crate::api::turn_producer::run_tool_producer("));
     let producers = include_str!("../../src/api/turn_producer.rs");
     assert!(producers.contains("cm.append_response(jid, text).await;"));
     // 8.72.0: the count takes the proofInterval read before the first frame.
     assert!(squeezed(producers).contains(
-        "cm.track_tokens_ahead(jid,u64::from(tokens),self.session_id.clone(),self.proof_interval.get().copied(),)"
+        "cm.track_tokens_ahead(jid,u64::from(tokens),self.state_key.clone(),self.proof_interval.get().copied(),)"
     ));
     assert!(producers.contains("cm.finalize_response_hash(jid).await;"));
     // The tool path's producer records no assistant message; the prompt path's does.

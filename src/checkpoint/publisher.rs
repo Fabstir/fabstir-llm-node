@@ -19,6 +19,7 @@ use crate::checkpoint::{
     encrypt_checkpoint_delta, sign_checkpoint_data, CheckpointDelta, CheckpointEntry,
     CheckpointIndex, CheckpointMessage,
 };
+use crate::api::session_scope::StateKey;
 use crate::storage::S5Storage;
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
@@ -159,12 +160,30 @@ impl Default for SessionCheckpointState {
 }
 
 /// Publisher for checkpoint data to S5 storage
+///
+/// SI1 (SI-D6): what belongs to the OWNER of a conversation (the backup key,
+/// the buffered messages, the partial reply) is kept per [`StateKey`], so only
+/// the owner's own init can set or change the owner's backup key; what belongs
+/// to the PUBLIC NAME of a backup (the checkpoint counter and the index) is
+/// kept per JOB, the job whose proofs the backup rides on, so one job's index
+/// never holds another job's entries.
 pub struct CheckpointPublisher {
     /// Host's Ethereum address (lowercase)
     host_address: String,
 
-    /// Per-session checkpoint state
-    sessions: Arc<RwLock<HashMap<String, SessionCheckpointState>>>,
+    /// Per state key: the owner's backup key, buffer and partial reply.
+    sessions: Arc<RwLock<HashMap<StateKey, SessionCheckpointState>>>,
+
+    /// Per job: the checkpoint counter and the index (`checkpoint_index`,
+    /// `index` and `last_checkpoint_tokens` of the state; nothing else of it
+    /// is used here).
+    jobs: Arc<RwLock<HashMap<u64, SessionCheckpointState>>>,
+
+    /// Per job: how many publishes are in flight, and whether a removal
+    /// (`remove_job`) was asked for meanwhile. Nothing of a job is removed
+    /// while a publish of it runs: the removal waits for the last one to end
+    /// (an index uploaded after a removal would hold only its own entry).
+    in_flight: Arc<std::sync::Mutex<HashMap<u64, (usize, bool)>>>,
 }
 
 impl CheckpointPublisher {
@@ -173,6 +192,8 @@ impl CheckpointPublisher {
         Self {
             host_address: host_address.to_lowercase(),
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            jobs: Arc::new(RwLock::new(HashMap::new())),
+            in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -185,10 +206,10 @@ impl CheckpointPublisher {
     ///
     /// NP1.1: only a session with a recovery key buffers anything. Without a key no delta can
     /// be encrypted, so nothing is kept for one; a key set later buffers from then on.
-    pub async fn buffer_message(&self, session_id: &str, message: CheckpointMessage) {
+    pub async fn buffer_message(&self, state_key: &StateKey, message: CheckpointMessage) {
         let mut sessions = self.sessions.write().await;
         let state = sessions
-            .entry(session_id.to_string())
+            .entry(state_key.clone())
             .or_insert_with(SessionCheckpointState::new);
         if state.has_recovery_key() {
             state.message_buffer.push(message);
@@ -196,16 +217,61 @@ impl CheckpointPublisher {
     }
 
     /// Get current state for a session (for testing)
-    pub async fn get_session_state(&self, session_id: &str) -> Option<SessionCheckpointState> {
+    pub async fn get_session_state(&self, state_key: &StateKey) -> Option<SessionCheckpointState> {
         let sessions = self.sessions.read().await;
-        sessions.get(session_id).cloned()
+        sessions.get(state_key).cloned()
+    }
+
+    /// The public-name state of a job: its checkpoint counter and index.
+    pub async fn get_job_state(&self, job_id: u64) -> Option<SessionCheckpointState> {
+        self.jobs.read().await.get(&job_id).cloned()
     }
 
     /// Clear session state (for cleanup)
-    pub async fn remove_session(&self, session_id: &str) {
+    pub async fn remove_session(&self, state_key: &StateKey) {
         let mut sessions = self.sessions.write().await;
-        sessions.remove(session_id);
+        sessions.remove(state_key);
     }
+
+    /// SI1 (SI-D6): at a job's settlement, the state of EVERY key of that
+    /// job and the job's own index state. Another job's state stays. While a
+    /// publish of the job is in flight the removal waits for it to end.
+    pub async fn remove_job(&self, job_id: u64) {
+        {
+            let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((running, wanted)) = in_flight.get_mut(&job_id) {
+                if *running > 0 {
+                    *wanted = true;
+                    info!("📤 [CHECKPOINT] job {}: removal deferred to the end of its publish", job_id);
+                    return;
+                }
+            }
+            in_flight.remove(&job_id);
+        }
+        self.remove_job_now(job_id).await;
+    }
+
+    async fn remove_job_now(&self, job_id: u64) {
+        self.sessions
+            .write()
+            .await
+            .retain(|key, _| key.job() != Some(job_id));
+        self.jobs.write().await.remove(&job_id);
+    }
+
+    /// A publish of `job_id` begins; it ends when the guard is dropped (also
+    /// when the publish's future is dropped part way).
+    pub fn publish_began(&self, job_id: u64) -> InFlight {
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        in_flight.entry(job_id).or_insert((0, false)).0 += 1;
+        InFlight {
+            job_id,
+            in_flight: self.in_flight.clone(),
+            sessions: self.sessions.clone(),
+            jobs: self.jobs.clone(),
+        }
+    }
+
 
     /// Get number of active sessions
     pub async fn session_count(&self) -> usize {
@@ -215,10 +281,10 @@ impl CheckpointPublisher {
 
     /// Update streaming response buffer with a new chunk
     /// Call this during streaming inference to accumulate partial response
-    pub async fn update_streaming_response(&self, session_id: &str, chunk: &str) {
+    pub async fn update_streaming_response(&self, state_key: &StateKey, chunk: &str) {
         let mut sessions = self.sessions.write().await;
         let state = sessions
-            .entry(session_id.to_string())
+            .entry(state_key.clone())
             .or_insert_with(SessionCheckpointState::new);
         // NP1.1: nothing is kept for a session without a recovery key.
         if state.has_recovery_key() {
@@ -228,36 +294,36 @@ impl CheckpointPublisher {
 
     /// Clear streaming response buffer
     /// Call this when response completes (after tracking full message)
-    pub async fn clear_streaming_response(&self, session_id: &str) {
+    pub async fn clear_streaming_response(&self, state_key: &StateKey) {
         let mut sessions = self.sessions.write().await;
-        if let Some(state) = sessions.get_mut(session_id) {
+        if let Some(state) = sessions.get_mut(state_key) {
             state.clear_streaming_response();
         }
     }
 
     /// Set the recovery public key for a session (enables encrypted checkpoints)
     /// Call this during session init when SDK provides recoveryPublicKey
-    pub async fn set_recovery_public_key(&self, session_id: &str, key: String) {
+    pub async fn set_recovery_public_key(&self, state_key: &StateKey, key: String) {
         let mut sessions = self.sessions.write().await;
         let state = sessions
-            .entry(session_id.to_string())
+            .entry(state_key.clone())
             .or_insert_with(SessionCheckpointState::new);
         state.set_recovery_public_key(Some(key));
     }
 
     /// Get the recovery public key for a session (if set)
-    pub async fn get_recovery_public_key(&self, session_id: &str) -> Option<String> {
+    pub async fn get_recovery_public_key(&self, state_key: &StateKey) -> Option<String> {
         let sessions = self.sessions.read().await;
         sessions
-            .get(session_id)
+            .get(state_key)
             .and_then(|s| s.recovery_public_key.clone())
     }
 
     /// Check if a session has encrypted checkpoints enabled
-    pub async fn has_recovery_key(&self, session_id: &str) -> bool {
+    pub async fn has_recovery_key(&self, state_key: &StateKey) -> bool {
         let sessions = self.sessions.read().await;
         sessions
-            .get(session_id)
+            .get(state_key)
             .map(|s| s.has_recovery_key())
             .unwrap_or(false)
     }
@@ -268,7 +334,10 @@ impl CheckpointPublisher {
     /// If this method returns Err, the caller MUST NOT submit the proof.
     ///
     /// # Arguments
-    /// * `session_id` - Session identifier
+    /// * `state_key` - The owner's state: its backup key, buffer and partial reply
+    /// * `job_id` - The job whose proof this checkpoint rides on (the tracker's
+    ///   job). Its decimal number is the backup's PUBLIC name (the S5 path, the
+    ///   delta's `session_id`, the index), and its counter and index are used.
     /// * `proof_hash` - 32-byte keccak256 hash of proof data
     /// * `start_token` - Token count at start of this checkpoint
     /// * `end_token` - Token count at end of this checkpoint
@@ -282,7 +351,34 @@ impl CheckpointPublisher {
     /// * `Err` - S5 upload failed, caller must NOT submit proof
     pub async fn publish_checkpoint(
         &self,
-        session_id: &str,
+        state_key: &StateKey,
+        job_id: u64,
+        proof_hash: [u8; 32],
+        start_token: u64,
+        end_token: u64,
+        private_key: &[u8; 32],
+        s5_storage: &dyn S5Storage,
+    ) -> Result<String> {
+        // SI1 (SI-D6): no removal of this job while it runs (see `remove_job`)
+        let _in_flight = self.publish_began(job_id);
+        self
+            .publish_checkpoint_in_flight(
+                state_key,
+                job_id,
+                proof_hash,
+                start_token,
+                end_token,
+                private_key,
+                s5_storage,
+            )
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_checkpoint_in_flight(
+        &self,
+        state_key: &StateKey,
+        job_id: u64,
         proof_hash: [u8; 32],
         start_token: u64,
         end_token: u64,
@@ -290,19 +386,26 @@ impl CheckpointPublisher {
         s5_storage: &dyn S5Storage,
     ) -> Result<String> {
         let proof_hash_hex = format!("0x{}", hex::encode(proof_hash));
+        // SI1 (SI-D6): the public name is the tracker's job, in decimal.
+        let public_name = job_id.to_string();
+        let session_id = public_name.as_str();
 
         // Lock is released before S5 uploads to avoid blocking other methods
-        // (e.g. set_recovery_public_key) during slow network I/O.
+        // (e.g. set_recovery_public_key) during slow network I/O. Lock order:
+        // `sessions`, then `jobs`.
         let (delta_bytes, delta_path, checkpoint_index) = {
             let mut sessions = self.sessions.write().await;
             let state = sessions
-                .entry(session_id.to_string())
+                .entry(state_key.clone())
                 .or_insert_with(SessionCheckpointState::new);
+            let mut jobs = self.jobs.write().await;
+            let job_state = jobs.entry(job_id).or_insert_with(SessionCheckpointState::new);
 
             // NP1.1: no recovery key, no delta. Nothing leaves the node in plaintext.
             let Some(recovery_pubkey) = state.recovery_public_key.clone() else {
                 state.clear_buffer();
                 state.last_checkpoint_tokens = end_token;
+                job_state.last_checkpoint_tokens = end_token;
                 info!(
                     "📤 [CHECKPOINT] No recovery key: no delta uploaded for session '{}' (tokens {}-{}); proof proceeds with empty deltaCID",
                     session_id, start_token, end_token
@@ -311,7 +414,7 @@ impl CheckpointPublisher {
             };
 
             let mut messages = state.get_buffered_messages();
-            let checkpoint_index = state.checkpoint_index;
+            let checkpoint_index = job_state.checkpoint_index;
 
             // Phase 4.3: Include streaming response as partial message if checkpoint triggers mid-stream
             if let Some(partial_response) = state.get_streaming_response() {
@@ -382,8 +485,9 @@ impl CheckpointPublisher {
 
             // Update state before uploads (buffer content is captured in delta_bytes)
             state.clear_buffer();
-            state.increment_checkpoint_index();
             state.last_checkpoint_tokens = end_token;
+            job_state.increment_checkpoint_index();
+            job_state.last_checkpoint_tokens = end_token;
 
             (delta_bytes, delta_path, checkpoint_index)
         };
@@ -420,10 +524,10 @@ impl CheckpointPublisher {
 
         // Re-acquire lock briefly to update index with upload results
         let (index_path, index_bytes) = {
-            let mut sessions = self.sessions.write().await;
-            let state = sessions
-                .get_mut(session_id)
-                .expect("session must exist from phase 1");
+            let mut jobs = self.jobs.write().await;
+            // Present from phase 1: a removal of the job waits for this
+            // publish to end (`remove_job`).
+            let state = jobs.entry(job_id).or_insert_with(SessionCheckpointState::new);
 
             let index = state.index.get_or_insert_with(|| {
                 CheckpointIndex::new(session_id.to_string(), self.host_address.clone())
@@ -467,7 +571,9 @@ impl CheckpointPublisher {
     ///
     /// Call this when a session starts to check for existing checkpoint index.
     /// If found, resumes numbering from last checkpoint.
-    pub async fn init_session(&self, session_id: &str, s5_storage: &dyn S5Storage) -> Result<()> {
+    pub async fn init_session(&self, job_id: u64, s5_storage: &dyn S5Storage) -> Result<()> {
+        let public_name = job_id.to_string();
+        let session_id = public_name.as_str();
         let index_path = CheckpointIndex::s5_path(&self.host_address, session_id);
 
         // Try to fetch existing index from S5
@@ -486,9 +592,9 @@ impl CheckpointPublisher {
                         .unwrap_or(0)
                 );
 
-                let mut sessions = self.sessions.write().await;
+                let mut jobs = self.jobs.write().await;
                 let state = SessionCheckpointState::from_index(existing_index);
-                sessions.insert(session_id.to_string(), state);
+                jobs.insert(job_id, state);
             }
             Err(_) => {
                 // No existing index - fresh session
@@ -497,6 +603,57 @@ impl CheckpointPublisher {
         }
 
         Ok(())
+    }
+}
+
+/// One publish of a job in flight (SI1, SI-D6). Dropped at its end: the last
+/// one carries out a removal of the job asked for meanwhile. A claim holds one
+/// from its start (`checkpoint_manager`), a publish one while it runs.
+pub struct InFlight {
+    job_id: u64,
+    in_flight: Arc<std::sync::Mutex<HashMap<u64, (usize, bool)>>>,
+    sessions: Arc<RwLock<HashMap<StateKey, SessionCheckpointState>>>,
+    jobs: Arc<RwLock<HashMap<u64, SessionCheckpointState>>>,
+}
+
+impl std::fmt::Debug for InFlight {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "InFlight(job {})", self.job_id)
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let remove = {
+            let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            match in_flight.get_mut(&self.job_id) {
+                Some((running, wanted)) => {
+                    *running = running.saturating_sub(1);
+                    if *running == 0 {
+                        let wanted = *wanted;
+                        in_flight.remove(&self.job_id);
+                        wanted
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            }
+        };
+        if !remove {
+            return;
+        }
+        let (job_id, sessions, jobs) = (self.job_id, self.sessions.clone(), self.jobs.clone());
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move {
+                    sessions.write().await.retain(|key, _| key.job() != Some(job_id));
+                    jobs.write().await.remove(&job_id);
+                    info!("📤 [CHECKPOINT] job {}: deferred removal done", job_id);
+                });
+            }
+            Err(_) => warn!("📤 [CHECKPOINT] job {}: deferred removal skipped (no runtime)", job_id),
+        }
     }
 }
 
@@ -582,9 +739,14 @@ mod tests {
 
     /// NP1.1: deltas exist only for a session with a recovery key, so every publishing test
     /// gives its session the test key (private key 2) first.
+    /// SI1 (SI-D6): the owner's key of the session named by job number `job`.
+    fn k(job: &str) -> StateKey {
+        StateKey::for_test(Some(job.parse().unwrap()), "0x1111111111111111111111111111111111111111")
+    }
+
     async fn keyed(publisher: &CheckpointPublisher, session_id: &str) {
         publisher
-            .set_recovery_public_key(session_id, TEST_RECOVERY_PUBKEY.to_string())
+            .set_recovery_public_key(&k(session_id), TEST_RECOVERY_PUBKEY.to_string())
             .await;
     }
 
@@ -621,12 +783,12 @@ mod tests {
         let msg1 = CheckpointMessage::new_user("Hello".to_string(), 100);
         let msg2 = CheckpointMessage::new_assistant("Hi".to_string(), 200, false);
 
-        keyed(&publisher, "session-1").await;
+        keyed(&publisher, "8001").await;
 
-        publisher.buffer_message("session-1", msg1).await;
-        publisher.buffer_message("session-1", msg2).await;
+        publisher.buffer_message(&k("8001"), msg1).await;
+        publisher.buffer_message(&k("8001"), msg2).await;
 
-        let state = publisher.get_session_state("session-1").await.unwrap();
+        let state = publisher.get_session_state(&k("8001")).await.unwrap();
         assert_eq!(state.message_buffer.len(), 2);
         assert_eq!(state.message_buffer[0].role, "user");
         assert_eq!(state.message_buffer[1].role, "assistant");
@@ -636,25 +798,25 @@ mod tests {
     async fn test_buffer_message_separate_sessions() {
         let publisher = CheckpointPublisher::new("0xhost".to_string());
 
-        keyed(&publisher, "session-1").await;
+        keyed(&publisher, "8001").await;
 
-        keyed(&publisher, "session-2").await;
+        keyed(&publisher, "8002").await;
 
         publisher
             .buffer_message(
-                "session-1",
+                &k("8001"),
                 CheckpointMessage::new_user("A".to_string(), 100),
             )
             .await;
         publisher
             .buffer_message(
-                "session-2",
+                &k("8002"),
                 CheckpointMessage::new_user("B".to_string(), 200),
             )
             .await;
 
-        let state1 = publisher.get_session_state("session-1").await.unwrap();
-        let state2 = publisher.get_session_state("session-2").await.unwrap();
+        let state1 = publisher.get_session_state(&k("8001")).await.unwrap();
+        let state2 = publisher.get_session_state(&k("8002")).await.unwrap();
 
         assert_eq!(state1.message_buffer.len(), 1);
         assert_eq!(state2.message_buffer.len(), 1);
@@ -675,7 +837,7 @@ mod tests {
     async fn test_session_checkpoint_state_from_index() {
         use crate::checkpoint::CheckpointEntry;
 
-        let mut index = CheckpointIndex::new("session".to_string(), "0xhost".to_string());
+        let mut index = CheckpointIndex::new("8000".to_string(), "0xhost".to_string());
         index.add_checkpoint(CheckpointEntry::with_timestamp(
             0,
             "0x1234".to_string(),
@@ -706,15 +868,15 @@ mod tests {
 
         publisher
             .buffer_message(
-                "session-1",
+                &k("8001"),
                 CheckpointMessage::new_user("A".to_string(), 100),
             )
             .await;
         assert_eq!(publisher.session_count().await, 1);
 
-        publisher.remove_session("session-1").await;
+        publisher.remove_session(&k("8001")).await;
         assert_eq!(publisher.session_count().await, 0);
-        assert!(publisher.get_session_state("session-1").await.is_none());
+        assert!(publisher.get_session_state(&k("8001")).await.is_none());
     }
 
     #[tokio::test]
@@ -723,10 +885,10 @@ mod tests {
         assert_eq!(publisher.session_count().await, 0);
 
         publisher
-            .buffer_message("s1", CheckpointMessage::new_user("A".to_string(), 100))
+            .buffer_message(&k("8101"), CheckpointMessage::new_user("A".to_string(), 100))
             .await;
         publisher
-            .buffer_message("s2", CheckpointMessage::new_user("B".to_string(), 200))
+            .buffer_message(&k("8102"), CheckpointMessage::new_user("B".to_string(), 200))
             .await;
 
         assert_eq!(publisher.session_count().await, 2);
@@ -916,16 +1078,16 @@ mod tests {
         let private_key = generate_test_private_key();
 
         // Buffer some messages
-        keyed(&publisher, "session-1").await;
+        keyed(&publisher, "8001").await;
         publisher
             .buffer_message(
-                "session-1",
+                &k("8001"),
                 CheckpointMessage::new_user("Hello".to_string(), 100),
             )
             .await;
         publisher
             .buffer_message(
-                "session-1",
+                &k("8001"),
                 CheckpointMessage::new_assistant("Hi there!".to_string(), 200, false),
             )
             .await;
@@ -933,7 +1095,7 @@ mod tests {
         // Publish checkpoint
         let proof_hash = [0x12u8; 32];
         let result = publisher
-            .publish_checkpoint("session-1", proof_hash, 0, 1000, &private_key, &mock)
+            .publish_checkpoint(&k("8001"), 8001, proof_hash, 0, 1000, &private_key, &mock)
             .await;
 
         assert!(result.is_ok(), "publish_checkpoint should succeed");
@@ -947,24 +1109,24 @@ mod tests {
         let publisher = CheckpointPublisher::new("0xhost456".to_string());
         let private_key = generate_test_private_key();
 
-        keyed(&publisher, "session-2").await;
+        keyed(&publisher, "8002").await;
 
         publisher
             .buffer_message(
-                "session-2",
+                &k("8002"),
                 CheckpointMessage::new_user("Test message".to_string(), 100),
             )
             .await;
 
         let proof_hash = [0xABu8; 32];
         let result = publisher
-            .publish_checkpoint("session-2", proof_hash, 0, 500, &private_key, &mock)
+            .publish_checkpoint(&k("8002"), 8002, proof_hash, 0, 500, &private_key, &mock)
             .await;
 
         assert!(result.is_ok());
 
         // Verify index was updated with a signature
-        let state = publisher.get_session_state("session-2").await.unwrap();
+        let state = publisher.get_job_state(8002).await.unwrap(); // SI1: the counter and index are the job's
         assert!(state.index.is_some());
         let index = state.index.unwrap();
         assert!(
@@ -984,30 +1146,30 @@ mod tests {
         let publisher = CheckpointPublisher::new("0xhostdelta".to_string());
         let private_key = generate_test_private_key();
 
-        keyed(&publisher, "session-delta").await;
+        keyed(&publisher, "8006").await;
 
         publisher
             .buffer_message(
-                "session-delta",
+                &k("8006"),
                 CheckpointMessage::new_user("Delta test".to_string(), 100),
             )
             .await;
 
         let proof_hash = [0xDEu8; 32];
         let result = publisher
-            .publish_checkpoint("session-delta", proof_hash, 0, 500, &private_key, &mock)
+            .publish_checkpoint(&k("8006"), 8006, proof_hash, 0, 500, &private_key, &mock)
             .await;
 
         assert!(result.is_ok());
 
         // Verify delta was uploaded by checking mock's stored data
-        let delta_path = "home/checkpoints/0xhostdelta/session-delta/delta_0.json";
+        let delta_path = "home/checkpoints/0xhostdelta/8006/delta_0.json";
         let stored = mock.get(delta_path).await;
         assert!(stored.is_ok(), "Delta should be stored at expected path");
 
         let stored_bytes = stored.unwrap();
         let delta = decrypt_delta(&stored_bytes);
-        assert_eq!(delta.session_id, "session-delta");
+        assert_eq!(delta.session_id, "8006");
         assert_eq!(delta.checkpoint_index, 0);
         assert_eq!(delta.messages.len(), 1);
         assert_eq!(delta.messages[0].content, "Delta test");
@@ -1019,24 +1181,24 @@ mod tests {
         let publisher = CheckpointPublisher::new("0xhostindex".to_string());
         let private_key = generate_test_private_key();
 
-        keyed(&publisher, "session-index").await;
+        keyed(&publisher, "8011").await;
 
         publisher
             .buffer_message(
-                "session-index",
+                &k("8011"),
                 CheckpointMessage::new_user("Index test".to_string(), 100),
             )
             .await;
 
         let proof_hash = [0x11u8; 32];
         let result = publisher
-            .publish_checkpoint("session-index", proof_hash, 0, 500, &private_key, &mock)
+            .publish_checkpoint(&k("8011"), 8011, proof_hash, 0, 500, &private_key, &mock)
             .await;
 
         assert!(result.is_ok(), "publish_checkpoint failed: {:?}", result);
 
         // Verify index was uploaded
-        let index_path = "home/checkpoints/0xhostindex/session-index/index.json";
+        let index_path = "home/checkpoints/0xhostindex/8011/index.json";
         let stored = mock.get(index_path).await;
         assert!(
             stored.is_ok(),
@@ -1047,7 +1209,7 @@ mod tests {
 
         let stored_bytes = stored.unwrap();
         let index: CheckpointIndex = serde_json::from_slice(&stored_bytes).unwrap();
-        assert_eq!(index.session_id, "session-index");
+        assert_eq!(index.session_id, "8011");
         assert_eq!(index.host_address, "0xhostindex");
         assert_eq!(index.checkpoints.len(), 1);
         assert_eq!(index.checkpoints[0].index, 0);
@@ -1060,18 +1222,18 @@ mod tests {
         let publisher = CheckpointPublisher::new("0xhostcid".to_string());
         let private_key = generate_test_private_key();
 
-        keyed(&publisher, "session-cid").await;
+        keyed(&publisher, "8004").await;
 
         publisher
             .buffer_message(
-                "session-cid",
+                &k("8004"),
                 CheckpointMessage::new_user("CID test".to_string(), 100),
             )
             .await;
 
         let proof_hash = [0x22u8; 32];
         let result = publisher
-            .publish_checkpoint("session-cid", proof_hash, 0, 500, &private_key, &mock)
+            .publish_checkpoint(&k("8004"), 8004, proof_hash, 0, 500, &private_key, &mock)
             .await;
 
         assert!(result.is_ok());
@@ -1101,7 +1263,7 @@ mod tests {
         );
 
         // CID should be recorded in the index
-        let state = publisher.get_session_state("session-cid").await.unwrap();
+        let state = publisher.get_job_state(8004).await.unwrap(); // SI1: the counter and index are the job's
         let index = state.index.unwrap();
         assert_eq!(index.checkpoints[0].delta_cid, cid);
 
@@ -1122,11 +1284,11 @@ mod tests {
         let publisher = CheckpointPublisher::new("0xhostfail".to_string());
         let private_key = generate_test_private_key();
 
-        keyed(&publisher, "session-fail").await;
+        keyed(&publisher, "8008").await;
 
         publisher
             .buffer_message(
-                "session-fail",
+                &k("8008"),
                 CheckpointMessage::new_user("Fail test".to_string(), 100),
             )
             .await;
@@ -1136,7 +1298,7 @@ mod tests {
 
         let proof_hash = [0x33u8; 32];
         let result = publisher
-            .publish_checkpoint("session-fail", proof_hash, 0, 500, &private_key, &bad_mock)
+            .publish_checkpoint(&k("8008"), 8008, proof_hash, 0, 500, &private_key, &bad_mock)
             .await;
 
         // Should fail and return error
@@ -1155,27 +1317,27 @@ mod tests {
         let publisher = CheckpointPublisher::new("0xhostbuffer".to_string());
         let private_key = generate_test_private_key();
 
-        keyed(&publisher, "session-buffer").await;
+        keyed(&publisher, "8003").await;
 
         publisher
             .buffer_message(
-                "session-buffer",
+                &k("8003"),
                 CheckpointMessage::new_user("Buffer test".to_string(), 100),
             )
             .await;
 
         // Verify buffer has message before publish
-        let state_before = publisher.get_session_state("session-buffer").await.unwrap();
+        let state_before = publisher.get_session_state(&k("8003")).await.unwrap();
         assert_eq!(state_before.buffer_size(), 1);
 
         let proof_hash = [0x44u8; 32];
         let result = publisher
-            .publish_checkpoint("session-buffer", proof_hash, 0, 500, &private_key, &mock)
+            .publish_checkpoint(&k("8003"), 8003, proof_hash, 0, 500, &private_key, &mock)
             .await;
         assert!(result.is_ok());
 
         // Buffer should be cleared after successful publish
-        let state_after = publisher.get_session_state("session-buffer").await.unwrap();
+        let state_after = publisher.get_session_state(&k("8003")).await.unwrap();
         assert_eq!(state_after.buffer_size(), 0, "Buffer should be cleared");
     }
 
@@ -1186,36 +1348,36 @@ mod tests {
         let private_key = generate_test_private_key();
 
         // First checkpoint
-        keyed(&publisher, "session-incr").await;
+        keyed(&publisher, "8010").await;
         publisher
             .buffer_message(
-                "session-incr",
+                &k("8010"),
                 CheckpointMessage::new_user("First".to_string(), 100),
             )
             .await;
 
         let proof_hash1 = [0x55u8; 32];
         let result1 = publisher
-            .publish_checkpoint("session-incr", proof_hash1, 0, 500, &private_key, &mock)
+            .publish_checkpoint(&k("8010"), 8010, proof_hash1, 0, 500, &private_key, &mock)
             .await;
         assert!(result1.is_ok());
 
         // Second checkpoint
         publisher
             .buffer_message(
-                "session-incr",
+                &k("8010"),
                 CheckpointMessage::new_user("Second".to_string(), 600),
             )
             .await;
 
         let proof_hash2 = [0x66u8; 32];
         let result2 = publisher
-            .publish_checkpoint("session-incr", proof_hash2, 500, 1000, &private_key, &mock)
+            .publish_checkpoint(&k("8010"), 8010, proof_hash2, 500, 1000, &private_key, &mock)
             .await;
         assert!(result2.is_ok());
 
         // Verify checkpoint index was incremented
-        let state = publisher.get_session_state("session-incr").await.unwrap();
+        let state = publisher.get_job_state(8010).await.unwrap(); // SI1: the counter and index are the job's
         assert_eq!(
             state.checkpoint_index, 2,
             "Checkpoint index should be 2 after two checkpoints"
@@ -1234,11 +1396,11 @@ mod tests {
         let publisher = CheckpointPublisher::new("0xhostproof".to_string());
         let private_key = generate_test_private_key();
 
-        keyed(&publisher, "session-proof").await;
+        keyed(&publisher, "8017").await;
 
         publisher
             .buffer_message(
-                "session-proof",
+                &k("8017"),
                 CheckpointMessage::new_user("Proof test".to_string(), 100),
             )
             .await;
@@ -1250,12 +1412,12 @@ mod tests {
         ];
 
         let result = publisher
-            .publish_checkpoint("session-proof", proof_hash, 0, 500, &private_key, &mock)
+            .publish_checkpoint(&k("8017"), 8017, proof_hash, 0, 500, &private_key, &mock)
             .await;
         assert!(result.is_ok());
 
         // Verify proof hash is in delta
-        let delta_path = "home/checkpoints/0xhostproof/session-proof/delta_0.json";
+        let delta_path = "home/checkpoints/0xhostproof/8017/delta_0.json";
         let stored = mock.get(delta_path).await.unwrap();
         let delta = decrypt_delta(&stored);
 
@@ -1272,7 +1434,7 @@ mod tests {
 
         // Pre-populate S5 with an existing index
         let mut existing_index =
-            CheckpointIndex::new("session-resume".to_string(), "0xhostresume".to_string());
+            CheckpointIndex::new("8019".to_string(), "0xhostresume".to_string());
         existing_index.add_checkpoint(CheckpointEntry::with_timestamp(
             0,
             "0xproof1".to_string(),
@@ -1283,17 +1445,17 @@ mod tests {
         ));
         existing_index.host_signature = "0xsig".to_string();
 
-        let index_path = "home/checkpoints/0xhostresume/session-resume/index.json";
+        let index_path = "home/checkpoints/0xhostresume/8019/index.json";
         let index_bytes = serde_json::to_vec(&existing_index).unwrap();
         mock.put(index_path, index_bytes).await.unwrap();
 
         // Initialize session - should fetch existing index
-        let result = publisher.init_session("session-resume", &mock).await;
+        let result = publisher.init_session(8019, &mock).await;
         assert!(result.is_ok(), "init_session should succeed");
 
         // Verify state was loaded from index
         let state = publisher
-            .get_session_state("session-resume")
+            .get_job_state(8019) // SI1: the counter and index are the job's
             .await
             .expect("Session state should exist");
         assert!(state.index.is_some(), "Index should be loaded");
@@ -1309,7 +1471,7 @@ mod tests {
 
         // Pre-populate S5 with an index that has 2 checkpoints
         let mut existing_index =
-            CheckpointIndex::new("session-cont".to_string(), "0xhostcont".to_string());
+            CheckpointIndex::new("8005".to_string(), "0xhostcont".to_string());
         existing_index.add_checkpoint(CheckpointEntry::with_timestamp(
             0,
             "0xproof0".to_string(),
@@ -1328,15 +1490,15 @@ mod tests {
         ));
         existing_index.host_signature = "0xsig".to_string();
 
-        let index_path = "home/checkpoints/0xhostcont/session-cont/index.json";
+        let index_path = "home/checkpoints/0xhostcont/8005/index.json";
         let index_bytes = serde_json::to_vec(&existing_index).unwrap();
         mock.put(index_path, index_bytes).await.unwrap();
 
         // Initialize session
-        publisher.init_session("session-cont", &mock).await.unwrap();
+        publisher.init_session(8005, &mock).await.unwrap();
 
         // Verify checkpoint index continues from last
-        let state = publisher.get_session_state("session-cont").await.unwrap();
+        let state = publisher.get_job_state(8005).await.unwrap(); // SI1: the counter and index are the job's
         assert_eq!(
             state.checkpoint_index, 2,
             "Checkpoint index should continue from 2 (after 0, 1)"
@@ -1354,7 +1516,7 @@ mod tests {
 
         // Don't pre-populate S5 - this is a new session
         // Initialize session - should start fresh
-        let result = publisher.init_session("session-new", &mock).await;
+        let result = publisher.init_session(8014, &mock).await;
         assert!(
             result.is_ok(),
             "init_session should succeed for new session"
@@ -1366,12 +1528,12 @@ mod tests {
         // Now buffer a message to create the session
         publisher
             .buffer_message(
-                "session-new",
+                &k("8014"),
                 CheckpointMessage::new_user("First message".to_string(), 100),
             )
             .await;
 
-        let state = publisher.get_session_state("session-new").await.unwrap();
+        let state = publisher.get_session_state(&k("8014")).await.unwrap();
         assert_eq!(
             state.checkpoint_index, 0,
             "New session should start at index 0"
@@ -1392,7 +1554,7 @@ mod tests {
         let publisher = CheckpointPublisher::new("0xhostmissing".to_string());
 
         // Don't pre-populate S5 - simulate missing index
-        let result = publisher.init_session("session-missing", &mock).await;
+        let result = publisher.init_session(8013, &mock).await;
 
         // Should succeed (not error) when index is missing
         assert!(
@@ -1400,8 +1562,8 @@ mod tests {
             "init_session should succeed even with missing index"
         );
 
-        // Session state should not exist yet (no pre-loaded index)
-        let state = publisher.get_session_state("session-missing").await;
+        // Session state should not exist yet (no pre-loaded index). SI1: the job's.
+        let state = publisher.get_job_state(8013).await;
         assert!(
             state.is_none(),
             "No session state should be created for missing index"
@@ -1416,7 +1578,7 @@ mod tests {
 
         // Pre-populate S5 with an index that has 1 checkpoint
         let mut existing_index =
-            CheckpointIndex::new("session-full".to_string(), "0xhostfull".to_string());
+            CheckpointIndex::new("8009".to_string(), "0xhostfull".to_string());
         existing_index.add_checkpoint(CheckpointEntry::with_timestamp(
             0,
             "0xoldproof".to_string(),
@@ -1427,18 +1589,18 @@ mod tests {
         ));
         existing_index.host_signature = "0xoldsig".to_string();
 
-        let index_path = "home/checkpoints/0xhostfull/session-full/index.json";
+        let index_path = "home/checkpoints/0xhostfull/8009/index.json";
         let index_bytes = serde_json::to_vec(&existing_index).unwrap();
         mock.put(index_path, index_bytes).await.unwrap();
 
         // Initialize session (resume)
-        publisher.init_session("session-full", &mock).await.unwrap();
-        keyed(&publisher, "session-full").await;
+        publisher.init_session(8009, &mock).await.unwrap();
+        keyed(&publisher, "8009").await;
 
         // Buffer a new message
         publisher
             .buffer_message(
-                "session-full",
+                &k("8009"),
                 CheckpointMessage::new_user("New message after resume".to_string(), 2000),
             )
             .await;
@@ -1446,7 +1608,7 @@ mod tests {
         // Publish new checkpoint
         let proof_hash = [0x77u8; 32];
         let result = publisher
-            .publish_checkpoint("session-full", proof_hash, 1000, 2000, &private_key, &mock)
+            .publish_checkpoint(&k("8009"), 8009, proof_hash, 1000, 2000, &private_key, &mock)
             .await;
 
         assert!(
@@ -1455,7 +1617,7 @@ mod tests {
         );
 
         // Verify the new checkpoint was added at index 1 (not 0)
-        let state = publisher.get_session_state("session-full").await.unwrap();
+        let state = publisher.get_job_state(8009).await.unwrap(); // SI1: the counter and index are the job's
         assert_eq!(
             state.checkpoint_index, 2,
             "After publishing, index should be 2"
@@ -1507,16 +1669,16 @@ mod tests {
     #[tokio::test]
     async fn test_publisher_update_streaming_response() {
         let publisher = CheckpointPublisher::new("0xhost".to_string());
-        keyed(&publisher, "session-1").await;
+        keyed(&publisher, "8001").await;
 
         publisher
-            .update_streaming_response("session-1", "Hello")
+            .update_streaming_response(&k("8001"), "Hello")
             .await;
         publisher
-            .update_streaming_response("session-1", " World")
+            .update_streaming_response(&k("8001"), " World")
             .await;
 
-        let state = publisher.get_session_state("session-1").await.unwrap();
+        let state = publisher.get_session_state(&k("8001")).await.unwrap();
         assert_eq!(state.get_streaming_response(), Some("Hello World"));
     }
 
@@ -1525,11 +1687,11 @@ mod tests {
         let publisher = CheckpointPublisher::new("0xhost".to_string());
 
         publisher
-            .update_streaming_response("session-1", "Hello")
+            .update_streaming_response(&k("8001"), "Hello")
             .await;
-        publisher.clear_streaming_response("session-1").await;
+        publisher.clear_streaming_response(&k("8001")).await;
 
-        let state = publisher.get_session_state("session-1").await.unwrap();
+        let state = publisher.get_session_state(&k("8001")).await.unwrap();
         assert!(state.get_streaming_response().is_none());
     }
 
@@ -1540,29 +1702,29 @@ mod tests {
         let private_key = generate_test_private_key();
 
         // Buffer a user message
-        keyed(&publisher, "session-partial").await;
+        keyed(&publisher, "8015").await;
         publisher
             .buffer_message(
-                "session-partial",
+                &k("8015"),
                 CheckpointMessage::new_user("What is 2+2?".to_string(), 100),
             )
             .await;
 
         // Simulate streaming response in progress (not complete)
         publisher
-            .update_streaming_response("session-partial", "The answer is")
+            .update_streaming_response(&k("8015"), "The answer is")
             .await;
 
         // Publish checkpoint - should include partial response
         let proof_hash = [0xAAu8; 32];
         let result = publisher
-            .publish_checkpoint("session-partial", proof_hash, 0, 500, &private_key, &mock)
+            .publish_checkpoint(&k("8015"), 8015, proof_hash, 0, 500, &private_key, &mock)
             .await;
 
         assert!(result.is_ok());
 
         // Verify delta includes the partial response
-        let delta_path = "home/checkpoints/0xhostpartial/session-partial/delta_0.json";
+        let delta_path = "home/checkpoints/0xhostpartial/8015/delta_0.json";
         let stored = mock.get(delta_path).await.unwrap();
         let delta = decrypt_delta(&stored);
 
@@ -1592,31 +1754,31 @@ mod tests {
         let private_key = generate_test_private_key();
 
         // Buffer a user message
-        keyed(&publisher, "session-replace").await;
+        keyed(&publisher, "8018").await;
         publisher
             .buffer_message(
-                "session-replace",
+                &k("8018"),
                 CheckpointMessage::new_user("What is 2+2?".to_string(), 100),
             )
             .await;
 
         // Simulate streaming response in progress
         publisher
-            .update_streaming_response("session-replace", "The answer")
+            .update_streaming_response(&k("8018"), "The answer")
             .await;
 
         // First checkpoint with partial response
         let proof_hash1 = [0xBBu8; 32];
         let result1 = publisher
-            .publish_checkpoint("session-replace", proof_hash1, 0, 500, &private_key, &mock)
+            .publish_checkpoint(&k("8018"), 8018, proof_hash1, 0, 500, &private_key, &mock)
             .await;
         assert!(result1.is_ok());
 
         // Now response completes - clear streaming buffer and add full message
-        publisher.clear_streaming_response("session-replace").await;
+        publisher.clear_streaming_response(&k("8018")).await;
         publisher
             .buffer_message(
-                "session-replace",
+                &k("8018"),
                 CheckpointMessage::new_assistant("The answer is 4.".to_string(), 200, false),
             )
             .await;
@@ -1625,7 +1787,7 @@ mod tests {
         let proof_hash2 = [0xCCu8; 32];
         let result2 = publisher
             .publish_checkpoint(
-                "session-replace",
+                &k("8018"), 8018,
                 proof_hash2,
                 500,
                 1000,
@@ -1636,7 +1798,7 @@ mod tests {
         assert!(result2.is_ok());
 
         // Verify second delta has complete (non-partial) response
-        let delta_path2 = "home/checkpoints/0xhostreplace/session-replace/delta_1.json";
+        let delta_path2 = "home/checkpoints/0xhostreplace/8018/delta_1.json";
         let stored2 = mock.get(delta_path2).await.unwrap();
         let delta2 = decrypt_delta(&stored2);
 
@@ -1697,7 +1859,7 @@ mod tests {
     #[test]
     fn test_session_state_from_index_preserves_recovery_key() {
         // When resuming from index, recovery key should be None (set separately)
-        let index = CheckpointIndex::new("session".to_string(), "0xhost".to_string());
+        let index = CheckpointIndex::new("8000".to_string(), "0xhost".to_string());
         let state = SessionCheckpointState::from_index(index);
         assert!(
             state.recovery_public_key.is_none(),
@@ -1710,10 +1872,10 @@ mod tests {
         let publisher = CheckpointPublisher::new("0xhost".to_string());
 
         publisher
-            .set_recovery_public_key("session-1", TEST_RECOVERY_PUBKEY.to_string())
+            .set_recovery_public_key(&k("8001"), TEST_RECOVERY_PUBKEY.to_string())
             .await;
 
-        let state = publisher.get_session_state("session-1").await.unwrap();
+        let state = publisher.get_session_state(&k("8001")).await.unwrap();
         assert_eq!(
             state.recovery_public_key,
             Some(TEST_RECOVERY_PUBKEY.to_string())
@@ -1725,14 +1887,14 @@ mod tests {
         let publisher = CheckpointPublisher::new("0xhost".to_string());
 
         // Before setting
-        let key_before = publisher.get_recovery_public_key("session-1").await;
+        let key_before = publisher.get_recovery_public_key(&k("8001")).await;
         assert!(key_before.is_none());
 
         // After setting
         publisher
-            .set_recovery_public_key("session-1", TEST_RECOVERY_PUBKEY.to_string())
+            .set_recovery_public_key(&k("8001"), TEST_RECOVERY_PUBKEY.to_string())
             .await;
-        let key_after = publisher.get_recovery_public_key("session-1").await;
+        let key_after = publisher.get_recovery_public_key(&k("8001")).await;
         assert_eq!(key_after, Some(TEST_RECOVERY_PUBKEY.to_string()));
     }
 
@@ -1741,22 +1903,22 @@ mod tests {
         let publisher = CheckpointPublisher::new("0xhost".to_string());
 
         // Before setting - session doesn't exist
-        assert!(!publisher.has_recovery_key("session-1").await);
+        assert!(!publisher.has_recovery_key(&k("8001")).await);
 
         // Create session without recovery key
         publisher
             .buffer_message(
-                "session-1",
+                &k("8001"),
                 CheckpointMessage::new_user("Hi".to_string(), 100),
             )
             .await;
-        assert!(!publisher.has_recovery_key("session-1").await);
+        assert!(!publisher.has_recovery_key(&k("8001")).await);
 
         // After setting recovery key
         publisher
-            .set_recovery_public_key("session-1", TEST_RECOVERY_PUBKEY.to_string())
+            .set_recovery_public_key(&k("8001"), TEST_RECOVERY_PUBKEY.to_string())
             .await;
-        assert!(publisher.has_recovery_key("session-1").await);
+        assert!(publisher.has_recovery_key(&k("8001")).await);
     }
 
     // ==================== Sub-phase 9.9: Encrypted Checkpoint Publishing Tests ====================
@@ -1769,13 +1931,13 @@ mod tests {
 
         // Set recovery public key BEFORE buffering messages
         publisher
-            .set_recovery_public_key("session-encrypt", TEST_RECOVERY_PUBKEY.to_string())
+            .set_recovery_public_key(&k("8007"), TEST_RECOVERY_PUBKEY.to_string())
             .await;
 
         // Buffer a message
         publisher
             .buffer_message(
-                "session-encrypt",
+                &k("8007"),
                 CheckpointMessage::new_user("Encrypt me!".to_string(), 100),
             )
             .await;
@@ -1783,7 +1945,7 @@ mod tests {
         // Publish checkpoint - should encrypt
         let proof_hash = [0xEEu8; 32];
         let result = publisher
-            .publish_checkpoint("session-encrypt", proof_hash, 0, 500, &private_key, &mock)
+            .publish_checkpoint(&k("8007"), 8007, proof_hash, 0, 500, &private_key, &mock)
             .await;
 
         assert!(
@@ -1793,7 +1955,7 @@ mod tests {
         );
 
         // Verify uploaded delta is encrypted (has "encrypted":true field)
-        let delta_path = "home/checkpoints/0xhostencrypt/session-encrypt/delta_0.json";
+        let delta_path = "home/checkpoints/0xhostencrypt/8007/delta_0.json";
         let stored = mock.get(delta_path).await.unwrap();
         let stored_str = String::from_utf8(stored).unwrap();
 
@@ -1823,24 +1985,24 @@ mod tests {
         // NP1.1: no recovery key, so nothing is buffered and nothing is uploaded
         publisher
             .buffer_message(
-                "session-plain",
+                &k("8016"),
                 CheckpointMessage::new_user("Plain text!".to_string(), 100),
             )
             .await;
 
         let proof_hash = [0xFFu8; 32];
         let cid = publisher
-            .publish_checkpoint("session-plain", proof_hash, 0, 500, &private_key, &mock)
+            .publish_checkpoint(&k("8016"), 8016, proof_hash, 0, 500, &private_key, &mock)
             .await
             .expect("no key must not block the proof");
 
         assert_eq!(cid, "", "empty deltaCID");
         assert!(mock
-            .get("home/checkpoints/0xhostplain/session-plain/delta_0.json")
+            .get("home/checkpoints/0xhostplain/8016/delta_0.json")
             .await
             .is_err());
         assert!(mock
-            .get("home/checkpoints/0xhostplain/session-plain/index.json")
+            .get("home/checkpoints/0xhostplain/8016/index.json")
             .await
             .is_err());
     }
@@ -1853,25 +2015,25 @@ mod tests {
 
         // Set recovery key - should mark index entry as encrypted
         publisher
-            .set_recovery_public_key("session-marker", TEST_RECOVERY_PUBKEY.to_string())
+            .set_recovery_public_key(&k("8012"), TEST_RECOVERY_PUBKEY.to_string())
             .await;
 
         publisher
             .buffer_message(
-                "session-marker",
+                &k("8012"),
                 CheckpointMessage::new_user("Test marker".to_string(), 100),
             )
             .await;
 
         let proof_hash = [0xAAu8; 32];
         let result = publisher
-            .publish_checkpoint("session-marker", proof_hash, 0, 500, &private_key, &mock)
+            .publish_checkpoint(&k("8012"), 8012, proof_hash, 0, 500, &private_key, &mock)
             .await;
 
         assert!(result.is_ok());
 
         // Verify index has encrypted marker
-        let index_path = "home/checkpoints/0xhostmarker/session-marker/index.json";
+        let index_path = "home/checkpoints/0xhostmarker/8012/index.json";
         let stored = mock.get(index_path).await.unwrap();
         let stored_str = String::from_utf8(stored).unwrap();
 

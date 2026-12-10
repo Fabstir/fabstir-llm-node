@@ -79,7 +79,8 @@ fn the_encrypted_chat_path_reports_the_counts() {
         "the session init acknowledgement carries the count"
     );
     assert_eq!(
-        prod.matches("Some(sid)=>server.session_history_len(sid).await,")
+        // SI1 (SI-D3): the count is of the caller's OWN state, by its key
+        prod.matches("lethistory_messages_held=server.session_history_len(init_key.as_str()).await;")
             .count(),
         1
     );

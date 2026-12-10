@@ -381,6 +381,7 @@ fn reuse_owner(
     reuse_enabled: bool,
     conn_id: &str,
     sid: &str,
+    state_key: &crate::api::session_scope::StateKey,
     job_id: Option<u64>,
     session_key: Option<&[u8; 32]>,
     adapter_free: bool,
@@ -389,7 +390,8 @@ fn reuse_owner(
     if !reuse_enabled || !adapter_free {
         return None;
     }
-    let job = crate::api::session_settled::request_job(job_id, Some(sid))?;
+    // SI1 (SI-D1): the job the request bills, else the key's; never the label.
+    let job = job_id.or_else(|| state_key.job())?;
     Some(crate::inference::session_reuse::ReuseOwner::new(
         conn_id,
         sid,
@@ -1264,6 +1266,7 @@ impl ApiServer {
         &self,
         conn_id: &str,
         session_id: Option<&str>,
+        state_key: Option<&crate::api::session_scope::StateKey>,
         job_id: Option<u64>,
         session_key: Option<&[u8; 32]>,
         adapter_free: bool,
@@ -1280,6 +1283,7 @@ impl ApiServer {
             .session_turn(
                 conn_id,
                 session_id,
+                state_key,
                 job_id,
                 session_key,
                 adapter_free,
@@ -1315,6 +1319,7 @@ impl ApiServer {
         &self,
         conn_id: &str,
         session_id: Option<&str>,
+        state_key: Option<&crate::api::session_scope::StateKey>,
         job_id: Option<u64>,
         session_key: Option<&[u8; 32]>,
         adapter_free: bool,
@@ -1326,6 +1331,7 @@ impl ApiServer {
         self.session_turn_planned(
             conn_id,
             session_id,
+            state_key,
             job_id,
             session_key,
             adapter_free,
@@ -1353,6 +1359,7 @@ impl ApiServer {
         &self,
         conn_id: &str,
         session_id: Option<&str>,
+        state_key: Option<&crate::api::session_scope::StateKey>,
         job_id: Option<u64>,
         session_key: Option<&[u8; 32]>,
         adapter_free: bool,
@@ -1366,6 +1373,7 @@ impl ApiServer {
             .session_turn_native(
                 conn_id,
                 session_id,
+                state_key,
                 job_id,
                 session_key,
                 adapter_free,
@@ -1397,6 +1405,7 @@ impl ApiServer {
         &self,
         conn_id: &str,
         session_id: Option<&str>,
+        state_key: Option<&crate::api::session_scope::StateKey>,
         job_id: Option<u64>,
         session_key: Option<&[u8; 32]>,
         adapter_free: bool,
@@ -1410,6 +1419,7 @@ impl ApiServer {
         self.session_turn_marked(
             conn_id,
             session_id,
+            state_key,
             job_id,
             session_key,
             adapter_free,
@@ -1434,6 +1444,7 @@ impl ApiServer {
         &self,
         conn_id: &str,
         session_id: Option<&str>,
+        state_key: Option<&crate::api::session_scope::StateKey>,
         job_id: Option<u64>,
         session_key: Option<&[u8; 32]>,
         adapter_free: bool,
@@ -1484,9 +1495,12 @@ impl ApiServer {
             }
             turn
         };
-        let Some(sid) = session_id else {
+        // SI1 (SI-D3): state is chosen by the KEY alone, bound ONCE here; the
+        // label (`label`) is used only for the reuse owner.
+        let (Some(label), Some(state_key)) = (session_id, state_key) else {
             return Ok(new_only(unstored(plain(None)), false, 0));
         };
+        let sid = state_key.as_str();
         // HC1 (plan D2): the epoch and the summary come from the SAME
         // snapshot as the messages, so a summary is only ever planned from,
         // and stored against, the conversation this turn actually read.
@@ -1547,7 +1561,8 @@ impl ApiServer {
             let owner = reuse_owner(
                 reuse_enabled,
                 conn_id,
-                sid,
+                label,
+                state_key,
                 job_id,
                 session_key,
                 adapter_free,
@@ -1805,7 +1820,7 @@ impl ApiServer {
                         if hc::turn_can_fit(latest_tokens, summary_reserve, n_ctx) =>
                     {
                         pending_summary = Some(hc::PendingSummary {
-                            session_id: sid.to_string(),
+                            state_key: state_key.clone(),
                             epoch,
                             base: stored.as_ref().and_then(|s| s.base()),
                             to,
@@ -1851,7 +1866,8 @@ impl ApiServer {
         let owner = reuse_owner(
             engine.session_reuse_enabled(),
             conn_id,
-            sid,
+            label,
+            state_key,
             job_id,
             session_key,
             adapter_free,
@@ -1978,7 +1994,7 @@ impl ApiServer {
             .session_store
             .read()
             .await
-            .set_history_summary(&pending.session_id, pending.epoch, record)
+            .set_history_summary(pending.state_key.as_str(), pending.epoch, record)
             .await;
         if !stored {
             info!("[HC1] summary not stored: the session's messages changed while it was written");
@@ -3085,9 +3101,9 @@ impl ApiServer {
             );
         }
 
-        // Parse job_id early (needed for prompt hash storage)
-        let job_id =
-            crate::api::session_settled::request_job(request.job_id, request.session_id.as_deref());
+        // Parse job_id early (needed for prompt hash storage). SI1: never the
+        // label on the encrypted path (`billed_job`).
+        let job_id = request.billed_job();
 
         // DX1 (plan D6): a REST reply is counted as one lump after the engine
         // has run, so its tokens are promised BEFORE it runs: up to
@@ -3128,10 +3144,11 @@ impl ApiServer {
 
         // Phase 3: Track user message for checkpoint publishing (v8.11.0)
         // Extract just the last user message from Harmony format (v8.12.0 - Bug fix)
-        if let Some(ref session_id) = request.session_id {
+        // SI1 (SI-D5): the backup is kept by the caller's state key alone.
+        if let Some(ref state_key) = request.state_key {
             if let Some(cm) = self.checkpoint_manager.read().await.as_ref() {
                 let user_content = crate::checkpoint::extract_last_user_message(&request.prompt);
-                cm.track_conversation_message(session_id, "user", &user_content, false)
+                cm.track_conversation_message(state_key, "user", &user_content, false)
                     .await;
             }
         }
@@ -3210,9 +3227,9 @@ impl ApiServer {
         }
 
         // Phase 4.2: Track assistant response for checkpoint publishing (v8.11.0)
-        if let Some(ref session_id) = request.session_id {
+        if let Some(ref state_key) = request.state_key {
             if let Some(cm) = self.checkpoint_manager.read().await.as_ref() {
-                cm.track_conversation_message(session_id, "assistant", &result.text, false)
+                cm.track_conversation_message(state_key, "assistant", &result.text, false)
                     .await;
             }
         }
@@ -3221,7 +3238,7 @@ impl ApiServer {
             info!("📊 Job {} completed: {} tokens", jid, response.tokens_used);
             if let Some(cm) = self.checkpoint_manager.read().await.as_ref() {
                 if let Err(e) = cm
-                    .track_tokens(jid, response.tokens_used as u64, request.session_id.clone())
+                    .track_tokens(jid, response.tokens_used as u64, request.state_key.clone())
                     .await
                 {
                     warn!("Token tracking failed for job {}: {}", jid, e);
@@ -3495,9 +3512,9 @@ impl ApiServer {
         }
 
         // Parse job_id early (needed for prompt hash storage)
-        // SDK sends "139n" format, so we strip trailing 'n'
-        let job_id =
-            crate::api::session_settled::request_job(request.job_id, request.session_id.as_deref());
+        // SDK sends "139n" format, so we strip trailing 'n'. SI1: never the
+        // label on the encrypted path (`billed_job`).
+        let job_id = request.billed_job();
 
         // NV3 (plan D4): one marker per image, in order, or nothing goes further
         if let Some(ip) = images.as_ref() {
@@ -3539,14 +3556,15 @@ impl ApiServer {
         // Phase 3: Track user message for checkpoint publishing (v8.11.0)
         // Extract just the last user message from Harmony format (v8.12.0 - Bug fix)
         // NV4 (plan D12): the user's text only, never a marker or an image
-        if let Some(ref session_id) = request.session_id {
+        // SI1 (SI-D5): the backup is kept by the caller's state key alone.
+        if let Some(ref state_key) = request.state_key {
             if let Some(cm) = checkpoint_manager.as_ref() {
                 let mut user_content =
                     crate::checkpoint::extract_last_user_message(&request.prompt);
                 if images.is_some() {
                     user_content = crate::api::native_vision::strip_media_marker(&user_content);
                 }
-                cm.track_conversation_message(session_id, "user", &user_content, false)
+                cm.track_conversation_message(state_key, "user", &user_content, false)
                     .await;
             }
         }
@@ -3610,7 +3628,8 @@ impl ApiServer {
         // those this task made itself up to 8.71.0.
         let billing = crate::api::turn_producer::JobBilling {
             job_id,
-            session_id: request.session_id.clone(),
+            label: request.session_id.clone(),
+            state_key: request.state_key.clone(),
             checkpoint_manager,
             token_tracker: self.token_tracker.clone(),
  proof_interval: Default::default(),
@@ -3657,6 +3676,7 @@ impl ApiServer {
         &self,
         conn_id: &str,
         session_id: Option<&str>,
+        state_key: Option<&crate::api::session_scope::StateKey>,
         job_id: Option<u64>,
         session_key: Option<&[u8; 32]>,
         adapter_free: bool,
@@ -3665,8 +3685,8 @@ impl ApiServer {
         // The client holds them as it holds the text: none is stored.
         images: &[crate::api::native_vision::HeldImage],
     ) -> TurnInputs {
-        let owner = match session_id {
-            Some(sid) => {
+        let owner = match (session_id, state_key) {
+            (Some(sid), Some(state_key)) => {
                 let reuse_enabled = self
                     .engine
                     .read()
@@ -3677,13 +3697,14 @@ impl ApiServer {
                     reuse_enabled,
                     conn_id,
                     sid,
+                    state_key,
                     job_id,
                     session_key,
                     adapter_free,
                     reuse_alive,
                 )
             }
-            None => None,
+            _ => None,
         };
         TurnInputs {
             latest: String::new(),
@@ -3727,8 +3748,10 @@ impl ApiServer {
         max_tokens: u32,
         temperature: f32,
         seed: Option<u64>,
+        // SI1 (SI-D1): the job of the connection or of the frame's own scope,
+        // never a label; `state_key` the caller's own (a signer's) key.
         job_id: Option<u64>,
-        session_id: Option<String>,
+        state_key: Option<crate::api::session_scope::StateKey>,
         chain_id: Option<u64>,
         client_ip: String,
         cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -3828,7 +3851,6 @@ impl ApiServer {
         }
 
         let prompt = prepared.rendered.prompt();
-        let job_id = crate::api::session_settled::request_job(job_id, session_id.as_deref());
         let checkpoint_manager = self.checkpoint_manager.read().await.clone();
         if let Some(jid) = job_id {
             if let Some(cm) = checkpoint_manager.as_ref() {
@@ -3921,7 +3943,8 @@ impl ApiServer {
         // with it, when its consumer has written it (`turn_producer`).
         let billing = crate::api::turn_producer::JobBilling {
             job_id,
-            session_id,
+            label: None,
+            state_key,
             checkpoint_manager,
             token_tracker: self.token_tracker.clone(),
  proof_interval: Default::default(),
@@ -4977,18 +5000,20 @@ async fn read_images_and_bill(
     images: &[serde_json::Value],
     prompt: &str,
     job_id: Option<u64>,
-    session_id: Option<String>,
+    // SI1 (SI-D5): the caller's own (a signer's) state key, for the job's
+    // tracker; the plaintext call passes `None`.
+    state_key: Option<crate::api::session_scope::StateKey>,
 ) -> std::result::Result<(String, u64), crate::api::image_input::ImageRefusal> {
     let (augmented, vlm_tokens) = process_vision_images(server, images, prompt).await?;
     if vlm_tokens > 0 {
         if let Some(jid) = job_id {
             info!("📊 VLM vision used {} tokens for job {}", vlm_tokens, jid);
             if let Some(cm) = server.checkpoint_manager.read().await.as_ref() {
-                let _ = cm.track_tokens(jid, vlm_tokens, session_id).await;
+                let _ = cm.track_tokens(jid, vlm_tokens, state_key).await;
             } else {
                 server
                     .token_tracker
-                    .track_tokens(Some(jid), vlm_tokens as usize, session_id)
+                    .track_tokens(Some(jid), vlm_tokens as usize, None)
                     .await;
             }
         }
@@ -5262,8 +5287,18 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
     );
     let reuse_alive = reuse_guard.alive();
 
-    // Track session information for settlement
+    // The LABEL of this connection's current session: the wire `session_id`
+    // of the last init that PASSED its gates (SI1, SI-D2), written only in the
+    // two post-gate blocks below. Echoed in frames, used to find this
+    // connection's own session key, logged. It never selects state.
     let mut session_id: Option<String> = None;
+    // SI1 (SI-D1, D2): the scope of the current session (its label and the
+    // key its state is filed under), and one scope per label of every
+    // ENCRYPTED init this connection passed (a frame may name any session this
+    // connection holds a key for). Written beside `session_id`.
+    let mut scope: Option<crate::api::session_scope::SessionScope> = None;
+    let mut scopes: std::collections::HashMap<String, crate::api::session_scope::SessionScope> =
+        std::collections::HashMap::new();
     // Written in exactly ONE place per init arm, AFTER the FC1.6 gate passes
     // (FT1 D7). A refused init falls through and leaves the previous value —
     // `None` on a fresh socket, or this connection's own gate-passed job — so
@@ -5436,18 +5471,24 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                     }
                     // Handle stream_cancel (always plaintext, processed before all other types)
                     if json_msg["type"] == "stream_cancel" {
-                        let cancel_sid = json_msg["session_id"]
+                        // SI1 (SI-D4): only a scope of THIS connection: the label
+                        // it names if this connection holds it, else its current one.
+                        let named = json_msg["session_id"]
                             .as_str()
-                            .or_else(|| json_msg["sessionId"].as_str())
-                            .map(String::from)
-                            .or(session_id.clone());
-                        if let Some(sid) = &cancel_sid {
+                            .or_else(|| json_msg["sessionId"].as_str());
+                        let target = crate::api::session_scope::scope_for_label(
+                            named,
+                            &scopes,
+                            scope.as_ref(),
+                        );
+                        if let Some(target) = target {
+                            let label = target.label.as_deref().unwrap_or("unknown");
                             let store = server.session_store.read().await;
-                            if let Some(session) = store.get_session(sid).await {
+                            if let Some(session) = store.get_session(target.key.as_str()).await {
                                 let stopped = session.turn_cancel.cancel_running();
-info!("🛑 stream_cancel received for session {} ({} running turn(s) told to stop)", sid, stopped);
+info!("🛑 stream_cancel received for session {} ({} running turn(s) told to stop)", label, stopped);
                             } else {
-                                debug!("stream_cancel for unknown session {}, ignoring", sid);
+                                debug!("stream_cancel for unknown session {}, ignoring", label);
                             }
                         }
                         continue;
@@ -5466,8 +5507,9 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                             crate::training::serve::SessionAdapter::Required(_)
                         );
 
-                        // Handle session_id or sessionId
-                        session_id = json_msg["session_id"]
+                        // SI1 (SI-D2): the id this init ATTEMPTS, in a local. The
+                        // connection's label is written only after the gate.
+                        let attempted_sid: Option<String> = json_msg["session_id"]
                             .as_str()
                             .or_else(|| json_msg["sessionId"].as_str())
                             .map(String::from);
@@ -5515,8 +5557,8 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                     .and_then(|s| s.parse::<u64>().ok())
                             });
 
-                        // Handle chain_id or chainId
-                        chain_id = json_msg["chain_id"]
+                        // Handle chain_id or chainId (assigned in the one write)
+                        let attempted_chain_id = json_msg["chain_id"]
                             .as_u64()
                             .or_else(|| json_msg["chainId"].as_u64());
 
@@ -5526,10 +5568,10 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                             "⚠️ DEPRECATED: Plaintext session_init detected for session_id: {:?}. \
                             Encryption is strongly recommended for privacy and security. \
                             Update your SDK to use encrypted sessions or enable encryption: true in session options.",
-                            session_id
+                            attempted_sid
                         );
 
-                        eprintln!("📝 Session init: job={parsed_job_id:?} session={session_id:?}");
+                        eprintln!("📝 Session init: job={parsed_job_id:?} session={attempted_sid:?}");
 
                         // FC1.6: a plaintext init carries no authenticated client
                         // identity, so vault-paid money must not be spendable
@@ -5587,7 +5629,7 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                     "type": "error",
                                     "code": "SESSION_AUTH_DENIED",
                                     "message": format!("session authorisation denied: {}", reason),
-                                    "session_id": session_id.clone().unwrap_or_else(|| "unknown".to_string())
+                                    "session_id": attempted_sid.clone().unwrap_or_else(|| "unknown".to_string())
                                 });
                                 if let Some(msg_id) = json_msg.get("id") {
                                     error_msg["id"] = msg_id.clone();
@@ -5600,26 +5642,46 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                         }
                         // The ONE write (FT1 D7): after the gate. A plaintext init is never
                         // vault-paid past this point, so the vault client is cleared too.
+                        // SI1 (SI-D2): the label, the scope and the chain are written here too.
                         job_id = parsed_job_id;
                         register_connection_job(&server, &mut connection_job, job_id);
                         vault_client = None;
                         init_signer = None;
                         did_work = false;
                         fetch_only = false;
+                        chain_id = attempted_chain_id;
+                        session_id =
+                            crate::api::session_scope::label_for_init(attempted_sid.as_deref(), job_id);
+                        // A plaintext init proves nothing about who sent it: its state is
+                        // this connection's own, and it replaces the connection's previous
+                        // connection-owned state (SI-D1, SI-D3).
+                        let plain_key = crate::api::session_scope::StateKey::for_connection(
+                            job_id,
+                            connection_keys.conn_id(),
+                        );
+                        let replaced: Vec<crate::api::session_scope::StateKey> =
+                            scope.take().map(|s| s.key).into_iter().collect();
+                        scope = Some(crate::api::session_scope::SessionScope {
+                            label: session_id.clone(),
+                            key: plain_key.clone(),
+                        });
+                        for gone in crate::api::session_scope::unreferenced(&replaced, scope.as_ref(), &scopes) {
+                            let _ = server.session_store.read().await.remove_session(gone.as_str()).await;
+                        }
 
                         // FIX: Create session in session_store (was missing - caused "Session not found" errors)
-                        if let Some(sid) = &session_id {
+                        {
                             let mut store = server.session_store.write().await;
                             match store
                                 .create_session_with_chain(
-                                    sid.clone(),
+                                    plain_key.as_str().to_string(),
                                     crate::api::websocket::session::SessionConfig::default(),
                                     chain_id.unwrap_or(84532), // Default to Base Sepolia
                                 )
                                 .await
                             {
                                 Ok(_) => {
-                                    info!("✅ Session created in store: {}", sid);
+                                    info!("✅ Session created in store: {:?}", session_id);
                                 }
                                 Err(e) => {
                                     error!("❌ Failed to create session in store: {}", e);
@@ -5688,8 +5750,10 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                             crate::training::serve::SessionAdapter::Required(_)
                         );
 
-                        // Extract session_id and chain_id
-                        session_id = json_msg["session_id"]
+                        // SI1 (SI-D2): the id this init ATTEMPTS, in a local. Every frame
+                        // up to the one write echoes it; the connection's label, scope
+                        // and chain are written only after the gate.
+                        let attempted_sid: Option<String> = json_msg["session_id"]
                             .as_str()
                             .or_else(|| json_msg["sessionId"].as_str())
                             .map(String::from);
@@ -5720,7 +5784,7 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                             }
                         }
 
-                        chain_id = json_msg["chain_id"]
+                        let attempted_chain_id = json_msg["chain_id"]
                             .as_u64()
                             .or_else(|| json_msg["chainId"].as_u64())
                             .or(Some(84532)); // Default to Base Sepolia
@@ -5787,7 +5851,7 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                     "type": "error",
                                                     "code": "INVALID_NONCE_SIZE",
                                                     "message": format!("Invalid nonce size: expected 24 bytes, got {}", nonce_bytes.len()),
-                                                    "session_id": session_id.clone().unwrap_or_else(|| "unknown".to_string())
+                                                    "session_id": attempted_sid.clone().unwrap_or_else(|| "unknown".to_string())
                                                 });
 
                                                 if let Some(msg_id) = json_msg.get("id") {
@@ -5964,7 +6028,7 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                                 "type": "error",
                                                                 "code": "SESSION_AUTH_DENIED",
                                                                 "message": format!("session authorisation denied: {}", reason),
-                                                                "session_id": session_id.clone().unwrap_or_else(|| "unknown".to_string())
+                                                                "session_id": attempted_sid.clone().unwrap_or_else(|| "unknown".to_string())
                                                             });
                                                             if let Some(msg_id) = json_msg.get("id")
                                                             {
@@ -5990,6 +6054,46 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                         Some(client_address.to_ascii_lowercase());
                                                     did_work = false;
                                                     fetch_only = false;
+                                                    // SI1 (SI-D1, D2): the label, the chain and the scope, in
+                                                    // the same one write. The key is the signed job and the
+                                                    // recovered signer; a job that does not parse gets a key
+                                                    // of this connection's own. Never the label.
+                                                    chain_id = attempted_chain_id;
+                                                    session_id = crate::api::session_scope::label_for_init(
+                                                        attempted_sid.as_deref(),
+                                                        parsed,
+                                                    );
+                                                    let init_key = parsed
+                                                        .and_then(|jid| {
+                                                            crate::api::session_scope::StateKey::for_signer(
+                                                                jid,
+                                                                &client_address,
+                                                            )
+                                                        })
+                                                        .unwrap_or_else(|| {
+                                                            crate::api::session_scope::StateKey::for_sealed_connection(
+                                                                parsed,
+                                                                connection_keys.conn_id(),
+                                                            )
+                                                        });
+                                                    let init_scope = crate::api::session_scope::SessionScope {
+                                                        label: session_id.clone(),
+                                                        key: init_key.clone(),
+                                                    };
+                                                    // The scope this init replaces (the current one, and
+                                                    // the map's entry of this label): a connection-owned
+                                                    // state that nothing names any more goes at once.
+                                                    let mut replaced: Vec<crate::api::session_scope::StateKey> =
+                                                        scope.take().map(|s| s.key).into_iter().collect();
+                                                    scope = Some(init_scope.clone());
+                                                    if let Some(label) = &session_id {
+                                                        if let Some(old) = scopes.insert(label.clone(), init_scope) {
+                                                            replaced.push(old.key);
+                                                        }
+                                                    }
+                                                    for gone in crate::api::session_scope::unreferenced(&replaced, scope.as_ref(), &scopes) {
+                                                        let _ = server.session_store.read().await.remove_session(gone.as_str()).await;
+                                                    }
 
                                                     eprintln!("🔐 Encrypted session started: job={:?} session={:?} model={}", job_id, session_id, model_name);
 
@@ -6009,7 +6113,7 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                             let mut store =
                                                                 server.session_store.write().await;
                                                             match store.ensure_session_exists_with_chain(
-                                                                sid.clone(),
+                                                                init_key.as_str().to_string(),
                                                                 crate::api::websocket::session::SessionConfig::default(),
                                                                 chain_id.unwrap_or(84532),
                                                             ).await {
@@ -6034,7 +6138,7 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                                 .await
                                                             {
                                                                 cm.set_session_recovery_public_key(
-                                                                    sid,
+                                                                    &init_key,
                                                                     recovery_pubkey.clone(),
                                                                 )
                                                                 .await;
@@ -6060,7 +6164,7 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                             let mut store =
                                                                 server.session_store.write().await;
                                                             if let Some(mut session) =
-                                                                store.get_session_mut(sid).await
+                                                                store.get_session_mut(init_key.as_str()).await
                                                             {
                                                                 // Store encryption key in session
                                                                 session.encryption_key = Some(
@@ -6084,7 +6188,7 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                                 info!("🚀 Spawning async vector loading task for session: {}", sid);
 
                                                                 // Spawn background task
-                                                                let sid_clone = sid.clone();
+                                                                let sid_clone = init_key.as_str().to_string();
                                                                 let session_store_clone =
                                                                     server.session_store.clone();
                                                                 let encryption_key_clone = Some(
@@ -6201,10 +6305,9 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                     // the session now. 0 after a restart or for a new
                                                     // session: the client must send whatever the model
                                                     // needs (attached documents) with its next prompt.
-                                                    let history_messages_held = match session_id.as_deref() {
-                                                        Some(sid) => server.session_history_len(sid).await,
-                                                        None => 0,
-                                                    };
+                                                    // SI1 (SI-D3): the caller's OWN state, by the scope's key.
+                                                    let history_messages_held =
+                                                        server.session_history_len(init_key.as_str()).await;
                                                     // Send session_init_ack response
                                                     let ack_state = connection_job.state();
                                                     let mut response = json!({
@@ -6433,7 +6536,7 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                         "type": "error",
                                                         "code": "DECRYPTION_FAILED",
                                                         "message": format!("Failed to decrypt session init payload: {}", e),
-                                                        "session_id": session_id.clone().unwrap_or_else(|| "unknown".to_string())
+                                                        "session_id": attempted_sid.clone().unwrap_or_else(|| "unknown".to_string())
                                                     });
 
                                                     if let Some(msg_id) = json_msg.get("id") {
@@ -6453,7 +6556,7 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                 "type": "error",
                                                 "code": "INVALID_HEX_ENCODING",
                                                 "message": "Failed to decode hex fields in encrypted session init payload",
-                                                "session_id": session_id.clone().unwrap_or_else(|| "unknown".to_string())
+                                                "session_id": attempted_sid.clone().unwrap_or_else(|| "unknown".to_string())
                                             });
 
                                             if let Some(msg_id) = json_msg.get("id") {
@@ -6472,7 +6575,7 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                         "type": "error",
                                         "code": "INVALID_PAYLOAD",
                                         "message": "Missing required fields in encrypted session init payload (ephPubHex, ciphertextHex, signatureHex, nonceHex, aadHex)",
-                                        "session_id": session_id.clone().unwrap_or_else(|| "unknown".to_string())
+                                        "session_id": attempted_sid.clone().unwrap_or_else(|| "unknown".to_string())
                                     });
 
                                     if let Some(msg_id) = json_msg.get("id") {
@@ -6490,7 +6593,7 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                     "type": "error",
                                     "code": "MISSING_PAYLOAD",
                                     "message": "encrypted_session_init must include payload object",
-                                    "session_id": session_id.clone().unwrap_or_else(|| "unknown".to_string())
+                                    "session_id": attempted_sid.clone().unwrap_or_else(|| "unknown".to_string())
                                 });
 
                                 if let Some(msg_id) = json_msg.get("id") {
@@ -6513,7 +6616,7 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                 "type": "error",
                                 "code": "ENCRYPTION_NOT_SUPPORTED",
                                 "message": "Node does not have encryption key configured. Please use plaintext session_init or configure HOST_PRIVATE_KEY.",
-                                "session_id": session_id.clone().unwrap_or_else(|| "unknown".to_string())
+                                "session_id": attempted_sid.clone().unwrap_or_else(|| "unknown".to_string())
                             });
 
                             if let Some(msg_id) = json_msg.get("id") {
@@ -6542,11 +6645,31 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                             .or(session_id.clone());
 
                         if let Some(sid) = &current_session_id {
+                            // SI1 (SI-D3): the frame's label picks THIS connection's own
+                            // scope of that label, the same lookup that finds its key. A
+                            // label this connection has no scope for is answered as one
+                            // it has no key for.
+                            let frame_scope: Option<crate::api::session_scope::SessionScope> =
+                                scopes.get(sid).cloned();
+                            let frame_key: Option<crate::api::session_scope::StateKey> =
+                                frame_scope.as_ref().map(|s| s.key.clone());
+                            // SI1 (SI-D1, scoped check N1): the job this frame is gated,
+                            // billed and tracked under: the connection's, else its own
+                            // scope's, NEVER the label.
+                            let frame_job = crate::api::session_scope::encrypted_frame_job(
+                                job_id,
+                                frame_scope.as_ref(),
+                            );
                             // Try to retrieve session key from store
-                            let session_key_result = server
-                                .session_key_store
-                                .get_key_for(connection_keys.conn_id(), sid)
-                                .await;
+                            let session_key_result = match frame_scope {
+                                Some(_) => {
+                                    server
+                                        .session_key_store
+                                        .get_key_for(connection_keys.conn_id(), sid)
+                                        .await
+                                }
+                                None => None,
+                            };
 
                             if let Some(session_key) = session_key_result {
                                 // Parse encrypted payload
@@ -6637,12 +6760,7 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                                 // (declared here, outside the gate's block), so
                                                                 // a completion decided meanwhile waits for it.
                                                                 let mut _turn_in_flight: Option<crate::api::session_settled::TurnInFlight> = None;
-                                                                if let Some(jid) =
-                                                                    crate::api::session_settled::request_job(
-                                                                        job_id,
-                                                                        current_session_id.as_deref(),
-                                                                    )
-                                                                {
+                                                                if let Some(jid) = frame_job {
                                                                     // Cancels may name themselves by `type`.
                                                                     let named = frame_action
                                                                         .or_else(|| {
@@ -6752,7 +6870,7 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                                 if crate::api::session_settled::encrypted_action_is_turn(frame_action)
                                                                     && frame_action != Some("image_generation")
                                                                 {
-                                                                    if let Some(jid) = crate::api::session_settled::request_job(job_id, current_session_id.as_deref()) {
+                                                                    if let Some(jid) = frame_job {
                                                                         if let Some(refusal) = deposit_gate_refusal(&server, jid).await {
                                                                             send_deposit_refusal(
                                                                                 &mut ws_sender,
@@ -6843,6 +6961,7 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                                         &decrypted_json,
                                                                         &session_key,
                                                                         current_session_id.as_deref().unwrap_or("unknown"),
+                                                                        frame_key.as_ref().filter(|k| k.is_signer()),
                                                                         job_id,
                                                                         json_msg.get("id"),
                                                                     ).await;
@@ -7552,9 +7671,8 @@ Ok(turn) => tool_prepared = Some(turn),
                                                                             &server,
                                                                             &carried_imgs,
                                                                             &plaintext_prompt,
-                                                                            job_id,
-                                                                            current_session_id
-                                                                                .clone(),
+                                                                            frame_job,
+                                                                            frame_key.clone().filter(|k| k.is_signer()),
                                                                         )
                                                                         .await
                                                                         {
@@ -7601,6 +7719,7 @@ Ok(turn) => tool_prepared = Some(turn),
                                                                         &auto_json,
                                                                         &session_key,
                                                                         current_session_id.as_deref().unwrap_or("unknown"),
+                                                                        frame_key.as_ref().filter(|k| k.is_signer()),
                                                                         job_id,
                                                                         json_msg.get("id"),
                                                                     ).await;
@@ -7724,7 +7843,8 @@ Ok(turn) => tool_prepared = Some(turn),
                                                                         .tool_turn_inputs(
                                                                             connection_keys.conn_id(),
                                                                             current_session_id.as_deref(),
-                                                                            job_id,
+                                                                            frame_key.as_ref(),
+                                                                            frame_job,
                                                                             Some(&session_key),
                                                                             matches!(session_adapter, crate::training::serve::SessionAdapter::None),
                                                                             &reuse_alive,
@@ -7736,7 +7856,8 @@ Ok(turn) => tool_prepared = Some(turn),
                                                                     .session_turn_marked(
                                                                         connection_keys.conn_id(),
                                                                         current_session_id.as_deref(),
-                                                                        job_id,
+                                                                        frame_key.as_ref(),
+                                                                        frame_job,
                                                                         Some(&session_key),
                                                                         matches!(
                                                                             session_adapter,
@@ -7819,7 +7940,7 @@ Ok(turn) => tool_prepared = Some(turn),
                                                                 let mut request_value = json!({
                                                                     "model": model,
                                                                     "prompt": effective_prompt,
-                                                                    "job_id": job_id,
+                                                                    "job_id": frame_job,
                                                                     "session_id": current_session_id,
                                                                     "max_tokens": max_tokens,
                                                                     "temperature": temperature,
@@ -7844,25 +7965,30 @@ Ok(turn) => tool_prepared = Some(turn),
                                                                 let message_id =
                                                                     json_msg.get("id").cloned();
 
-                                                                if let Ok(request) =
+                                                                if let Ok(mut request) =
                                                                     serde_json::from_value::<
                                                                         InferenceRequest,
                                                                     >(
                                                                         request_value
                                                                     )
                                                                 {
+                                                                    // SI1 (SI-D5): set on the PARSED value (the field is
+                                                                    // never read from JSON); only a signer's key is handed
+                                                                    // to the core, and the job is the scope's, never the label.
+                                                                    request.state_key = frame_key.clone().filter(|k| k.is_signer());
+                                                                    request.job_from_scope = true;
                                                                     // The cancel flag of this turn
                                                                     let cancel_flag = if let Some(
                                                                         ref sid,
                                                                     ) =
-                                                                        current_session_id
+                                                                        frame_key
                                                                     {
                                                                         let store = server
                                                                             .session_store
                                                                             .read()
                                                                             .await;
                                                                         if let Some(session) = store
-                                                                            .get_session(sid)
+                                                                            .get_session(sid.as_str())
                                                                             .await
                                                                         {
                                                                             // CC1: this turn's OWN flag (never the previous turn's, never reset).
@@ -7904,8 +8030,8 @@ Some(session.turn_cancel.begin_turn())
                                                                                     max_tokens.min(u64::from(u32::MAX)) as u32,
                                                                                     temperature as f32,
                                                                                     crate::api::handlers::resolve_seed(&decrypted_json, &json_msg),
-                                                                                    job_id,
-                                                                                    current_session_id.clone(),
+                                                                                    frame_job,
+                                                                                    request.state_key.clone(),
                                                                                     request.chain_id,
                                                                                     "ws-client".to_string(),
                                                                                     cancel_flag.clone(),
@@ -8209,8 +8335,9 @@ receiver.settle().await;
                                                                             // Store user prompt and assistant response in session history (v8.22.5+).
                                                                             // An aside (plan D22j) is not a turn of the chat and is not stored.
                                                                             if let Some(ref sid) =
-                                                                                current_session_id
+                                                                                frame_key
                                                                             {
+                                                                                let sid = sid.as_str();
                                                                                 if store_turn
                                                                                     && !accumulated_text
                                                                                         .is_empty()
@@ -8763,7 +8890,7 @@ receiver.settle().await;
                                 &carried_imgs,
                                 &prompt,
                                 job_id,
-                                session_id.clone(),
+                                None,
                             )
                             .await
                             {
@@ -8850,10 +8977,10 @@ receiver.settle().await;
                                 }
                             }
 
-                            // The cancel flag of this turn
-                            let cancel_flag = if let Some(ref sid) = session_id {
+                            // The cancel flag of this turn (SI1: the current scope's key)
+                            let cancel_flag = if let Some(ref current) = scope {
                                 let store = server.session_store.read().await;
-                                if let Some(session) = store.get_session(sid).await {
+                                if let Some(session) = store.get_session(current.key.as_str()).await {
                                     // CC1: this turn's OWN flag (never the previous turn's, never reset).
 Some(session.turn_cancel.begin_turn())
                                 } else {
@@ -9085,20 +9212,33 @@ receiver.settle().await;
                             "📤 uploadVectors message received, WS session_id={:?}",
                             session_id
                         );
+                        // SI1 (SI-D4): documents belong to a session on THIS
+                        // connection; with none the frame is refused. No shared store.
+                        let Some(vector_scope) = scope.clone() else {
+                            error!("🚫 SESSION_AUTH_DENIED (uploadVectors): no session on this connection");
+                            let denied = crate::api::session_scope::no_session_denial(&json_msg);
+                            if ws_sender
+                                .send(axum::extract::ws::Message::Text(denied.to_string()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        };
+                        let label = vector_scope
+                            .label
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_string());
 
                         match serde_json::from_value::<
                             crate::api::websocket::message_types::UploadVectorsRequest,
                         >(json_msg.clone())
                         {
                             Ok(request) => {
-                                // Get or create session with RAG enabled
-                                let sid = session_id
-                                    .clone()
-                                    .unwrap_or_else(|| "default-rag-session".to_string());
-                                info!(
-                                    "📤 uploadVectors using session: {} (from WS session_id={:?})",
-                                    sid, session_id
-                                );
+                                // Get or create session with RAG enabled (SI1: by the scope's key)
+                                let sid = vector_scope.key.as_str().to_string();
+                                info!("📤 uploadVectors using session: {}", label);
 
                                 // Use the new helper method
                                 let rag_session = {
@@ -9108,7 +9248,7 @@ receiver.settle().await;
                                         .await
                                     {
                                         Ok(sess) => {
-                                            info!("✅ Session ready with RAG enabled: {}", sid);
+                                            info!("✅ Session ready with RAG enabled: {}", label);
                                             sess
                                         }
                                         Err(e) => {
@@ -9200,35 +9340,48 @@ receiver.settle().await;
                             "🔍 searchVectors message received, WS session_id={:?}",
                             session_id
                         );
+                        // SI1 (SI-D4): documents belong to a session on THIS
+                        // connection; with none the frame is refused. No shared store.
+                        let Some(vector_scope) = scope.clone() else {
+                            error!("🚫 SESSION_AUTH_DENIED (searchVectors): no session on this connection");
+                            let denied = crate::api::session_scope::no_session_denial(&json_msg);
+                            if ws_sender
+                                .send(axum::extract::ws::Message::Text(denied.to_string()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        };
+                        let label = vector_scope
+                            .label
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_string());
 
                         match serde_json::from_value::<
                             crate::api::websocket::message_types::SearchVectorsRequest,
                         >(json_msg.clone())
                         {
                             Ok(request) => {
-                                // Get existing session with RAG (should already exist from uploadVectors)
-                                let sid = session_id
-                                    .clone()
-                                    .unwrap_or_else(|| "default-rag-session".to_string());
-                                info!(
-                                    "🔍 searchVectors using session: {} (from WS session_id={:?})",
-                                    sid, session_id
-                                );
+                                // Get existing session with RAG (SI1: by the scope's key)
+                                let sid = vector_scope.key.as_str().to_string();
+                                info!("🔍 searchVectors using session: {}", label);
 
                                 // Get session from store
                                 let rag_session = {
                                     let store = server.session_store.read().await;
                                     match store.get_session(&sid).await {
                                         Some(sess) => {
-                                            info!("✅ Found session for search: {}", sid);
+                                            info!("✅ Found session for search: {}", label);
                                             if sess.get_vector_store().is_none() {
                                                 warn!(
                                                     "⚠️  Session {} exists but RAG not enabled!",
-                                                    sid
+                                                    label
                                                 );
                                                 let error_msg = json!({
                                                     "type": "error",
-                                                    "error": format!("Session {} found but RAG not enabled. Upload vectors first.", sid)
+                                                    "error": format!("Session {} found but RAG not enabled. Upload vectors first.", label)
                                                 });
                                                 if ws_sender
                                                     .send(axum::extract::ws::Message::Text(
@@ -9244,10 +9397,10 @@ receiver.settle().await;
                                             sess
                                         }
                                         None => {
-                                            error!("❌ Session {} not found for search!", sid);
+                                            error!("❌ Session {} not found for search!", label);
                                             let error_msg = json!({
                                                 "type": "error",
-                                                "error": format!("Session {} not found. Upload vectors first.", sid)
+                                                "error": format!("Session {} not found. Upload vectors first.", label)
                                             });
                                             if ws_sender
                                                 .send(axum::extract::ws::Message::Text(
@@ -9372,16 +9525,39 @@ receiver.settle().await;
         }
     }
 
-    // Cancel background vector loading task if active (Phase 5)
-    if let Some(sid) = &session_id {
+    // Cancel background vector loading task if active (Phase 5). SI1 (SI-D3):
+    // the current scope's own state, never a session named on the wire.
+    if let Some(current) = &scope {
         let store = server.session_store.read().await;
-        if let Some(session) = store.get_session(sid).await {
+        if let Some(session) = store.get_session(current.key.as_str()).await {
             // Cancel the background task
             session.cancel_token.cancel();
             info!(
-                "🛑 Cancelled background vector loading task for session: {}",
-                sid
+                "🛑 Cancelled background vector loading task for session: {:?}",
+                current.label
             );
+        }
+    }
+
+    // SI1 (SI-D3): this connection's OWN state (connection-owned keys) goes
+    // with it, before the fetch-only return below. A signer's key stays: the
+    // owner's other connections and reconnects use it, and it goes when the
+    // node decides to settle its job (SI-D7).
+    {
+        let mut owned: Vec<crate::api::session_scope::StateKey> = scopes
+            .values()
+            .chain(scope.iter())
+            .map(|s| s.key.clone())
+            .filter(|k| !k.is_signer())
+            .collect();
+        owned.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        owned.dedup();
+        if !owned.is_empty() {
+            let store = server.session_store.read().await;
+            for key in &owned {
+                let _ = store.remove_session(key.as_str()).await;
+            }
+            info!("🧹 {} connection-owned session state(s) removed at close", owned.len());
         }
     }
 

@@ -244,7 +244,7 @@ fn turn(pending: bool) -> TurnInputs {
         summary: None,
         summarised: 0,
         pending_summary: pending.then(|| PendingSummary {
-            session_id: "s".into(),
+            state_key: fabstir_llm_node::api::session_scope::StateKey::for_test(Some(1), "s"),
             epoch: 1,
             base: None,
             to: 6,

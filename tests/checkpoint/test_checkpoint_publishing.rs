@@ -15,7 +15,7 @@ use k256::ecdsa::SigningKey;
 use rand::rngs::OsRng;
 
 // NP1.1: deltas are published only for a session with a recovery key, always encrypted.
-use super::test_no_plaintext_deltas::{decrypt_bytes, keyed};
+use super::test_no_plaintext_deltas::{decrypt_bytes, k, keyed};
 
 /// Generate a test private key
 fn generate_test_private_key() -> [u8; 32] {
@@ -33,10 +33,10 @@ async fn test_full_checkpoint_flow() -> Result<()> {
     let private_key = generate_test_private_key();
 
     // 2. Buffer user message
-    let user_key = keyed(&publisher, "session-flow").await;
+    let user_key = keyed(&publisher, "9301").await;
     publisher
         .buffer_message(
-            "session-flow",
+            &k("9301"),
             CheckpointMessage::new_user("What is the capital of France?".to_string(), 100),
         )
         .await;
@@ -44,7 +44,7 @@ async fn test_full_checkpoint_flow() -> Result<()> {
     // 3. Buffer assistant response
     publisher
         .buffer_message(
-            "session-flow",
+            &k("9301"),
             CheckpointMessage::new_assistant(
                 "The capital of France is Paris.".to_string(),
                 200,
@@ -56,15 +56,15 @@ async fn test_full_checkpoint_flow() -> Result<()> {
     // 4. Publish checkpoint (simulating 1000 tokens generated)
     let proof_hash = [0x12u8; 32];
     let delta_cid = publisher
-        .publish_checkpoint("session-flow", proof_hash, 0, 1000, &private_key, &mock)
+        .publish_checkpoint(&k("9301"), 9301, proof_hash, 0, 1000, &private_key, &mock)
         .await?;
 
     // 5. Verify delta was uploaded
-    let delta_path = "home/checkpoints/0xhostflow/session-flow/delta_0.json";
+    let delta_path = "home/checkpoints/0xhostflow/9301/delta_0.json";
     let delta_bytes = mock.get(delta_path).await?;
     let delta: CheckpointDelta = serde_json::from_slice(&decrypt_bytes(&delta_bytes, &user_key))?;
 
-    assert_eq!(delta.session_id, "session-flow");
+    assert_eq!(delta.session_id, "9301");
     assert_eq!(delta.checkpoint_index, 0);
     assert_eq!(delta.messages.len(), 2);
     assert_eq!(delta.messages[0].role, "user");
@@ -72,11 +72,11 @@ async fn test_full_checkpoint_flow() -> Result<()> {
     assert!(!delta.host_signature.is_empty());
 
     // 6. Verify index was updated
-    let index_path = "home/checkpoints/0xhostflow/session-flow/index.json";
+    let index_path = "home/checkpoints/0xhostflow/9301/index.json";
     let index_bytes = mock.get(index_path).await?;
     let index: CheckpointIndex = serde_json::from_slice(&index_bytes)?;
 
-    assert_eq!(index.session_id, "session-flow");
+    assert_eq!(index.session_id, "9301");
     assert_eq!(index.checkpoints.len(), 1);
     assert_eq!(index.checkpoints[0].index, 0);
     assert_eq!(index.checkpoints[0].token_range, [0, 1000]);
@@ -94,35 +94,35 @@ async fn test_multiple_checkpoints() -> Result<()> {
     let private_key = generate_test_private_key();
 
     // Checkpoint 1: 0-1000 tokens
-    let user_key = keyed(&publisher, "session-multi").await;
+    let user_key = keyed(&publisher, "9302").await;
     publisher
         .buffer_message(
-            "session-multi",
+            &k("9302"),
             CheckpointMessage::new_user("Question 1".to_string(), 100),
         )
         .await;
     publisher
         .buffer_message(
-            "session-multi",
+            &k("9302"),
             CheckpointMessage::new_assistant("Answer 1".to_string(), 200, false),
         )
         .await;
 
     let proof_hash1 = [0x11u8; 32];
     publisher
-        .publish_checkpoint("session-multi", proof_hash1, 0, 1000, &private_key, &mock)
+        .publish_checkpoint(&k("9302"), 9302, proof_hash1, 0, 1000, &private_key, &mock)
         .await?;
 
     // Checkpoint 2: 1000-2000 tokens
     publisher
         .buffer_message(
-            "session-multi",
+            &k("9302"),
             CheckpointMessage::new_user("Question 2".to_string(), 1100),
         )
         .await;
     publisher
         .buffer_message(
-            "session-multi",
+            &k("9302"),
             CheckpointMessage::new_assistant("Answer 2".to_string(), 1200, false),
         )
         .await;
@@ -130,7 +130,7 @@ async fn test_multiple_checkpoints() -> Result<()> {
     let proof_hash2 = [0x22u8; 32];
     publisher
         .publish_checkpoint(
-            "session-multi",
+            &k("9302"), 9302,
             proof_hash2,
             1000,
             2000,
@@ -142,13 +142,13 @@ async fn test_multiple_checkpoints() -> Result<()> {
     // Checkpoint 3: 2000-3000 tokens
     publisher
         .buffer_message(
-            "session-multi",
+            &k("9302"),
             CheckpointMessage::new_user("Question 3".to_string(), 2100),
         )
         .await;
     publisher
         .buffer_message(
-            "session-multi",
+            &k("9302"),
             CheckpointMessage::new_assistant("Answer 3".to_string(), 2200, false),
         )
         .await;
@@ -156,7 +156,7 @@ async fn test_multiple_checkpoints() -> Result<()> {
     let proof_hash3 = [0x33u8; 32];
     publisher
         .publish_checkpoint(
-            "session-multi",
+            &k("9302"), 9302,
             proof_hash3,
             2000,
             3000,
@@ -166,7 +166,7 @@ async fn test_multiple_checkpoints() -> Result<()> {
         .await?;
 
     // Verify index has all 3 checkpoints
-    let index_path = "home/checkpoints/0xhostmulti/session-multi/index.json";
+    let index_path = "home/checkpoints/0xhostmulti/9302/index.json";
     let index_bytes = mock.get(index_path).await?;
     let index: CheckpointIndex = serde_json::from_slice(&index_bytes)?;
 
@@ -181,7 +181,7 @@ async fn test_multiple_checkpoints() -> Result<()> {
     // Verify each delta exists
     for i in 0..3 {
         let delta_path = format!(
-            "home/checkpoints/0xhostmulti/session-multi/delta_{}.json",
+            "home/checkpoints/0xhostmulti/9302/delta_{}.json",
             i
         );
         let delta_bytes = mock.get(&delta_path).await?;
@@ -209,20 +209,20 @@ async fn test_checkpoint_recovery_by_sdk() -> Result<()> {
         ("assistant", "I don't have access to weather data."),
     ];
 
-    let user_key = keyed(&publisher, "session-sdk").await;
+    let user_key = keyed(&publisher, "9303").await;
     for (i, (role, content)) in messages.iter().enumerate() {
         let timestamp = 1704844800000 + (i as u64 * 1000);
         if *role == "user" {
             publisher
                 .buffer_message(
-                    "session-sdk",
+                    &k("9303"),
                     CheckpointMessage::new_user(content.to_string(), timestamp),
                 )
                 .await;
         } else {
             publisher
                 .buffer_message(
-                    "session-sdk",
+                    &k("9303"),
                     CheckpointMessage::new_assistant(content.to_string(), timestamp, false),
                 )
                 .await;
@@ -231,16 +231,16 @@ async fn test_checkpoint_recovery_by_sdk() -> Result<()> {
 
     let proof_hash = [0xABu8; 32];
     publisher
-        .publish_checkpoint("session-sdk", proof_hash, 0, 1000, &private_key, &mock)
+        .publish_checkpoint(&k("9303"), 9303, proof_hash, 0, 1000, &private_key, &mock)
         .await?;
 
     // SDK recovery: Fetch index
-    let index_path = CheckpointIndex::s5_path("0xhostsdk", "session-sdk");
+    let index_path = CheckpointIndex::s5_path("0xhostsdk", "9303");
     let index_bytes = mock.get(&index_path).await?;
     let index: CheckpointIndex = serde_json::from_slice(&index_bytes)?;
 
     // SDK recovery: Verify index has expected structure
-    assert_eq!(index.session_id, "session-sdk");
+    assert_eq!(index.session_id, "9303");
     assert_eq!(index.host_address, "0xhostsdk");
     assert!(!index.host_signature.is_empty());
     assert!(index.host_signature.starts_with("0x"));
@@ -249,7 +249,7 @@ async fn test_checkpoint_recovery_by_sdk() -> Result<()> {
     // SDK recovery: Fetch delta using CID from index
     let _delta_cid = &index.checkpoints[0].delta_cid;
     let delta_path = format!(
-        "home/checkpoints/0xhostsdk/session-sdk/delta_{}.json",
+        "home/checkpoints/0xhostsdk/9303/delta_{}.json",
         index.checkpoints[0].index
     );
     let delta_bytes = mock.get(&delta_path).await?;
@@ -289,18 +289,18 @@ async fn test_s5_failure_blocks_proof() -> Result<()> {
     let publisher = CheckpointPublisher::new("0xhostfail".to_string());
     let private_key = generate_test_private_key();
 
-    keyed(&publisher, "session-fail").await;
+    keyed(&publisher, "9304").await;
 
     publisher
         .buffer_message(
-            "session-fail",
+            &k("9304"),
             CheckpointMessage::new_user("Test message".to_string(), 100),
         )
         .await;
 
     let proof_hash = [0xFFu8; 32];
     let result = publisher
-        .publish_checkpoint("session-fail", proof_hash, 0, 1000, &private_key, &mock)
+        .publish_checkpoint(&k("9304"), 9304, proof_hash, 0, 1000, &private_key, &mock)
         .await;
 
     // Verify publish failed
@@ -313,7 +313,7 @@ async fn test_s5_failure_blocks_proof() -> Result<()> {
     );
 
     // Verify no data was stored (no orphaned state)
-    let index_path = "home/checkpoints/0xhostfail/session-fail/index.json";
+    let index_path = "home/checkpoints/0xhostfail/9304/index.json";
     assert!(
         mock.get(index_path).await.is_err(),
         "No index should exist after failure"
@@ -331,7 +331,7 @@ async fn test_session_resumption_from_s5() -> Result<()> {
 
     // Pre-populate S5 with existing session data
     let mut existing_index =
-        CheckpointIndex::new("session-resume".to_string(), "0xhostresume".to_string());
+        CheckpointIndex::new("9305".to_string(), "0xhostresume".to_string());
     existing_index.add_checkpoint(CheckpointEntry::with_timestamp(
         0,
         "0xoldproof".to_string(),
@@ -342,19 +342,19 @@ async fn test_session_resumption_from_s5() -> Result<()> {
     ));
     existing_index.host_signature = "0xsig".to_string();
 
-    let index_path = "home/checkpoints/0xhostresume/session-resume/index.json";
+    let index_path = "home/checkpoints/0xhostresume/9305/index.json";
     let index_bytes = serde_json::to_vec(&existing_index)?;
     mock.put(index_path, index_bytes).await?;
 
     // Create new publisher and initialize from S5
     let publisher = CheckpointPublisher::new("0xhostresume".to_string());
-    publisher.init_session("session-resume", &mock).await?;
-    keyed(&publisher, "session-resume").await;
+    publisher.init_session(9305, &mock).await?;
+    keyed(&publisher, "9305").await;
 
     // Continue the session
     publisher
         .buffer_message(
-            "session-resume",
+            &k("9305"),
             CheckpointMessage::new_user("Continuing conversation".to_string(), 1100),
         )
         .await;
@@ -362,7 +362,7 @@ async fn test_session_resumption_from_s5() -> Result<()> {
     let proof_hash = [0x99u8; 32];
     publisher
         .publish_checkpoint(
-            "session-resume",
+            &k("9305"), 9305,
             proof_hash,
             1000,
             2000,
@@ -392,26 +392,26 @@ async fn test_cleanup_deletes_all_checkpoint_data() -> Result<()> {
     let private_key = generate_test_private_key();
 
     // Create checkpoints
-    keyed(&publisher, "session-clean").await;
+    keyed(&publisher, "9306").await;
     publisher
         .buffer_message(
-            "session-clean",
+            &k("9306"),
             CheckpointMessage::new_user("Message 1".to_string(), 100),
         )
         .await;
     publisher
-        .publish_checkpoint("session-clean", [0x11u8; 32], 0, 1000, &private_key, &mock)
+        .publish_checkpoint(&k("9306"), 9306, [0x11u8; 32], 0, 1000, &private_key, &mock)
         .await?;
 
     publisher
         .buffer_message(
-            "session-clean",
+            &k("9306"),
             CheckpointMessage::new_user("Message 2".to_string(), 1100),
         )
         .await;
     publisher
         .publish_checkpoint(
-            "session-clean",
+            &k("9306"), 9306,
             [0x22u8; 32],
             1000,
             2000,
@@ -421,14 +421,14 @@ async fn test_cleanup_deletes_all_checkpoint_data() -> Result<()> {
         .await?;
 
     // Verify data exists
-    let index_path = "home/checkpoints/0xhostclean/session-clean/index.json";
+    let index_path = "home/checkpoints/0xhostclean/9306/index.json";
     assert!(mock.get(index_path).await.is_ok());
 
     // Run cleanup for cancelled session
     let result = cleanup_checkpoints(
         &mock,
         "0xhostclean",
-        "session-clean",
+        "9306",
         SessionState::Cancelled,
     )
     .await?;
@@ -454,21 +454,21 @@ async fn test_checkpoint_signatures_verifiable() -> Result<()> {
     let publisher = CheckpointPublisher::new("0xhostsig".to_string());
     let private_key = generate_test_private_key();
 
-    let user_key = keyed(&publisher, "session-sig").await;
+    let user_key = keyed(&publisher, "9307").await;
 
     publisher
         .buffer_message(
-            "session-sig",
+            &k("9307"),
             CheckpointMessage::new_user("Test".to_string(), 100),
         )
         .await;
 
     publisher
-        .publish_checkpoint("session-sig", [0xABu8; 32], 0, 1000, &private_key, &mock)
+        .publish_checkpoint(&k("9307"), 9307, [0xABu8; 32], 0, 1000, &private_key, &mock)
         .await?;
 
     // Fetch and verify delta signature
-    let delta_path = "home/checkpoints/0xhostsig/session-sig/delta_0.json";
+    let delta_path = "home/checkpoints/0xhostsig/9307/delta_0.json";
     let delta_bytes = mock.get(delta_path).await?;
     let delta: CheckpointDelta = serde_json::from_slice(&decrypt_bytes(&delta_bytes, &user_key))?;
 
@@ -491,21 +491,21 @@ async fn test_json_keys_alphabetically_sorted() -> Result<()> {
     let publisher = CheckpointPublisher::new("0xhostsort".to_string());
     let private_key = generate_test_private_key();
 
-    let user_key = keyed(&publisher, "session-sort").await;
+    let user_key = keyed(&publisher, "9308").await;
 
     publisher
         .buffer_message(
-            "session-sort",
+            &k("9308"),
             CheckpointMessage::new_user("Test".to_string(), 100),
         )
         .await;
 
     publisher
-        .publish_checkpoint("session-sort", [0xCDu8; 32], 0, 1000, &private_key, &mock)
+        .publish_checkpoint(&k("9308"), 9308, [0xCDu8; 32], 0, 1000, &private_key, &mock)
         .await?;
 
     // Fetch delta JSON
-    let delta_path = "home/checkpoints/0xhostsort/session-sort/delta_0.json";
+    let delta_path = "home/checkpoints/0xhostsort/9308/delta_0.json";
     let delta_bytes = mock.get(delta_path).await?;
     let delta_json = String::from_utf8(decrypt_bytes(&delta_bytes, &user_key))?;
 

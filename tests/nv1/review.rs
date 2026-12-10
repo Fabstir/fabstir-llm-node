@@ -93,15 +93,15 @@ async fn a_code_block_in_a_chat_that_holds_images_is_planned_unchanged() {
     {
         let mut store = server.session_store().write().await;
         store
-            .create_session_with_id("s-1".into(), Default::default())
+            .create_session_with_id(k1().as_str().into(), Default::default())
             .await
             .unwrap();
     }
     let store = server.session_store().read().await;
-    let e = store.history_summary_state("s-1").await.unwrap().0;
+    let e = store.history_summary_state(k1().as_str()).await.unwrap().0;
     store
         .store_turn(
-            "s-1",
+            k1().as_str(),
             e,
             m("user", "what is this?"),
             vec![held(&host, 32, 32, 100)],
@@ -116,6 +116,7 @@ async fn a_code_block_in_a_chat_that_holds_images_is_planned_unchanged() {
         .session_turn_native(
             "c",
             Some("s-1"),
+            Some(&k1()),
             None,
             None,
             true,
@@ -251,13 +252,13 @@ async fn the_store_cuts_carrying_under_one_lock_and_clears_the_pending_carry() {
     let host = HostImageBytes::new(1 << 30);
     let mut store = SessionStore::new(SessionStoreConfig::default());
     store
-        .create_session_with_id("s-1".into(), SessionConfig::default())
+        .create_session_with_id(k1().as_str().into(), SessionConfig::default())
         .await
         .unwrap();
-    let e = store.history_summary_state("s-1").await.unwrap().0;
+    let e = store.history_summary_state(k1().as_str()).await.unwrap().0;
     store
         .store_turn(
-            "s-1",
+            k1().as_str(),
             e,
             m("user", "look"),
             vec![held(&host, 32, 32, 100)],
@@ -265,20 +266,20 @@ async fn the_store_cuts_carrying_under_one_lock_and_clears_the_pending_carry() {
         )
         .await
         .unwrap();
-    let e = store.history_summary_state("s-1").await.unwrap().0;
+    let e = store.history_summary_state(k1().as_str()).await.unwrap().0;
     let cut = store
-        .truncate_session_history_checked_with_images("s-1", 0, e, Some("look"))
+        .truncate_session_history_checked_with_images(k1().as_str(), 0, e, Some("look"))
         .await;
     assert_eq!(cut.carried.as_ref().map(Vec::len), Some(1));
     assert!(!cut.holds_images, "the chat holds nothing after the cut");
     drop(cut);
-    let session = store.get_session("s-1").await.unwrap();
+    let session = store.get_session(k1().as_str()).await.unwrap();
     assert!(session.pending_carry.is_some());
     drop(session);
     assert_eq!(host.held(), BYTES);
-    store.clear_pending_carry("s-1").await;
+    store.clear_pending_carry(k1().as_str()).await;
     assert!(store
-        .get_session("s-1")
+        .get_session(k1().as_str())
         .await
         .unwrap()
         .pending_carry
@@ -286,10 +287,10 @@ async fn the_store_cuts_carrying_under_one_lock_and_clears_the_pending_carry() {
     assert_eq!(host.held(), 0);
     // a stale read (somebody else cut meanwhile) carries nothing
     for text in ["look", "more"] {
-        let e = store.history_summary_state("s-1").await.unwrap().0;
+        let e = store.history_summary_state(k1().as_str()).await.unwrap().0;
         store
             .store_turn(
-                "s-1",
+                k1().as_str(),
                 e,
                 m("user", text),
                 vec![held(&host, 32, 32, 100)],
@@ -298,14 +299,14 @@ async fn the_store_cuts_carrying_under_one_lock_and_clears_the_pending_carry() {
             .await
             .unwrap();
     }
-    let e = store.history_summary_state("s-1").await.unwrap().0;
-    store.truncate_session_history("s-1", 2).await;
+    let e = store.history_summary_state(k1().as_str()).await.unwrap().0;
+    store.truncate_session_history(k1().as_str(), 2).await;
     let cut = store
-        .truncate_session_history_checked_with_images("s-1", 0, e, Some("look"))
+        .truncate_session_history_checked_with_images(k1().as_str(), 0, e, Some("look"))
         .await;
     assert!(cut.state.is_none() && cut.carried.is_none());
     assert!(store
-        .get_session("s-1")
+        .get_session(k1().as_str())
         .await
         .unwrap()
         .pending_carry
@@ -342,4 +343,10 @@ fn an_images_digest_and_key_are_zeroised_on_drop() {
     let _: &zeroize::Zeroizing<[u8; 32]> = &p.key;
     let _: &zeroize::Zeroizing<[u8; 32]> = &p.original_sha256;
     assert!(!format!("{p:?}").contains(&hex::encode(*p.key)));
+}
+
+/// SI1: the state key the turn functions are handed (the store is keyed by it;
+/// `"s-1"` stays the wire label).
+fn k1() -> fabstir_llm_node::api::session_scope::StateKey {
+    fabstir_llm_node::api::session_scope::StateKey::for_test(Some(1), "s-1")
 }
