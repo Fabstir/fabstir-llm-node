@@ -23,7 +23,7 @@ pub fn build_prompt_with_context(
         context
     };
 
-    build_prompt_from_window(recent_context, prompt, thinking, None)
+    build_prompt_from_window(recent_context, prompt, thinking, None, None)
 }
 
 /// Build the prompt from an ALREADY CHOSEN history window (UKH1 U10, plan
@@ -39,12 +39,20 @@ pub fn build_prompt_with_history_window(
 ) -> String {
     // HC1 (plan D7): a leading message of the reserved role is the summary
     // of the stored messages before the window, put there by the server.
-    match window.split_first() {
+    // KA1 (plan D8): then, in that fixed order, the kept attachments.
+    let (summary, rest) = match window.split_first() {
         Some((first, rest)) if first.role == HISTORY_SUMMARY_ROLE => {
-            build_prompt_from_window(rest, prompt, thinking, Some(&first.content))
+            (Some(first.content.as_str()), rest)
         }
-        _ => build_prompt_from_window(window, prompt, thinking, None),
-    }
+        _ => (None, window),
+    };
+    let (kept, rest) = match rest.split_first() {
+        Some((first, rest)) if first.role == HISTORY_KEPT_ROLE => {
+            (Some(first.content.as_str()), rest)
+        }
+        _ => (None, rest),
+    };
+    build_prompt_from_window(rest, prompt, thinking, summary, kept)
 }
 
 /// How the Qwen ChatML template opens the model's reply when thinking is on: the
@@ -314,6 +322,7 @@ fn build_prompt_from_window(
     prompt: &str,
     thinking: Option<&str>,
     history_summary: Option<&str>,
+    history_kept: Option<&str>,
 ) -> String {
     // Get template from environment variable
     let template_name =
@@ -323,7 +332,8 @@ fn build_prompt_from_window(
 
     // 8.67.9: a whole ChatML conversation from the client (the OpenAI daemon) is
     // rendered as the messages it holds, roles intact, and on its own.
-    if recent_context.is_empty() && history_summary.is_none() {
+    // KA1 (plan D8): nor with a kept block, which only the server puts there.
+    if recent_context.is_empty() && history_summary.is_none() && history_kept.is_none() {
         if let Some(messages) = client_held_conversation(prompt) {
             tracing::debug!(
                 "🔧 Client sent a whole ChatML conversation ({} messages): rendered with its roles",
@@ -350,7 +360,13 @@ fn build_prompt_from_window(
     }
 
     if template == ChatTemplate::Qwen4 {
-        return build_qwen4_prompt_from_window(recent_context, prompt, thinking, history_summary);
+        return build_qwen4_prompt_from_window(
+            recent_context,
+            prompt,
+            thinking,
+            history_summary,
+            history_kept,
+        );
     }
 
     // Build message list for template, stripping any pre-existing chat markers
@@ -380,6 +396,14 @@ fn build_prompt_from_window(
     }
     messages.push(("user".to_string(), cleaned_prompt));
 
+    // KA1 (plan D8): the kept attachments go in front of the first user
+    // turn, inside it, cleaned as a user message is; the summary then goes
+    // in front of them.
+    if let Some(kept) = history_kept {
+        if let Some((_, content)) = messages.iter_mut().find(|(role, _)| role == "user") {
+            *content = merge_history_kept(&strip_chat_template_markers(kept), content);
+        }
+    }
     // HC1 (plan D7): the summary goes in front of the first user turn, inside
     // it. There always is one: the new message is a user turn.
     if let Some(summary) = history_summary {
@@ -400,6 +424,7 @@ fn build_qwen4_prompt_from_window(
     prompt: &str,
     thinking: Option<&str>,
     history_summary: Option<&str>,
+    history_kept: Option<&str>,
 ) -> String {
     let mut messages: Vec<(String, String)> = recent_context
         .iter()
@@ -407,6 +432,12 @@ fn build_qwen4_prompt_from_window(
         .collect();
     messages.push(("user".to_string(), prompt.to_string()));
     let mut messages = clean_qwen4_conversation(messages);
+    // KA1 (plan D8): cleaned on its own, as the summary is
+    if let Some(kept) = history_kept {
+        if let Some((_, content)) = messages.iter_mut().find(|(role, _)| role == "user") {
+            *content = merge_history_kept(&clean_qwen4_text(kept), content);
+        }
+    }
     if let Some(summary) = history_summary {
         if let Some((_, content)) = messages.iter_mut().find(|(role, _)| role == "user") {
             *content = merge_history_summary(&clean_qwen4_text(summary), content);
@@ -801,6 +832,17 @@ fn inject_qwen_reasoning(messages: &mut Vec<(String, String)>, thinking_mode: &s
 /// meaning, and only as the FIRST message: the server puts it there itself,
 /// from its own store.
 pub const HISTORY_SUMMARY_ROLE: &str = "history_summary";
+
+/// The reserved role of the kept attachments (KA1, plan D8): only as the
+/// leading message, or the one after the summary, of a window the server
+/// built ([`build_prompt_with_history_window`]).
+pub const HISTORY_KEPT_ROLE: &str = "history_kept";
+
+/// A user message with the kept attachments in front of it, inside the same
+/// turn (KA1, plan D8).
+pub fn merge_history_kept(kept: &str, user_text: &str) -> String {
+    format!("{kept}\n\n{user_text}")
+}
 
 /// A user message with the summary of the earlier conversation in front of
 /// it, inside the same turn (HC1, plan D7), so every template keeps its
@@ -1408,7 +1450,17 @@ pub fn stable_history_start(
     current_tokens: usize,
     n_ctx: usize,
 ) -> usize {
-    let budget = n_ctx - n_ctx / 8;
+    stable_history_start_within(history, current_tokens, n_ctx - n_ctx / 8)
+}
+
+/// [`stable_history_start`] against a `budget` handed in (KA1, plan D6: the
+/// budget the live attachments leave). A budget of 0 leaves every stored
+/// message out.
+pub fn stable_history_start_within(
+    history: &[(bool, usize)],
+    current_tokens: usize,
+    budget: usize,
+) -> usize {
     let step = (budget / 2).max(1);
     let cost = |tokens: usize| tokens + HISTORY_MESSAGE_OVERHEAD_TOKENS;
     let total: usize = HISTORY_FIXED_OVERHEAD_TOKENS

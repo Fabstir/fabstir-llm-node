@@ -80,6 +80,7 @@ fn job(messages: Vec<Message>, n_ctx: usize, previous: Option<&str>) -> SummaryJ
         counts,
         n_ctx,
         deadline: Instant::now() + Duration::from_secs(30),
+        stand_ins: false,
     }
 }
 

@@ -3,25 +3,31 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.77.0-session-state-owned-2026-12-10";
+pub const VERSION: &str = "v8.78.0-kept-attachments-2026-12-12";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.77.0";
+pub const VERSION_NUMBER: &str = "8.78.0";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
 
 /// Minor version number
-pub const VERSION_MINOR: u32 = 77;
+pub const VERSION_MINOR: u32 = 78;
 
 /// Patch version number
 pub const VERSION_PATCH: u32 = 0;
 
 /// Build date
-pub const BUILD_DATE: &str = "2026-12-10";
+pub const BUILD_DATE: &str = "2026-12-12";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.78.0 (KA1): attachments kept through summarising. On a host that summarises, the documents the user attached
+    // (the page's === FILE: === blocks) and the images the host still holds, of messages that left the window, stay
+    // in the model's input word for word, in one block after the summary, up to three quarters of the window; past
+    // that the oldest go, are named to the model and reported in stream_end.usage. Whether a host does it is
+    // capabilities.sessionHistoryKeptDocuments / sessionHistoryKeptImages in /v1/version.
+    "session-history-kept-attachments",
     // v8.77.0 (SI1): a session's state belongs to its owner. The conversation the host holds, its images and
     // summary, uploaded documents and the conversation backup's buffer and key are kept under a key the node derives
     // from what it verified (the signed job and the recovered signer; else the connection), never under the
@@ -935,6 +941,8 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.78.0 - attachments kept through summarising (Dec 2026); additive on the wire
+    "v8.78.0: additive on the wire, and no change on a host that does not summarise. On a host with SESSION_HISTORY_COMPACTION=true, when an encrypted WebSocket chat's stored messages leave the model's window, every document the user attached in them (a block from a line `=== FILE: <name> ===` to a line `=== END OF FILE ===` inside a user message) and every image the host still holds of them stays in the model's input word for word, in one block after the summary and before the recent messages; the messages themselves are rendered as stored. Attachments may take up to three quarters of the usable window; past that the least recently sent are dropped, summarised as before, and named to the model. stream_end.usage gains, on every turn this applies to, history_documents_kept, history_documents_dropped, history_images_kept and history_images_dropped: arrays of [message, ordinal] for every FILE block and image of every stored message before the window (numbers only; message = index of the stored message, ordinal = its place among that message's blocks or images, from 0). Absent when it does not apply. /v1/version gains capabilities.sessionHistoryKeptDocuments and sessionHistoryKeptImages. New optional setting SESSION_HISTORY_KEEP_ATTACHMENTS (unset, empty or true = on where summarising is on; false = off = 8.77.0; anything else refuses the start); keeping needs a window of 65,536 tokens or more. Nothing new is billed, proven or published; no document name, text or digest is logged (one numbers-only log line per turn with a kept block). Feature marker session-history-kept-attachments.",
     // v8.77.0 - a session's state belongs to its owner (Dec 2026); no change for sdk-core clients
     "v8.77.0: BEHAVIOUR: a session's host-held state (conversation, images, summary, uploaded document vectors, the conversation backup's buffer and recovery key) is kept per job and client key (the signed init's job and its recovered signer), or per connection for a plaintext session or an encrypted one whose jobId is not a number; the wire session_id is a label only and is never read as a job on the encrypted path. uploadVectors and searchVectors on a connection with no session start that passed are refused SESSION_AUTH_DENIED (no shared default-rag-session); stream_cancel stops only this connection's sessions. An init with no session_id takes its job number as its label. The checkpoint backup is published under the job number of the proofs it rides on; image, transcode and LTX rate limits count per job. Feature marker session-state-owned.",
     // v8.76.0 - the host enforces its own access rule (Dec 2026); additive on the wire, two behaviour changes
@@ -1611,6 +1619,8 @@ mod tests {
         assert!(FEATURES.contains(&"deposit-guard"));
         // v8.77.0 (SI1)
         assert!(FEATURES.contains(&"session-state-owned"));
+        // v8.78.0 (KA1)
+        assert!(FEATURES.contains(&"session-history-kept-attachments"));
         // v8.76.0 (HA2)
         assert!(FEATURES.contains(&"host-access-rule"));
         // v8.72.0
@@ -1876,15 +1886,15 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.77.0"));
-        assert!(version.contains("2026-12-10"));
+        assert!(version.contains("8.78.0"));
+        assert!(version.contains("2026-12-12"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.77.0-session-state-owned-2026-12-10");
-        assert_eq!(VERSION_NUMBER, "8.77.0");
-        assert_eq!(BUILD_DATE, "2026-12-10");
+        assert_eq!(VERSION, "v8.78.0-kept-attachments-2026-12-12");
+        assert_eq!(VERSION_NUMBER, "8.78.0");
+        assert_eq!(BUILD_DATE, "2026-12-12");
     }
 
     #[test]

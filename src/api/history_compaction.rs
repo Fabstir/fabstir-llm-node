@@ -55,6 +55,12 @@ pub const CUT_MARKER: &str = "[The rest of this message was left out here.]";
 pub struct CompactionSettings {
     pub enabled: bool,
     pub max_secs: u64,
+    /// KA1 (plan D13): keep attached documents and held images in the
+    /// model's input through summarising (`SESSION_HISTORY_KEEP_ATTACHMENTS`).
+    pub keep_attachments: bool,
+    /// KA1 (plan D1): the smallest window keeping works in. No setting
+    /// reaches it; the turn tests lower it for their small model.
+    pub keep_min_context: usize,
 }
 
 impl Default for CompactionSettings {
@@ -62,6 +68,8 @@ impl Default for CompactionSettings {
         Self {
             enabled: false,
             max_secs: DEFAULT_MAX_SECS,
+            keep_attachments: true,
+            keep_min_context: crate::api::history_attachments::KEEP_MIN_CONTEXT_TOKENS,
         }
     }
 }
@@ -74,6 +82,16 @@ impl CompactionSettings {
             get(name)
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
+        };
+        use crate::api::history_attachments::KEEP_SETTING;
+        let keep_attachments = match non_empty(KEEP_SETTING).as_deref() {
+            None | Some("true") => true,
+            Some("false") => false,
+            Some(other) => {
+                return Err(anyhow!(
+                    "{KEEP_SETTING} must be true or false, got {other:?}"
+                ));
+            }
         };
         let enabled = match non_empty(SETTING).as_deref() {
             None | Some("false") => false,
@@ -96,7 +114,12 @@ impl CompactionSettings {
                 n
             }
         };
-        Ok(Self { enabled, max_secs })
+        Ok(Self {
+            enabled,
+            max_secs,
+            keep_attachments,
+            ..Self::default()
+        })
     }
 
     /// The process environment.
@@ -294,6 +317,24 @@ pub fn chunk_ranges(costs: &[usize], limit: usize) -> Vec<Range<usize>> {
 
 /// The fixed instruction (plan section 4).
 pub fn instruction(words: usize) -> String {
+    instruction_for(words, false)
+}
+
+/// KA1 (plan D9): the sentence added when the transcript holds stand-ins.
+pub const STAND_IN_SENTENCE: &str = "A line of the form [Attached document \"name\"] marks where the user attached a document whose text is not shown here. Name the document where the conversation refers to it. Do not describe its contents and do not say whether it is still available.";
+
+/// [`instruction`] with [`STAND_IN_SENTENCE`] as a paragraph of its own
+/// after the numbered list (KA1, plan D9).
+pub fn instruction_with_stand_ins(words: usize) -> String {
+    instruction_for(words, true)
+}
+
+fn instruction_for(words: usize, stand_ins: bool) -> String {
+    let sentence = if stand_ins {
+        format!("{STAND_IN_SENTENCE}\n\n")
+    } else {
+        String::new()
+    };
     format!(
         "The text below is the earlier part of a conversation between a user and an assistant. \
 It is about to be removed from the assistant's context, and your summary is all that will remain of it.\n\
@@ -305,7 +346,7 @@ Write a summary of at most {words} words. Keep, in this order of importance:\n\
 4. for each document or long text the user supplied: what it is and its key points;\n\
 5. anything left open or promised.\n\
 \n\
-Write plain prose or short lists, in the language of the conversation. Do not address the user, \
+{sentence}Write plain prose or short lists, in the language of the conversation. Do not address the user, \
 do not add anything that is not in the text, and do not continue the conversation."
     )
 }
@@ -313,7 +354,18 @@ do not add anything that is not in the text, and do not continue the conversatio
 /// The user message of one summarising request: the instruction, the
 /// previous summary when folding, then the transcript.
 pub fn summary_request_text(words: usize, previous: Option<&str>, entries: &[String]) -> String {
-    let mut text = instruction(words);
+    summary_request_text_for(words, false, previous, entries)
+}
+
+/// [`summary_request_text`] with the instruction chosen (KA1, plan D9):
+/// `stand_ins` = [`instruction_with_stand_ins`].
+pub fn summary_request_text_for(
+    words: usize,
+    stand_ins: bool,
+    previous: Option<&str>,
+    entries: &[String],
+) -> String {
+    let mut text = instruction_for(words, stand_ins);
     if let Some(previous) = previous {
         text.push_str("\n\n[Summary of the part before this, written earlier]\n");
         text.push_str(previous.trim());
@@ -407,20 +459,33 @@ pub fn add_summarised(
 /// front as a message of the reserved role when there is one. The windowed
 /// prompt builder merges it into the first user turn (plan D7).
 pub fn context_with_summary(window: &[Message], summary: Option<&str>) -> Vec<Message> {
-    use crate::utils::context::HISTORY_SUMMARY_ROLE;
-    let mut context = Vec::with_capacity(window.len() + 1);
-    if let Some(summary) = summary {
-        context.push(Message {
-            role: HISTORY_SUMMARY_ROLE.to_string(),
-            content: summary.to_string(),
-            timestamp: None,
-        });
+    context_with_front(window, summary, None)
+}
+
+/// [`context_with_summary`] with the kept attachments (KA1, plan D8): the
+/// summary, then the kept block, each as a message of its reserved role
+/// when there is one, then the window.
+pub fn context_with_front(
+    window: &[Message],
+    summary: Option<&str>,
+    kept: Option<&str>,
+) -> Vec<Message> {
+    use crate::utils::context::{HISTORY_KEPT_ROLE, HISTORY_SUMMARY_ROLE};
+    let mut context = Vec::with_capacity(window.len() + 2);
+    for (role, text) in [(HISTORY_SUMMARY_ROLE, summary), (HISTORY_KEPT_ROLE, kept)] {
+        if let Some(text) = text {
+            context.push(Message {
+                role: role.to_string(),
+                content: text.to_string(),
+                timestamp: None,
+            });
+        }
     }
-    // The role is the server's: a stored message that claims it (a client can
-    // preload its session's history with any role) is an ordinary user
-    // message, never a summary.
+    // The roles are the server's: a stored message that claims one (a client
+    // can preload its session's history with any role) is an ordinary user
+    // message, never a summary or kept attachments.
     context.extend(window.iter().map(|message| {
-        if message.role == HISTORY_SUMMARY_ROLE {
+        if message.role == HISTORY_SUMMARY_ROLE || message.role == HISTORY_KEPT_ROLE {
             Message {
                 role: "user".to_string(),
                 ..message.clone()
@@ -468,6 +533,9 @@ pub struct SummaryJob {
     pub n_ctx: usize,
     /// All the work must end by this instant.
     pub deadline: Instant,
+    /// KA1 (plan D9): some message carries a stand-in for a document, so the
+    /// instruction gains its sentence.
+    pub stand_ins: bool,
 }
 
 /// A summary a turn needs and that is not written yet (plan D11): what
@@ -503,7 +571,9 @@ pub async fn write_summary<S: Summariser + ?Sized>(
     let prompt_room = job
         .n_ctx
         .saturating_sub(max + SUMMARY_LABEL_TOKENS + HISTORY_FIXED_OVERHEAD_TOKENS);
-    let instruction_tokens = summariser.count_tokens(&instruction(words)).await?;
+    let instruction_tokens = summariser
+        .count_tokens(&instruction_for(words, job.stand_ins))
+        .await?;
     // first sizing by stored counts; the assembled prompt is counted below
     let limit = job
         .n_ctx
@@ -538,7 +608,12 @@ pub async fn write_summary<S: Summariser + ?Sized>(
         if Instant::now() >= job.deadline {
             return Err(anyhow!("time limit"));
         }
-        let text = summary_request_text(words, summary.as_deref(), &entries[range.clone()]);
+        let text = summary_request_text_for(
+            words,
+            job.stand_ins,
+            summary.as_deref(),
+            &entries[range.clone()],
+        );
         let tokens = summariser.count_tokens(&text).await?;
         if tokens > prompt_room {
             if range.len() > 1 {

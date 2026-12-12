@@ -275,6 +275,8 @@ GET /v1/version
 | `capabilities.imageInput` | Boolean | `true` only when this host has a vision path configured: a VLM sidecar client (`VLM_ENDPOINT` non-blank), or (v8.69.0+) a vision projector loaded with a model (`LLAMA_MMPROJ_PATH`, see [Native image input](#native-image-input-v8690)). It is a host property, not a model property: a text-only model can read images through the host's sidecar. When `false`, a chat message carrying images is refused with `IMAGE_INPUT_UNAVAILABLE` (see [Image input](#image-input-v8672)) |
 | `capabilities.sessionContextReuse` | Boolean | v8.67.4+. `true` exactly when this host has `LLAMA_SESSION_CONTEXT_REUSE` on (see [Session context reuse](#session-context-reuse-v8673)). A client must not send context-compaction prompts to such a host: the node keeps the conversation inside the context itself. `false` when the setting is off or no model engine is loaded |
 | `capabilities.sessionHistoryCompaction` | Boolean | v8.68.0+. `true` exactly when this host has `SESSION_HISTORY_COMPACTION` on (see [History compaction](#history-compaction-v8680)): once a chat no longer fits the model's window, the model's input starts with a summary of the oldest messages, written by the host. `false` when the setting is off. A client's own compaction stays off on every host that lists `session-conversation-history`, whatever this says |
+| `capabilities.sessionHistoryKeptDocuments` | Boolean | v8.78.0+. `true` exactly when this host summarises (`SESSION_HISTORY_COMPACTION`) and keeps attached documents through it (`SESSION_HISTORY_KEEP_ATTACHMENTS` not `false`); see [Attached documents and images](#attached-documents-and-images-v8780). Whether a given turn kept them is said by that turn's `stream_end.usage` |
+| `capabilities.sessionHistoryKeptImages` | Boolean | v8.78.0+. `sessionHistoryKeptDocuments`, and the host reads chat images natively (a model with a projector): held images are kept as documents are |
 
 #### History compaction (v8.68.0+)
 
@@ -313,8 +315,9 @@ conversation for.
   setting is off, it was switched off for the prompt, nothing has left the window yet, or it could not be written).
   `summarised + used <= held`; when a summary is in use the first `summarised` stored messages are summarised and the
   last `used` are word for word, and the three add up.
-- **Attached documents.** A summary says what a document was and its key points; it does not keep its text. A
-  client should go on sending a document again when the message that carried it is not among the *used* ones.
+- **Attached documents.** On 8.68.0 to 8.77.0, and on any turn without the arrays of the next section, a summary
+  says what a document was and its key points; it does not keep its text, and a client should go on sending a
+  document again when the message that carried it is not among the *used* ones. From 8.78.0 see the next section.
 - **Going back.** The stored messages are kept; the summary is only how the model sees the old ones. When the client
   goes back to before the summarised part, the summary is dropped; if the shorter conversation fits the window the
   model sees the real messages again.
@@ -326,6 +329,50 @@ conversation for.
   unencrypted WebSocket request: none of them uses the host's stored conversation.
 - **Restart.** The summary lives in memory with the conversation, leaves with it when the job settles, and is lost
   with it at a restart (`history_messages_held: 0` in the next acknowledgement).
+
+#### Attached documents and images (v8.78.0+)
+
+On a host that summarises, the documents the user attached and the images the host still holds stay in the model's
+input when their messages leave the window. Setting `SESSION_HISTORY_KEEP_ATTACHMENTS`: unset, empty or `true` = on
+wherever `SESSION_HISTORY_COMPACTION` is on; `false` = off (8.77.0 exactly); any other value stops the node at start.
+It needs a model window of 65,536 tokens or more. Feature marker `session-history-kept-attachments`; capabilities
+`sessionHistoryKeptDocuments` and `sessionHistoryKeptImages`.
+
+- **What a document is.** A block inside a user message, on lines of their own: an opening line
+  `=== FILE: <name> ===` (a `User: ` label directly in front of it on the same line is allowed and is not part of the
+  block), the text, and a closing line `=== END OF FILE ===`. When a line is compared, a `\r`, spaces and tabs at its
+  END are ignored; nothing is ignored at its start. A closing line pairs with the NEAREST opening line before it; an
+  opening line met while another waits replaces it; a closing line with none waiting is ordinary text. In a whole
+  transcript stored as one message, marker lines after a line beginning `Assistant: ` are ordinary text until a line
+  beginning `User: `. At most 64 blocks are recognised in one message. Two blocks are the same document when their
+  text, name line included, is byte for byte the same. A document whose own text holds a line that is exactly a
+  marker is cut at that line: a client should alter such a line inside a document's text when it builds the block.
+  Assistant messages are never searched.
+- **What the model sees.** The summary, then one block holding every live document of the summarised messages word
+  for word (and one image per held image), then the recent messages exactly as stored. Messages are never
+  rewritten. Between steps of the window the block does not change, so consecutive prompts still extend one another.
+- **The cap.** Attachments in view may take up to three quarters of the usable window (86,016 tokens of a 131,072
+  window). Past that the least recently sent go first (a document sent again is the most recent). A dropped
+  attachment is summarised as before, and the model is told in its input that it is no longer in view, by name for
+  the six most recent documents; a message whose attachment was dropped leaves the window with it.
+- **What a client is told.** On every turn this applies to, `stream_end.usage` carries four arrays beside the
+  history counts, each always present, empty when it has no entry:
+  `history_documents_kept`, `history_documents_dropped`, `history_images_kept`, `history_images_dropped`. Each entry
+  is `[message, ordinal]`: `message` is the index of a stored message (0 is the first the host holds; the numbering
+  `history_messages_held` counts), `ordinal` counts that message's FILE blocks as the rule above finds them, in text
+  order (or its images in the order they were sent), from 0. Every FILE block and image of every stored message
+  BEFORE the window is in exactly one array of its kind: `kept` when the model's input holds it in full on this
+  turn, `dropped` when it does not. Numbers only: no name, text or digest (the frame is not encrypted). The arrays
+  are absent when it does not apply (the setting off, the prompt's `history_compaction: false`, a window under
+  65,536, a new message that cannot run on its own, a client-held conversation, an aside, a tool-calling turn, the
+  last-10 fallback when the host cannot count tokens, REST, the plaintext WebSocket); a client then follows the
+  8.77.0 rule above.
+- **A client's rule.** A document of a message that is not among the used ones is in the model's view exactly when
+  its position is in `history_documents_kept`; anything else (listed dropped, or not listed at all because the host
+  did not recognise the block) was not. Sending a document again makes it the most recent, so when they do not all
+  fit, send again only what the user still needs.
+- **Cost.** Nothing new is billed, proven or published; `prompt_tokens` includes the kept block. No document name,
+  text or digest is logged.
 
 #### Native image input (v8.69.0+)
 

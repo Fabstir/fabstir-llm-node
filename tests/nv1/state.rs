@@ -401,3 +401,38 @@ fn text_only_sessions_are_untouched() {
     assert!(!s.holds_images());
     let _: Option<HeldImage> = None;
 }
+
+/// KA1 (plan D11 step 3). Mutation: released in index order whatever the
+/// order given, part of a message released, or the released list wrong.
+#[test]
+fn make_room_in_order_releases_whole_messages_in_the_order_given_and_says_which() {
+    let host = HostImageBytes::new(1 << 30);
+    let one = 32 * 32 * 3;
+    let mut s = session_with_turns(4);
+    s.history_images.insert(0, vec![held(&host, 32, 32, 100)]);
+    s.history_images
+        .insert(2, vec![held(&host, 32, 32, 100), held(&host, 32, 32, 100)]);
+    s.history_images.insert(4, vec![held(&host, 32, 32, 100)]);
+    // four held; room for one more under a budget of four: one message goes,
+    // the first in the order given (message 2, both its images)
+    let (fits, released) = s.make_room_for_images_in_order(&[2, 0], one, 4 * one);
+    assert!(fits);
+    assert_eq!(released, [2]);
+    assert!(
+        s.history_images[&2].iter().all(|i| !i.is_held()),
+        "the whole message"
+    );
+    assert!(s.history_images[&0][0].is_held() && s.history_images[&4][0].is_held());
+    // nothing to release fits at once and says so
+    let (fits, released) = s.make_room_for_images_in_order(&[0], one, 4 * one);
+    assert!(fits && released.is_empty());
+    // a message not in the order is never released; refused when not enough
+    let (fits, released) = s.make_room_for_images_in_order(&[0, 2], 3 * one, 3 * one);
+    assert!(!fits);
+    assert_eq!(
+        released,
+        [0],
+        "message 2 holds nothing any more; 4 is not in the order"
+    );
+    assert!(s.history_images[&4][0].is_held());
+}

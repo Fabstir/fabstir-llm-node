@@ -433,6 +433,9 @@ pub struct TurnInputs {
     /// NV3 (plan D7, D8): the turn's images, when the requested model has a
     /// projector (`None` on every other host and model: today's turn).
     pub native: Option<crate::api::native_turn::NativeTurn>,
+    /// KA1 (plan D8, D12): the kept block and the report, exactly when
+    /// keeping applies to the turn (`None`: 8.77.0's turn, no arrays).
+    pub kept: Option<crate::api::history_attachments::KeptTurn>,
 }
 
 impl TurnInputs {
@@ -1474,6 +1477,7 @@ impl ApiServer {
             summarised: 0,
             pending_summary: None,
             native: None,
+            kept: None,
         };
         // NV3 (plan D13): a turn whose prompt holds only the new message's
         // images, its text cleaned as D4 says. Not native: unchanged.
@@ -1580,6 +1584,7 @@ impl ApiServer {
                     summarised: 0,
                     pending_summary: None,
                     native: None,
+                    kept: None,
                 },
                 holds_images,
                 epoch_at_read,
@@ -1606,6 +1611,7 @@ impl ApiServer {
                     summarised: 0,
                     pending_summary: None,
                     native: None,
+                    kept: None,
                 }
             }
         };
@@ -1650,6 +1656,7 @@ impl ApiServer {
                         summarised: 0,
                         pending_summary: None,
                         native: None,
+                        kept: None,
                     },
                     holds_images,
                     epoch_at_read,
@@ -1737,21 +1744,71 @@ impl ApiServer {
             (latest, Vec::new(), 0)
         };
         let message_image_tokens: usize = message_images.iter().map(|h| h.size.n_tokens).sum();
+        // `reserve_tokens`: room for text the handler adds in front of the
+        // message after this choice (web search results). HC1 (plan D4): with
+        // compaction on for the turn, room for the summary as well, the same
+        // on every such turn so the start still only moves forward as the
+        // chat grows. KA1 (plan D5): both worked out before the count.
+        use crate::api::history_attachments as ka;
+        use crate::api::history_compaction as hc;
+        let compaction =
+            hc::compaction_applies(self.history_compaction.enabled, history_compaction, n_ctx);
+        let summary_reserve = if compaction {
+            hc::summary_reserve(n_ctx)
+        } else {
+            0
+        };
+        // KA1 (plan D1, D5): with keeping on for the turn, the chat's
+        // documents are surveyed before the one counting call, and its images
+        // read; a chat with no document and no held image is planned exactly
+        // as before.
+        let keeping = ka::keeping_applies(
+            compaction,
+            self.history_compaction.keep_attachments,
+            n_ctx,
+            self.history_compaction.keep_min_context,
+        );
+        let image_info = |h: &crate::api::native_vision::HeldImage| ka::ImageInfo {
+            held: h.is_held(),
+            tokens: h.size.n_tokens,
+        };
+        let infos_of = |snapshot: &std::collections::BTreeMap<usize, Vec<crate::api::native_vision::HeldImage>>| -> Vec<Vec<ka::ImageInfo>> {
+            (0..all.len())
+                .map(|i| snapshot.get(&i).map_or_else(Vec::new, |v| v.iter().map(image_info).collect()))
+                .chain(std::iter::once(message_images.iter().map(image_info).collect()))
+                .collect()
+        };
+        let mut image_infos = if keeping { infos_of(&held_images) } else { Vec::new() };
+        let survey = if keeping {
+            let survey = ka::Survey::new(&all, &latest);
+            let holds = image_infos.iter().flatten().any(|i| i.held);
+            (survey.has_documents() || holds).then_some(survey)
+        } else {
+            None
+        };
         // Exact counts from the loaded model's tokenizer. Blocking: it waits
         // behind a running generation, as the request itself would.
         let counted = {
             let engine = engine.clone();
             let model_id = model_id.clone();
-            let mut texts: Vec<String> = all.iter().map(|m| m.content.clone()).collect();
-            texts.push(latest.clone());
+            let texts: Vec<String> = match &survey {
+                // KA1 (plan D5): own forms, then each distinct document once
+                Some(survey) => survey.texts_to_count(&all, &latest),
+                None => {
+                    let mut texts: Vec<String> = all.iter().map(|m| m.content.clone()).collect();
+                    texts.push(latest.clone());
+                    texts
+                }
+            };
+            let expected = texts.len();
             tokio::task::spawn_blocking(move || {
                 let refs: Vec<&str> = texts.iter().map(|t| t.as_str()).collect();
-                engine.count_tokens_many(&model_id, &refs)
+                engine.count_tokens_many(&model_id, &refs).map(|counts| (counts, expected))
             })
             .await
         };
         let counts = match counted {
-            Ok(Ok(counts)) if counts.len() == all.len() + 1 => counts,
+            Ok(Ok((counts, expected))) if counts.len() == expected => counts,
             _ => {
                 warn!("[D24] token counts unavailable; this turn uses the last-10 rule");
                 // after a cut on going back the stored history is `all`
@@ -1767,6 +1824,7 @@ impl ApiServer {
                     summarised: 0,
                     pending_summary: None,
                     native: None,
+                    kept: None,
                 };
                 // NV3 (plan D13): the new message's images only
                 if native_on {
@@ -1777,90 +1835,101 @@ impl ApiServer {
                 return Ok(turn);
             }
         };
-        // NV3 (plan D8): a message costs its text and the recorded tokens of
-        // every image it ever had, held or released
-        let sized = nt::message_costs(&all, &counts[..all.len()], &held_images);
-        // `reserve_tokens`: room for text the handler adds in front of the
-        // message after this choice (web search results). HC1 (plan D4): with
-        // compaction on for the turn, room for the summary as well, the same
-        // on every such turn so the start still only moves forward as the
-        // chat grows.
-        use crate::api::history_compaction as hc;
-        let compaction =
-            hc::compaction_applies(self.history_compaction.enabled, history_compaction, n_ctx);
-        let summary_reserve = if compaction {
-            hc::summary_reserve(n_ctx)
-        } else {
-            0
+        // KA1 (plan D5, D6): with attachments, the chat's costs and the window
+        // against what they leave. Otherwise today's rule: NV3 (plan D8) a
+        // message costs its text and the recorded tokens of every image it
+        // ever had, held or released.
+        let mut costs = survey.as_ref().and_then(|s| s.costs(&counts, &image_infos));
+        let latest_tokens = match &costs {
+            Some(costs) => costs.new_message().full() + reserve_tokens,
+            None => counts[all.len()] + reserve_tokens + message_image_tokens,
         };
-        let latest_tokens = counts[all.len()] + reserve_tokens + message_image_tokens;
-        let start = stable_history_start(&sized, latest_tokens + summary_reserve, n_ctx);
-        // HC1 (plan D3): the summary of what is out of the window
-        let mut render_from = start;
-        let mut summary = None;
-        let mut summarised = 0;
-        let mut pending_summary = None;
-        if compaction {
-            if let Some((epoch, stored)) = summary_state {
-                let stored = stored.filter(|s| s.covers <= all.len());
-                match hc::plan_summary(stored.as_ref(), start) {
-                    hc::SummaryPlan::Without { render_from: from } => render_from = from,
-                    hc::SummaryPlan::Use {
-                        render_from: covers,
-                        text,
-                    } => {
-                        // a window begins at a user message (or is empty)
-                        render_from = (covers..all.len())
-                            .find(|i| all[*i].role == "user")
-                            .unwrap_or(all.len());
-                        summarised = covers;
-                        summary = Some(text);
+        // KA1 (plan D1): keeping applies only to a turn whose new message can
+        // run on its own; one that cannot is planned by today's rule
+        let turn_fits = hc::turn_can_fit(latest_tokens, summary_reserve, n_ctx);
+        let window_extra = reserve_tokens + summary_reserve + ka::KEPT_LABEL_TOKENS;
+        let mut window_plan = None;
+        let start = match &costs {
+            Some(costs) if turn_fits => {
+                let plan = ka::plan_window(
+                    costs.stored(),
+                    costs.new_message(),
+                    costs.attachments.len(),
+                    window_extra,
+                    n_ctx,
+                );
+                let start = plan.start;
+                window_plan = Some(plan);
+                start
+            }
+            Some(costs) => {
+                let full: Vec<(bool, usize)> =
+                    costs.stored().iter().map(|m| (m.user, m.full())).collect();
+                stable_history_start(&full, latest_tokens + summary_reserve, n_ctx)
+            }
+            None => {
+                let sized = nt::message_costs(&all, &counts[..all.len()], &held_images);
+                stable_history_start(&sized, latest_tokens + summary_reserve, n_ctx)
+            }
+        };
+        // HC1 (plan D3): the summary of what is out of the window. KA1 (plan
+        // D11): chosen before the images make room, and again after when a
+        // kept image had to go; the pending summary is built from the last.
+        struct SummaryChoice {
+            render_from: usize,
+            summary: Option<String>,
+            summarised: usize,
+            write: Option<(usize, usize, Option<String>)>,
+        }
+        let choose = |start: usize| {
+            let mut choice = SummaryChoice {
+                render_from: start,
+                summary: None,
+                summarised: 0,
+                write: None,
+            };
+            if compaction {
+                if let Some((_, stored)) = &summary_state {
+                    let stored = stored.clone().filter(|s| s.covers <= all.len());
+                    match hc::plan_summary(stored.as_ref(), start) {
+                        hc::SummaryPlan::Without { render_from: from } => choice.render_from = from,
+                        hc::SummaryPlan::Use {
+                            render_from: covers,
+                            text,
+                        } => {
+                            // a window begins at a user message (or is empty)
+                            choice.render_from = (covers..all.len())
+                                .find(|i| all[*i].role == "user")
+                                .unwrap_or(all.len());
+                            choice.summarised = covers;
+                            choice.summary = Some(text);
+                        }
+                        hc::SummaryPlan::Write { from, to, previous }
+                            if hc::turn_can_fit(latest_tokens, summary_reserve, n_ctx) =>
+                        {
+                            choice.write = Some((from, to, previous));
+                        }
+                        // the turn cannot run anyway: nothing is written for it
+                        hc::SummaryPlan::Write { .. } => {}
                     }
-                    hc::SummaryPlan::Write { from, to, previous }
-                        if hc::turn_can_fit(latest_tokens, summary_reserve, n_ctx) =>
-                    {
-                        pending_summary = Some(hc::PendingSummary {
-                            state_key: state_key.clone(),
-                            epoch,
-                            base: stored.as_ref().and_then(|s| s.base()),
-                            to,
-                            model_id: model_id.clone(),
-                            job: hc::SummaryJob {
-                                previous,
-                                // NV3 (plan D9): an image is the word [Image]
-                                messages: if native_on {
-                                    nt::summary_messages(&all[from..to], from, &held_images)
-                                } else {
-                                    all[from..to].to_vec()
-                                },
-                                counts: counts[from..to].to_vec(),
-                                n_ctx,
-                                deadline: turn_started
-                                    .checked_add(Duration::from_secs(
-                                        self.history_compaction.max_secs,
-                                    ))
-                                    .unwrap_or(turn_started),
-                            },
-                        });
-                    }
-                    // the turn cannot run anyway: nothing is written for it
-                    hc::SummaryPlan::Write { .. } => {}
                 }
             }
-        }
-        info!(
-            "📝 Multi-turn: latest user message {} chars, {} of {} history messages from index {}, {} summarised{}",
-            latest.len(),
-            all.len() - render_from,
-            all.len(),
-            render_from,
-            summarised,
-            if pending_summary.is_some() {
-                ", a summary to write"
-            } else {
-                ""
+            choice
+        };
+        let mut choice = choose(start);
+        // KA1 (plan D7, D12): what is kept in front of the window, and the report
+        let view_for = |costs: &Option<ka::ChatCosts>,
+                        plan: &Option<ka::WindowPlan>,
+                        render_from: usize,
+                        infos: &[Vec<ka::ImageInfo>]| {
+            match (&survey, costs, plan) {
+                (Some(survey), Some(costs), Some(plan)) => {
+                    Some(ka::kept_view(survey, costs, plan, render_from, infos))
+                }
+                _ => None,
             }
-        );
+        };
+        let mut kept_view = view_for(&costs, &window_plan, choice.render_from, &image_infos);
         // Reuse candidate? The job is the one the request will bill
         // (`request_job`), so a settlement of it releases this context.
         let owner = reuse_owner(
@@ -1874,30 +1943,143 @@ impl ApiServer {
             reuse_alive,
         );
         // NV3 (plan D7): new images must fit the chat's budget; held images
-        // of messages before the window go first, then the turn is refused
-        let native = if native_on {
-            if new_has_images && carried == 0 {
-                let new_bytes: usize = message_images.iter().map(|h| h.held_bytes()).sum();
-                let fits = self
-                    .session_store
-                    .read()
-                    .await
-                    .make_room_for_images(
-                        sid,
-                        render_from,
-                        new_bytes,
-                        self.native_images.session_max_bytes,
-                    )
-                    .await;
-                if !fits {
-                    info!(
-                        "[NV3] chat image budget full: {} image(s) refused",
-                        message_images.len()
-                    );
-                    return Err(crate::api::image_input::ImageRefusal::SessionFull);
+        // of messages before the window go first, then the turn is refused.
+        // KA1 (plan D11): on a keeping turn, messages with no kept image
+        // first, then those with one; never a message in the window.
+        if native_on && new_has_images && carried == 0 {
+            let new_bytes: usize = message_images.iter().map(|h| h.held_bytes()).sum();
+            let max = self.native_images.session_max_bytes;
+            let fits = match kept_view.as_ref().map(|v| v.image_messages()) {
+                Some(kept_messages) => {
+                    let holding: Vec<usize> = held_images
+                        .range(..choice.render_from)
+                        .filter(|(_, v)| v.iter().any(|h| h.is_held()))
+                        .map(|(i, _)| *i)
+                        .collect();
+                    let order = ka::release_order(&holding, &kept_messages, choice.render_from);
+                    let (fits, released) = self
+                        .session_store
+                        .read()
+                        .await
+                        .make_room_for_images_in_order(sid, &order, new_bytes, max)
+                        .await;
+                    // step 4: the same releases in the planner's own copy; a kept
+                    // image released means the plan is made once more
+                    let kept_went = released.iter().any(|i| kept_messages.contains(i));
+                    for index in &released {
+                        if let Some(images) = held_images.get_mut(index) {
+                            images.iter_mut().for_each(|h| h.release());
+                        }
+                    }
+                    if kept_went {
+                        image_infos = infos_of(&held_images);
+                        costs = survey.as_ref().and_then(|s| s.costs(&counts, &image_infos));
+                        window_plan = costs.as_ref().map(|c| {
+                            ka::plan_window(
+                                c.stored(),
+                                c.new_message(),
+                                c.attachments.len(),
+                                window_extra,
+                                n_ctx,
+                            )
+                        });
+                        // never earlier than the first plan's start (the step stays put)
+                        choice = choose(window_plan.as_ref().map_or(start, |p| p.start.max(start)));
+                        kept_view =
+                            view_for(&costs, &window_plan, choice.render_from, &image_infos);
+                    }
+                    fits
                 }
+                None => {
+                    self.session_store
+                        .read()
+                        .await
+                        .make_room_for_images(sid, choice.render_from, new_bytes, max)
+                        .await
+                }
+            };
+            if !fits {
+                info!(
+                    "[NV3] chat image budget full: {} image(s) refused",
+                    message_images.len()
+                );
+                return Err(crate::api::image_input::ImageRefusal::SessionFull);
             }
-            let (window, mut pixels) =
+        }
+        let render_from = choice.render_from;
+        let summary = choice.summary;
+        let summarised = choice.summarised;
+        // HC1 (plan D11): the summary this turn needs, built from the final choice
+        let pending_summary = match (choice.write, &summary_state) {
+            (Some((from, to, previous)), Some((epoch, stored))) => {
+                let stored = stored.clone().filter(|s| s.covers <= all.len());
+                // KA1 (plan D9): a live document is its stand-in line, a dropped
+                // one stays in full; counts are each message's own plus its
+                // dropped documents
+                let (messages, job_counts, stand_ins) = match (&survey, &costs, &window_plan) {
+                    (Some(survey), Some(costs), Some(plan)) => {
+                        ka::summary_inputs(survey, costs, plan, &all, from, to)
+                    }
+                    _ => (all[from..to].to_vec(), counts[from..to].to_vec(), false),
+                };
+                Some(hc::PendingSummary {
+                    state_key: state_key.clone(),
+                    epoch: *epoch,
+                    base: stored.as_ref().and_then(|s| s.base()),
+                    to,
+                    model_id: model_id.clone(),
+                    job: hc::SummaryJob {
+                        previous,
+                        // NV3 (plan D9): an image is the word [Image]
+                        messages: if native_on {
+                            nt::summary_messages(&messages, from, &held_images)
+                        } else {
+                            messages
+                        },
+                        counts: job_counts,
+                        n_ctx,
+                        deadline: turn_started
+                            .checked_add(Duration::from_secs(self.history_compaction.max_secs))
+                            .unwrap_or(turn_started),
+                        stand_ins,
+                    },
+                })
+            }
+            _ => None,
+        };
+        info!(
+            "📝 Multi-turn: latest user message {} chars, {} of {} history messages from index {}, {} summarised{}",
+            latest.len(),
+            all.len() - render_from,
+            all.len(),
+            render_from,
+            summarised,
+            if pending_summary.is_some() {
+                ", a summary to write"
+            } else {
+                ""
+            }
+        );
+        // KA1 (plan D8, D12, D14): the kept block and the report. A keeping
+        // turn of a chat with no document and no held image is planned as
+        // 8.77.0 and lists only its released images before the window.
+        let kept = match (&survey, &kept_view) {
+            (Some(survey), Some(view)) => Some(ka::KeptTurn {
+                block: ka::kept_block_for(survey, view),
+                report: view.report.clone(),
+                tokens: view.tokens,
+            }),
+            (None, _) if keeping && turn_fits => Some(ka::KeptTurn {
+                report: ka::released_report(&image_infos[..all.len()], render_from),
+                ..ka::KeptTurn::default()
+            }),
+            _ => None,
+        };
+        if let Some(kept) = kept.as_ref().filter(|k| k.block.is_some()) {
+            info!("{}", kept.log_line());
+        }
+        let native = if native_on {
+            let (window, pixels) =
                 nt::render_window(&all[render_from..], render_from, &held_images);
             let window_tokens: usize = held_images
                 .range(render_from..)
@@ -1905,16 +2087,29 @@ impl ApiServer {
                 .filter(|h| h.is_held())
                 .map(|h| h.size.n_tokens)
                 .sum();
-            pixels.extend(message_images.iter().filter_map(|h| h.image().cloned()));
+            // KA1 (plan D8): the kept images' pixels go first, in the order of
+            // their markers in the kept block
+            let kept_images: Vec<&crate::api::native_vision::HeldImage> = kept_view
+                .iter()
+                .flat_map(|v| v.images.iter())
+                .filter_map(|(m, j)| held_images.get(m).and_then(|v| v.get(*j)))
+                .collect();
+            let kept_tokens: usize = kept_images.iter().map(|h| h.size.n_tokens).sum();
+            let mut images: Vec<_> = kept_images
+                .iter()
+                .filter_map(|h| h.image().cloned())
+                .collect();
+            images.extend(pixels);
+            images.extend(message_images.iter().filter_map(|h| h.image().cloned()));
             Some((
                 window,
                 nt::NativeTurn {
                     prompt: nt::ImagePrompt {
-                        images: pixels,
+                        images,
                         latest_images: message_images.len(),
                     },
                     carried,
-                    image_tokens: window_tokens + message_image_tokens,
+                    image_tokens: kept_tokens + window_tokens + message_image_tokens,
                     to_store: message_images,
                     epoch_read: epoch_now,
                 },
@@ -1937,6 +2132,7 @@ impl ApiServer {
             summarised,
             pending_summary,
             native,
+            kept,
         })
     }
 
@@ -2007,6 +2203,19 @@ impl ApiServer {
     /// `capabilities.sessionHistoryCompaction` in `/v1/version`.
     pub fn history_compaction_capability(&self) -> bool {
         self.history_compaction.enabled
+    }
+
+    /// KA1 (plan D13): whether this host keeps attached documents through
+    /// summarising (`SESSION_HISTORY_COMPACTION` and
+    /// `SESSION_HISTORY_KEEP_ATTACHMENTS` both on). From settings alone, as
+    /// `sessionHistoryCompaction` is.
+    pub fn history_kept_documents_capability(&self) -> bool {
+        self.history_compaction.enabled && self.history_compaction.keep_attachments
+    }
+
+    /// KA1 (plan D13): that, and the host reads images natively.
+    pub fn history_kept_images_capability(&self) -> bool {
+        self.history_kept_documents_capability() && self.native_image_host_now()
     }
 
     /// HC1 (8.68.1): the summary's time limit in seconds
@@ -3721,6 +3930,7 @@ impl ApiServer {
             } else {
                 Some(crate::api::native_turn::NativeTurn::new_only(images, false, 0))
             },
+            kept: None,
         }
     }
 
@@ -4377,6 +4587,10 @@ pub fn version_body(server: &ApiServer) -> serde_json::Value {
         // HC1 (8.68.0): true when the host summarises a long chat's oldest
         // messages instead of only dropping them.
         "sessionHistoryCompaction": server.history_compaction_capability(),
+        // KA1 (8.78.0): true when the host keeps attached documents (and, the
+        // second, held images) in the model's input through summarising.
+        "sessionHistoryKeptDocuments": server.history_kept_documents_capability(),
+        "sessionHistoryKeptImages": server.history_kept_images_capability(),
         // 8.73.0: whether this host searches the web at all, and whether it is a
         // regional host whose searches stay in its region (Mojeek alone, no page
         // fetches). A client in a regional session may offer web search only on
@@ -7908,6 +8122,8 @@ Ok(turn) => tool_prepared = Some(turn),
                                                                 };
                                                                 let history_summarised = turn_inputs.summarised;
                                                                 let turn_summary = turn_inputs.summary.clone();
+                                                                // KA1 (plan D8, D12): the kept block and the report
+                                                                let turn_kept = turn_inputs.kept.clone();
                                                                 // D24: how much of the stored conversation the model sees this turn
                                                                 let history_view = turn_inputs.held.zip(turn_inputs.used());
                                                                 let history_windowed = turn_inputs.windowed;
@@ -7933,7 +8149,7 @@ Ok(turn) => tool_prepared = Some(turn),
                                                                 // HC1 (plan D7): the summary rides in front of the window
                                                                 let conversation_context_json =
                                                                     serde_json::to_value(
-                                                                        crate::api::history_compaction::context_with_summary(&turn_history, turn_summary.as_deref()),
+                                                                        crate::api::history_compaction::context_with_front(&turn_history, turn_summary.as_deref(), turn_kept.as_ref().and_then(|k| k.block.as_deref())),
                                                                     )
                                                                     .unwrap_or(json!([]));
 
@@ -8273,6 +8489,8 @@ if let Some(receipt) = response.receipt.as_ref() {
                                                                                                                 if let Some(ref cu) = meta.context_usage {
                                                                                                                     stream_end_msg["usage"] = stream_usage_json(cu, history_view);
                                                                                                                     crate::api::history_compaction::add_summarised(&mut stream_end_msg["usage"], history_view, history_summarised);
+                                                                                                                    // KA1 (plan D12): the four arrays, keeping turns only
+                                                                                                                    crate::api::history_attachments::add_kept_report(&mut stream_end_msg["usage"], history_view, turn_kept.as_ref().map(|k| &k.report));
                                                                                                                     // NV4 (plan D14): image_tokens and images_carried, image turns only
                                                                                                                     crate::api::native_turn::add_image_usage(&mut stream_end_msg["usage"], native_turn.as_ref());
                                                                                                                 }

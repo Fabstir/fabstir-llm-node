@@ -204,6 +204,8 @@ fn the_frame_carries_the_hosts_own_limit() {
     server.set_history_compaction_for_test(CompactionSettings {
         enabled: true,
         max_secs: 45,
+        keep_attachments: false,
+        ..CompactionSettings::default()
     });
     assert_eq!(server.history_compaction_limit_secs(), 45);
 }
@@ -224,6 +226,8 @@ async fn version_lists_the_feature_and_the_capability_follows_the_setting() {
     server.set_history_compaction_for_test(CompactionSettings {
         enabled: true,
         max_secs: 90,
+        keep_attachments: false,
+        ..CompactionSettings::default()
     });
     assert_eq!(
         version_body(&server)["capabilities"]["sessionHistoryCompaction"],
@@ -255,9 +259,11 @@ fn turn(pending: bool) -> TurnInputs {
                 counts: vec![],
                 n_ctx: 8192,
                 deadline: std::time::Instant::now(),
+                stand_ins: false,
             },
         }),
         native: None,
+        kept: None,
     }
 }
 
@@ -304,7 +310,8 @@ fn the_encrypted_chat_path_plans_tells_writes_and_reports() {
     let plan = one("WEB_SEARCH_RESERVE_TOKENS}else{0},history_compaction,native_new,client_holds,).await");
     let frame = one("letframe=crate::api::history_compaction::compaction_frame(current_session_id.as_deref(),json_msg.get(\"id\"),server.history_compaction_limit_secs());");
     let write = one("server.write_history_summary(pending).await");
-    let context = one("crate::api::history_compaction::context_with_summary(&turn_history,turn_summary.as_deref()),");
+    // KA1 (8.78.0): the handler's carrier also takes the kept block
+    let context = one("crate::api::history_compaction::context_with_front(&turn_history,turn_summary.as_deref(),turn_kept.as_ref().and_then(|k|k.block.as_deref())),");
     let report = one("crate::api::history_compaction::add_summarised(&mutstream_end_msg[\"usage\"],history_view,history_summarised);");
     assert!(switch < plan && plan < frame && frame < write && write < context && context < report);
     // the frame is sent, and only a client that is still there gets a summary written

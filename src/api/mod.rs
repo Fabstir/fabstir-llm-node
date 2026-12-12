@@ -6,6 +6,7 @@ pub mod embed;
 pub mod errors;
 pub mod generate_image;
 pub mod handlers;
+pub mod history_attachments;
 pub mod history_compaction;
 pub mod history_summariser;
 pub mod http_server;

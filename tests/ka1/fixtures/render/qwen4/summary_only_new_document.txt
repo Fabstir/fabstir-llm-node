@@ -1,0 +1,14 @@
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>user
+[Summary of the earlier part of this conversation. The full text no longer fits in the context, so the host summarised it.]
+The user attached two notes and asked about them.
+[End of summary. The conversation continues below.]
+
+User: === FILE: alpha notes.txt ===
+Alpha line one.
+Alpha line two, with  quoted.
+=== END OF FILE ===
+User question: read this one<|im_end|>
+<|im_start|>assistant
+<think>

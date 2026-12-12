@@ -1,0 +1,7 @@
+<|im_start|>user
+User: === FILE: alpha notes.txt ===
+Alpha line one.
+Alpha line two, with  quoted.
+=== END OF FILE ===
+User question: read this one<|im_end|>
+<|im_start|>assistant

@@ -492,6 +492,25 @@ impl SessionStore {
             .is_some_and(|s| s.make_room_for_images(window_start, new_bytes, max))
     }
 
+    /// KA1 (plan D11 step 3): make room in a session for `new_bytes` of
+    /// images, releasing whole messages in `order` (see
+    /// `WebSocketSession::make_room_for_images_in_order`). `(false, [])` when
+    /// the session is gone.
+    pub async fn make_room_for_images_in_order(
+        &self,
+        session_id: &str,
+        order: &[usize],
+        new_bytes: usize,
+        max: usize,
+    ) -> (bool, Vec<usize>) {
+        let mut sessions = self.sessions.write().await;
+        sessions
+            .get_mut(session_id)
+            .map_or((false, Vec::new()), |s| {
+                s.make_room_for_images_in_order(order, new_bytes, max)
+            })
+    }
+
     /// HC1: a session's history epoch and what it holds about its summary,
     /// read together (after any cut the turn itself made).
     pub async fn history_summary_state(

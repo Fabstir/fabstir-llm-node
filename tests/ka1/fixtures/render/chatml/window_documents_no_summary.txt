@@ -1,0 +1,19 @@
+<|im_start|>user
+=== FILE: alpha notes.txt ===
+Alpha line one.
+Alpha line two, with  quoted.
+=== END OF FILE ===
+=== FILE: beta.md ===
+# Beta
+The beta body.
+=== END OF FILE ===
+User question: what do they say?<|im_end|>
+<|im_start|>assistant
+They describe alpha and beta.<|im_end|>
+<|im_start|>user
+User: And the first one?<|im_end|>
+<|im_start|>assistant
+It has two lines.<|im_end|>
+<|im_start|>user
+User: Which is longer?<|im_end|>
+<|im_start|>assistant

@@ -904,7 +904,12 @@ async fn t14_turn_inputs_whole_history_and_owner_only_when_reuse_applies() {
         .session_turn_inputs(
             "conn-1",
             Some("unknown"),
-            (Some("unknown")).map(|s| sk(s)).as_ref(),
+            // SI1: every non-numeric label maps to the connection's key, so the
+            // unknown session needs a key of its own (fixed in KA1, 8.78.0)
+            Some(&fabstir_llm_node::api::session_scope::StateKey::for_test(
+                None,
+                "conn-unknown",
+            )),
             Some(1),
             Some(&key),
             true,

@@ -516,6 +516,36 @@ impl WebSocketSession {
         fits(held)
     }
 
+    /// KA1 (plan D11 step 3): make room for `new_bytes` of images under
+    /// `max`, releasing ALL the images of one message at a time in the order
+    /// given (the caller's: only messages before the window). Returns whether
+    /// they fit, and the indexes of the messages whose images were released.
+    pub fn make_room_for_images_in_order(
+        &mut self,
+        order: &[usize],
+        new_bytes: usize,
+        max: usize,
+    ) -> (bool, Vec<usize>) {
+        let fits = |held: usize| held.saturating_add(new_bytes) <= max;
+        let mut held = self.held_image_bytes();
+        let mut released = Vec::new();
+        for index in order {
+            if fits(held) {
+                break;
+            }
+            if let Some(images) = self.history_images.get_mut(index) {
+                if images.iter().any(|i| i.is_held()) {
+                    for image in images.iter_mut() {
+                        held -= image.held_bytes();
+                        image.release();
+                    }
+                    released.push(*index);
+                }
+            }
+        }
+        (fits(held), released)
+    }
+
     pub fn clear(&mut self) {
         self.conversation_history.clear();
         self.history_images.clear();

@@ -111,5 +111,5 @@ fn the_wait_skips_a_job_confirmed_settled_and_reads_its_bound() {
 #[test]
 fn the_version_lists_the_feature() {
     assert!(fabstir_llm_node::version::FEATURES.contains(&"settles-after-reply"));
-    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.77.0");
+    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.78.0");
 }

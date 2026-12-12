@@ -91,6 +91,8 @@ async fn server(engine: Arc<LlmEngine>, model_id: &str, compaction: bool) -> Api
     server.set_history_compaction_for_test(CompactionSettings {
         enabled: compaction,
         max_secs: 120,
+        keep_attachments: false,
+        ..CompactionSettings::default()
     });
     server.set_engine(engine).await;
     server.set_default_model_id(model_id.to_string()).await;

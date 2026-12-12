@@ -112,6 +112,9 @@ services:
       # before its first token, within the time limit below (docs/API.md "History compaction").
       SESSION_HISTORY_COMPACTION: ${SESSION_HISTORY_COMPACTION:-true}
       SESSION_HISTORY_COMPACTION_MAX_SECS: ${SESSION_HISTORY_COMPACTION_MAX_SECS:-90}
+      # KA1 (8.78.0): attached documents and held images stay in the model's input through summarising, up to three
+      # quarters of the window (docs/API.md "Attached documents and images"). false = 8.77.0 exactly.
+      SESSION_HISTORY_KEEP_ATTACHMENTS: ${SESSION_HISTORY_KEEP_ATTACHMENTS:-true}
       # NV1 (8.69.0): the model reads chat images itself through its own vision projector (encrypted chats only, not
       # billed; docs/API.md "Native image input"). The projector (snapshot 38bb39ee, 904,004,000 bytes) is copied
       # into the same WSL-disk folder as the shards, beside MODEL_PATH, for the same load-speed reason; the node
