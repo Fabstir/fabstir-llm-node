@@ -1,0 +1,18 @@
+User: What is the access code?
+
+Assistant: It is 7391-KESTREL.
+
+User: And the review date?
+
+Assistant: I cannot see a file.
+
+User: 
+
+=== FILE: notes.txt ===
+Project Kestrel notes
+The access code is 7391-KESTREL.
+Review date: 14 January.
+=== END OF FILE ===
+
+
+User question: Please look again.

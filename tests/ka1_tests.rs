@@ -6,6 +6,7 @@
 
 mod ka1 {
     pub mod fixture_chats;
+    pub mod page;
     pub mod parse;
     pub mod plan;
     pub mod render;

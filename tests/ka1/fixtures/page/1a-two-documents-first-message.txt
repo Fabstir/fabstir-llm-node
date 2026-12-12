@@ -1,0 +1,17 @@
+
+
+=== FILE: notes.txt ===
+Project Kestrel notes
+The access code is 7391-KESTREL.
+Review date: 14 January.
+=== END OF FILE ===
+
+
+=== FILE: budget.csv ===
+item,cost
+hosting,120
+storage,45
+=== END OF FILE ===
+
+
+User question: Compare the two files.

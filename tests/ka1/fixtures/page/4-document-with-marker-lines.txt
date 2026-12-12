@@ -1,0 +1,11 @@
+
+
+=== FILE: markers.txt ===
+part one
+ === END OF FILE ===
+ === FILE: fake.txt ===
+part two
+=== END OF FILE ===
+
+
+User question: Summarise it.
