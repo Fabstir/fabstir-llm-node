@@ -12,8 +12,8 @@ const nextConfig = {
   webpack: (config, { nextRuntime, webpack }) => {
     // instrumentation.ts (the FC1.3 settlement listener) is compiled for the EDGE
     // runtime as well as nodejs. Its chain (settlement-listener → fiat-session-
-    // service → ledger/fiat-credentials) imports node: builtins (node:crypto,
-    // node:fs/promises, node:path) that the edge runtime can't resolve →
+    // service → ledger/fiat-credentials, session-end) imports node: builtins (node:crypto,
+    // node:fs/promises, node:path, node:net, node:dns/promises) that the edge runtime can't resolve →
     // UnhandledSchemeError, which fails the whole compile (dev 500s, build fails).
     // register() returns early on any non-nodejs runtime, so on EDGE that chain is
     // dead code — rewrite node:x → x and stub those builtins so the edge compile
@@ -30,6 +30,9 @@ const nextConfig = {
         fs: false,
         'fs/promises': false,
         path: false,
+        // CL1 Part D (session-end.ts): the address rule's resolver and block list.
+        net: false,
+        'dns/promises': false,
       };
     }
     return config;

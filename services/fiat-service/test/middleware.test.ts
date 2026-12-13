@@ -97,11 +97,26 @@ describe('actual requests on browser routes', () => {
       '/v1/fiat/credential/self-serve',
       '/v1/fiat/owners/prepare',
       '/v1/fiat/owners/submit',
+      // CL1 B5/D2
+      '/v1/fiat/headroom',
+      '/v1/fiat/session/end',
     ]) {
       const res = middleware(req(p, { method: 'POST', origin: UI }));
       expect(res.headers.get('access-control-allow-origin'), p).toBe(UI);
       expect(res.headers.get('cache-control'), p).toBe('no-store');
     }
+  });
+});
+
+describe('CL1 B5/D2: the two paths a page now calls', () => {
+  it.each([['/v1/fiat/session/end'], ['/v1/fiat/headroom']])('a_browser_may_call_the_two_new_routes: %s', (path) => {
+    // mutation: either path left out of middleware.ts → no CORS answer, the
+    // browser blocks the page's call.
+    const pre = middleware(req(path, { method: 'OPTIONS', origin: UI }));
+    expect(pre.status).toBe(204);
+    expect(isPassThrough(pre)).toBe(false);
+    expect(pre.headers.get('access-control-allow-origin')).toBe(UI);
+    expect(pre.headers.get('access-control-allow-headers')).toContain('authorization');
   });
 });
 

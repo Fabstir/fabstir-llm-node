@@ -60,6 +60,29 @@ export function signSessionAuthorisation(sessionId: bigint, clientAddress: strin
   return { scheme: SESSION_AUTH_SCHEME, signature: signature.serialized, clientAddress: client };
 }
 
+/** CL1 D1/D3 — the scheme of a request asking a host to end a card session. */
+export const SESSION_END_SCHEME = 'fc1-session-end-v1';
+
+/**
+ * The signed text of a session-end request, locked cross-repo (the node's
+ * Rust handler hashes the SAME string): keccak256(utf8("FC1-SESSION-END:
+ * <sessionId decimal>:<issuedAt unix seconds decimal>")), the raw digest as
+ * for session-auth. A text of its own, so that an authorisation can never be
+ * replayed as an end request, nor the reverse. `sessionId` is the whole
+ * number (no leading zeros: a bigint), `issuedAt` whole SECONDS.
+ */
+export function sessionEndDigest(sessionId: bigint, issuedAt: number): string {
+  if (!Number.isSafeInteger(issuedAt) || issuedAt < 0) {
+    throw new Error(`issuedAt must be whole unix seconds, got ${issuedAt}`);
+  }
+  return keccak256(toUtf8Bytes(`FC1-SESSION-END:${sessionId}:${issuedAt}`));
+}
+
+/** The session-auth key's signature (r||s||v, v in {27,28}) over sessionEndDigest. */
+export function signSessionEnd(sessionId: bigint, issuedAt: number): string {
+  return new SigningKey(requireAuthKey()).sign(sessionEndDigest(sessionId, issuedAt)).serialized;
+}
+
 /** The address the node must be configured with to verify authorisations. */
 export function backendAuthAddress(): string {
   return new Wallet(requireAuthKey()).address;
@@ -341,6 +364,9 @@ export interface ProductionVault {
   readAllowance(): Promise<bigint>;
   modelPrice: ModelPriceReader;
   hostMetadata: HostMetadataReader;
+  /** CL1 D3 — the host's address on the web (registry). Optional so a scripted
+   *  vault without it builds a backend whose session-end answers HOST_CANNOT. */
+  hostApiUrl?: (host: string) => Promise<string>;
 }
 
 /** The vault's chain id: FIAT_CHAIN_ID, or Base Sepolia when unset or blank
@@ -382,6 +408,7 @@ export function productionVault(): ProductionVault {
     readAllowance: async () => BigInt(await usdc.getFunction('allowance')(wallet.address, marketplaceAddress)),
     modelPrice: makeChainModelPriceReader(provider),
     hostMetadata: makeChainHostMetadataReader(provider),
+    hostApiUrl: makeChainHostApiUrlReader(provider),
   };
 }
 
@@ -408,6 +435,20 @@ export function makeChainHostMetadataReader(provider: JsonRpcProvider): HostMeta
   );
   const read = registry.getFunction('getNodeFullInfo');
   return async (host) => String((await read(host))[3]);
+}
+
+/** CL1 D3 — the same registry call; its FIFTH value is the host's address on
+ *  the web (the URL clients connect to). */
+export function makeChainHostApiUrlReader(provider: JsonRpcProvider): (host: string) => Promise<string> {
+  const registry = new Contract(
+    nodeRegistryAddress(),
+    [
+      'function getNodeFullInfo(address host) view returns (address, uint256, bool, string, string, bytes32[], uint256, uint256)',
+    ],
+    provider
+  );
+  const read = registry.getFunction('getNodeFullInfo');
+  return async (host) => String((await read(host))[4]);
 }
 
 /** The registry read behind the price: NodeRegistry.getModelPricing(host,

@@ -297,9 +297,18 @@ interface Hold {
    *  confirmation wait). A `held` hold carrying this is a crash-recoverable
    *  orphan: reconciliation reads the receipt and binds deterministically (M2). */
   pendingTxHash?: string;
+  /** CL1 B2 — the on-chain refund this hold settled with, set in the ONE place
+   *  a settlement flips the state (the journal's `settle` entry, at replay as
+   *  well), so the day's window reads what a hold spent from the hold itself. */
+  refundMicro?: bigint;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** CL1 B2/P3 — the least any hold counts towards its day's window, whatever
+ *  became of it: the smallest deposit the contract takes (0.5 USDC). Counting
+ *  on what was spent would otherwise leave nothing bounding how many sessions
+ *  one account can open in a day; with it, at most (daily figure / 0.5). */
+export const DAY_MINIMUM_PER_HOLD_MICRO = 500_000n;
 const MINUTE_MS = 60 * 1000;
 const MICRO_PER_CENT = 10_000n;
 
@@ -712,6 +721,7 @@ export class CreditsLedger {
         const hold = holdId ? this.holds.get(holdId) : undefined;
         if (hold && hold.state === 'bound') {
           hold.state = 'settled';
+          hold.refundMicro = BigInt(entry.refund);
           this.credit(hold.userId, BigInt(entry.refund));
         }
         break;
@@ -1427,9 +1437,9 @@ export class CreditsLedger {
       // Training's daily cap is its own budget (one training deposit is the
       // size of a day of chat); `passes` shares the STANDARD window (D21), so
       // only holds in the request's window count toward it. The per-minute
-      // open rate stays per user, all kinds.
+      // open rate stays per user, all kinds, and counts every hold.
       if (nowMs - hold.atMs < DAY_MS && windowKind(holdKind) === windowKind(kind)) {
-        spentInWindowMicro += hold.amountMicro;
+        spentInWindowMicro += dayCountOf(hold);
       }
       if (nowMs - hold.atMs < MINUTE_MS) opensInWindow += 1;
       // D11: live = bound, or held (hash or not) younger than LIVE_HOLD_MS.
@@ -2187,6 +2197,32 @@ export class CreditsLedger {
       });
     });
   }
+}
+
+/** CL1 B2 — what one hold counts towards its day's window (J1: counted on
+ *  what was spent). Live (`held`, `bound`): its full amount, since all of it
+ *  may yet be spent. `settled`: its amount less its refund; with no refund on
+ *  it (which the one place that settles makes impossible) in full, the
+ *  fail-safe reading. `released`: the user was credited the whole amount
+ *  back, so nothing. And never less than DAY_MINIMUM_PER_HOLD_MICRO (P3), so
+ *  a hand-written journal line with a refund above the amount cannot make the
+ *  window fall either. Never more than today's full amount for a hold of 0.5
+ *  USDC or more, so no such open is refused that the gross rule admitted. */
+function dayCountOf(hold: Hold): bigint {
+  let counted: bigint;
+  switch (hold.state) {
+    case 'held':
+    case 'bound':
+      counted = hold.amountMicro;
+      break;
+    case 'settled':
+      counted = hold.refundMicro === undefined ? hold.amountMicro : hold.amountMicro - hold.refundMicro;
+      break;
+    case 'released':
+      counted = 0n;
+      break;
+  }
+  return counted > DAY_MINIMUM_PER_HOLD_MICRO ? counted : DAY_MINIMUM_PER_HOLD_MICRO;
 }
 
 /** D21 — the daily window a kind's spend counts in: `passes` and (CT1 D3)

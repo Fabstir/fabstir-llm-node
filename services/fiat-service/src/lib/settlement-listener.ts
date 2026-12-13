@@ -206,6 +206,11 @@ export function startSettlementListener(opts: {
    *  rest of the run, gas and alarms for nothing. A kind absent here uses
    *  `reclaimAfterMs`. */
   reclaimAfterMsByKind?: Partial<Record<SessionKind, number>>;
+  /** CL1 D4 — ask again, after the settlement work of the tick, the hosts of
+   *  chats the page reported dead that did not answer (memory-only marks on
+   *  the shared backend). Bounded inside: 20 s a tick, one silent host at a
+   *  time. Sends no transaction and credits nothing. */
+  sessionEnd?: { retryMarks(): Promise<void> };
   /** The tick-freeze lesson (2026-07-23, incident #3): none of the tick's RPC
    *  awaits had a timeout, so ONE hung request silently stopped all future
    *  ticks — the only failure shape no per-event alarm can see. A tick that
@@ -402,6 +407,15 @@ export function startSettlementListener(opts: {
               `reclaim failed on job ${jobId}: ${e instanceof Error ? e.message : String(e)}`
             );
           }
+        }
+      }
+      // CL1 D4 — after the settlement work, never before it: a host that is
+      // down must not delay a credit.
+      if (opts.sessionEnd) {
+        try {
+          await opts.sessionEnd.retryMarks();
+        } catch (e) {
+          opts.onAlarm(`session-end retry failed: ${e instanceof Error ? e.message : String(e)}`);
         }
       }
     } catch (e) {
@@ -676,6 +690,8 @@ export async function startProductionSettlementListener(): Promise<SettlementLis
     stateSweep: makeChainSessionReader(),
     // Stranded-escrow reclaim (job 987). Inert unless FIAT_RECLAIM_STRANDED=1.
     reclaim: await makeProductionReclaimer(),
+    // CL1 D4 — the marks of the ONE shared backend (never a copy here).
+    ...(deps.sessionEnd ? { sessionEnd: deps.sessionEnd } : {}),
     ...reclaimOptions,
     // Liveness: abandon hung ticks loudly; heartbeat every 40 ticks (~10 min at
     // the 15s poll) so journal silence beyond that provably means dead.

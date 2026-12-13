@@ -125,8 +125,8 @@ async function makeDeps(
   };
   // The journals themselves: "no hold journaled" is asserted on the LINES, not
   // on a view a released hold could hide behind (a post-hold read that
-  // releases on price 0 leaves every balance view intact and still burns the
-  // gross day).
+  // releases on price 0 leaves every balance view intact and still uses up
+  // the day: a released hold counts 0.5 USDC of it since CL1 B2).
   const holdLines = async () => (await ledgerStore.load()).filter((l) => l.includes('"t":"hold"'));
   const keyLines = async () => keyStore.load();
   return { deps, ledger, token, creates, readCount: () => reads, holdLines, keyLines };

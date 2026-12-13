@@ -28,6 +28,10 @@ const BROWSER_ROUTES = new Set<string>([
   // OP1.3a: Add a passkey (credential-authenticated, no cookies).
   '/v1/fiat/owners/prepare',
   '/v1/fiat/owners/submit',
+  // CL1 B5/D2: the page reads its cap from headroom, and reports a dead chat
+  // session (both behind the bearer credential, the caller's own figures only).
+  '/v1/fiat/headroom',
+  '/v1/fiat/session/end',
 ]);
 
 function isBrowserRoute(pathname: string): boolean {

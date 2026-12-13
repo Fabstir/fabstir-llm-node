@@ -76,13 +76,21 @@ round trip that cannot succeed. The body therefore carries an optional `kind`:
 | absent | 3600 / 1000 / 300 (the standard proof window is an env knob, max 3600) | `FIAT_MAX_SESSION_DEPOSIT_MICRO`, `FIAT_MAX_DAILY_SPEND_MICRO` |
 | `"training"` | 14400 / 1000 / 3600 (the SDK's wallet-path shape, proven live) | `FIAT_TRAINING_MAX_SESSION_DEPOSIT_MICRO`, `FIAT_TRAINING_MAX_DAILY_SPEND_MICRO` |
 | `"passes"` | 14400 / 1000 / 3600 (a Long VFX Passes render) | `FIAT_PASSES_MAX_SESSION_DEPOSIT_MICRO`; the standard daily figure and window |
-| `"chat"` | 14400 / 1000 / 3600 (a card chat, so a conversation is not ended at the hour) | the standard caps; chat and standard holds count in ONE daily window |
+| `"chat"` | 14400 / 1000 / 3600 (a card chat, so a conversation is not ended at the hour) | `FIAT_CHAT_MAX_SESSION_DEPOSIT_MICRO` when set, else the standard cap; the standard daily figure; chat and standard holds count in ONE daily window |
 
-`"chat"` (CT1) needs no model list: it raises no cap, so naming it gains a client only a
-longer lifetime for its own hold. It is refused on a training model id like any other
-non-training kind (`MODEL_KIND_MISMATCH`), and is never `KIND_DISABLED`.
-`GET /v1/fiat/headroom?kind=chat` answers 200 with the standard figures on a service that
-knows the kind (a 400 before), so a client can tell without opening anything.
+`"chat"` (CT1, CL1) has no model list, by choice (CL1 P4): with
+`FIAT_CHAT_MAX_SESSION_DEPOSIT_MICRO` set, kind `chat` on any model that is not a training
+model may hold that cap on an allow-listed host; the day's limit and the host list bound it.
+Unset, blank or only spaces, no chat entry is built and chat takes the standard cap, exactly
+as before (start-up line included). Chat's daily figure is the standard one by rule. It is
+refused on a training model id like any other non-training kind (`MODEL_KIND_MISMATCH`), and
+is never `KIND_DISABLED`. `GET /v1/fiat/headroom?kind=chat` answers 200 with chat's own
+per-session cap and the standard daily figures on a service that knows the kind (a 400
+before), so a client can tell without opening anything; a page sizes a chat's hold as at
+most the smallest of `sessionCapMicro`, `availableMicro` and `dailyCapMicro -
+spentInWindowMicro`. A chat's cap above the float fails the start-up check (see the
+post-deploy gate), and the spendable alarm's floor follows it unless
+`FIAT_MIN_SPENDABLE_MICRO` pins it.
 
 Only the literals `"training"`, `"passes"` and `"chat"` are accepted; a JSON `null` counts as absent (the route's
 `idempotencyKey` convention); anything else is a 400. The browser names a kind and never
@@ -92,8 +100,13 @@ id in both directions: `"training"` needs a `modelId` from `FIAT_TRAINING_MODEL_
 (the registered TRAINING model id, `keccak256("fabstir/training/" + templateId)`, not the
 template hash and not the serving model), and one of those ids needs `"training"`;
 either mismatch is `MODEL_KIND_MISMATCH`, and with the list unset the training kind refuses
-every open. Each kind's daily cap is its own budget of GROSS holds over a rolling 24 h (a
-settled hold still counts), one training session may be in flight per user
+every open. Each daily window (standard, shared by standard, passes and chat; and
+training's own) counts the holds opened in the last 24 h by what they spent (CL1 B2): a
+live hold (`held`, `bound`) in full, a settled hold its amount less its on-chain refund, a
+released hold nothing, and EVERY hold at least 0.5 USDC (`DAY_MINIMUM_PER_HOLD_MICRO`),
+which is what bounds the number of sessions an account can open in a day (100 at a 50 USDC
+day). No hold of 0.5 USDC or more counts more than its full amount, so no such open is
+refused that the earlier gross rule admitted (a released hold of under 0.5 USDC now counts 0.5). One training session may be in flight per user
 (`FIAT_TRAINING_MAX_CONCURRENT`, counted over live holds only), and the stranded-escrow
 reclaimer waits out each kind's own lifetime (`FIAT_TRAINING_RECLAIM_AFTER_MS`,
 `FIAT_PASSES_RECLAIM_AFTER_MS` and `FIAT_CHAT_RECLAIM_AFTER_MS`, each default 6 h, validated at boot against the contract's proof-silence clock) before sending
@@ -125,12 +138,61 @@ to come back as `chain_error` is now a refusal, because retrying it can never wo
 
 None of the refusals journals a hold: the gatekeeper is previewed before the model-price
 read, the read comes before the hold, and every no-hold outcome frees the idempotency key
-so the same key retries cleanly. A FAILED CREATE still journals a hold and still counts
-toward the gross day.
+so the same key retries cleanly. A FAILED CREATE still journals a hold; it is released, and
+counts 0.5 USDC of the day (the minimum per hold).
 
 Rule of thumb: if your code can name two different addresses when asked "who is the
 client", you have this bug latent. Pick the one whose private key signs the session
 init.
+
+## Ending a dead card chat early: POST /v1/fiat/session/end (CL1 Part D)
+
+When a page replaces a card chat session it has not seen settled, it reports the old one:
+`POST /v1/fiat/session/end` with the bearer credential and `{ "jobId": "<decimal>" }`. The
+service asks the session's OWN host to settle it; the host does so only if nothing is
+connected to it. The service sends no transaction and credits nothing: the refund arrives by
+the ordinary settlement event, with the contract's figure. Answers, in this order:
+
+| Case | Answer |
+|---|---|
+| no `Authorization: Bearer` header | 401 |
+| a body that is not JSON, or a `jobId` that is not 1 to 78 decimal digits | 400 |
+| the backend is not built | 503 `{ "error": "service_unavailable" }` (no cause) |
+| an unknown credential | 401 |
+| no hold for the job, or a hold that is not the caller's (the same body for both) | 404 `{ "error": "not_found" }` |
+| the caller's hold, settled or released | 200 `{ "status": "settled" }` |
+| the caller's bound hold of a kind other than `chat` (a kind-less hold is standard) | 409 `{ "error": "refused", "reason": "NOT_A_CHAT" }`, final |
+| the host was asked about this job less than a minute ago | the answer it gave then, with no new call |
+| the host says `settling` or `settled` (202 or 200) | 200 `{ "status": "ending" }` |
+| the host says `in_use` (409) | 409, reason `IN_USE`: something is connected, nothing was done |
+| the host answers 404, 403 or 401, or has no usable address | 409, reason `HOST_CANNOT`, final for that hold (403, 401 and no address raise an alarm) |
+| the host says `stale` (409: the two clocks differ by more than five minutes) | 200 `{ "status": "pending" }`, and an alarm |
+| 503, any other status or body, a redirect, no answer in 5 s, a failed TLS handshake | 200 `{ "status": "pending" }` (one alarm per silent host) |
+
+**The call to the host.** The host's address is the fifth value of its registry entry
+(`NodeRegistry.getNodeFullInfo(host)[4]`), read once and kept ten minutes. It is used only if
+it is an `https` address whose name resolves to no loopback, link-local, private, shared or
+multicast address (the registry entry is written by the host's operator; this service must not
+be made to call inside its own network). One POST to `<address>/v1/session-end` of
+`{ "sessionId": "<decimal>", "issuedAt": <unix seconds>, "scheme": "fc1-session-end-v1",
+"signature": "0x..." }`, signed with `FIAT_BACKEND_AUTH_PRIVATE_KEY` (the session-auth key,
+never the vault's) over the raw digest `keccak256("FC1-SESSION-END:<sessionId>:<issuedAt>")`;
+five seconds for the whole exchange, no redirect followed, at most 4 KiB of the answer read.
+Only the hold's own host is asked. Nothing of the user's is sent. The route holds neither the
+ledger's queue nor the vault's lock while it waits.
+
+**The mark.** A host that does not answer leaves the job MARKED, in memory only, on the shared
+backend object (so the route's bundle and the listener's bundle see one map). After its
+settlement work in each tick, the listener asks again for marks whose last attempt is a minute
+or more old: one host at a time, at most one mark for a host that was silent at its last
+attempt (a host that is down costs one five-second call a minute however many chats it
+carried), within 20 s a tick. A mark goes when the host gives a final answer or its hold is no
+longer bound. A restart of the service forgets the marks; nothing is journaled, and the page
+may ask again at every load. A host that never comes back: the hold returns by the six-hour
+reclaim, which is not made earlier for a marked hold.
+
+`/v1/fiat/session/end` and `/v1/fiat/headroom` are browser routes (`middleware.ts`): a page can
+call both. Each returns only the caller's own figures behind the bearer credential.
 
 ## A host's own access rule (HA1)
 
@@ -416,8 +478,8 @@ Bind `-H 0.0.0.0` (the scripts do) so a Docker port map can forward to the conta
    `[fiat-settlement] listener started` for the current invocation
    (`journalctl -u fiat-service _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value fiat-service)`).
    `systemctl is-active` proves nothing: a failed boot check (an enabled kind's cap above
-   the float — the STANDARD cap counts too, so read the live `FIAT_MAX_SESSION_DEPOSIT_MICRO`
-   before deploying; a bad proof-window knob; a reclaim delay below its floor, checked whenever
+   the float — the STANDARD cap counts too, and so does chat's, so read the live
+   `FIAT_MAX_SESSION_DEPOSIT_MICRO` and `FIAT_CHAT_MAX_SESSION_DEPOSIT_MICRO` before deploying; a bad proof-window knob; a reclaim delay below its floor, checked whenever
    settlement is enabled) leaves the unit active with EVERY route at 500 until restart, and an
    unscoped grep matches yesterday's line. Prove a bad-env boot once on a scratch instance (`npx next start -H 127.0.0.1
    -p 3021` with a scratch `FIAT_DATA_DIR`), never on the live unit.

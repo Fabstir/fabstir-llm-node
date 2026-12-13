@@ -14,6 +14,7 @@ import {
   makeVaultChain,
   productionVault,
   signSessionAuthorisation,
+  signSessionEnd,
   type ProductionVault,
   type SessionAuthorisation,
 } from './fiat-vault';
@@ -33,6 +34,7 @@ import {
 import { IdempotencyStore, requestFingerprint, type IdempotencyRecord } from './idempotency';
 import { CreditsLedger, JsonlLedgerStore } from './ledger';
 import { VaultOutbox } from './vault-outbox';
+import { SessionEnd, type Resolver } from './session-end';
 
 export interface FiatSessionRequest {
   credential: string;
@@ -119,6 +121,10 @@ export interface FiatSessionDeps {
   /** D20: where the sweeper sends `triggerSessionTimeout`. */
   marketplaceAddress?: string;
   now?: () => number;
+  /** CL1 Part D — the page's report of a dead chat, the signed ask to its
+   *  host and the memory-only marks: ONE instance on the shared backend, so
+   *  the route's bundle and the listener's see one map. */
+  sessionEnd?: SessionEnd;
 }
 
 /**
@@ -149,13 +155,22 @@ export class AttemptsBucket {
   }
 }
 
-/** The env knob behind each kind's per-session cap, for the boot error. */
-const CAP_ENV_NAME: Record<SessionKind, string> = {
-  standard: 'FIAT_MAX_SESSION_DEPOSIT_MICRO',
-  training: 'FIAT_TRAINING_MAX_SESSION_DEPOSIT_MICRO (enabled by FIAT_TRAINING_MODEL_IDS)',
-  passes: 'FIAT_PASSES_MAX_SESSION_DEPOSIT_MICRO (enabled by FIAT_PASSES_MODEL_IDS)',
-  chat: 'FIAT_MAX_SESSION_DEPOSIT_MICRO (chat uses the standard cap)',
-};
+/** The env knob behind each kind's per-session cap, for the boot error. Chat's
+ *  is its own setting only when that setting built a chat entry (CL1 B1). */
+function capEnvName(config: GatekeeperConfig, kind: SessionKind): string {
+  switch (kind) {
+    case 'standard':
+      return 'FIAT_MAX_SESSION_DEPOSIT_MICRO';
+    case 'training':
+      return 'FIAT_TRAINING_MAX_SESSION_DEPOSIT_MICRO (enabled by FIAT_TRAINING_MODEL_IDS)';
+    case 'passes':
+      return 'FIAT_PASSES_MAX_SESSION_DEPOSIT_MICRO (enabled by FIAT_PASSES_MODEL_IDS)';
+    case 'chat':
+      return config.perKind?.chat
+        ? 'FIAT_CHAT_MAX_SESSION_DEPOSIT_MICRO'
+        : 'FIAT_MAX_SESSION_DEPOSIT_MICRO (chat uses the standard cap)';
+  }
+}
 
 /**
  * FT1 D5 — the boot invariant: no ENABLED kind may have a per-session cap
@@ -175,7 +190,7 @@ export function assertBootInvariants(config: GatekeeperConfig, floatMicro: bigin
     const offenderKind =
       SESSION_KINDS.find((k) => isKindEnabled(config, k) && capsFor(config, k).maxDepositPerSessionMicro === largest) ??
       'standard';
-    const offender = CAP_ENV_NAME[offenderKind];
+    const offender = capEnvName(config, offenderKind);
     throw new Error(
       `FIAT_VAULT_ALLOWANCE_FLOAT_MICRO (${floatMicro}) is below the largest ENABLED per-kind session cap (${largest}, from ${offender}) — raise the float deliberately, in the same edit`
     );
@@ -471,7 +486,14 @@ export function fiatJournalStores(dataDir: string): {
 /** Tests only (D20, BM1.2c): a scripted chain that `buildBackend` uses in
  *  place of the env-built vault. On globalThis so BOTH bundle copies of this
  *  module see it (never `setFiatDepsForTest`, which one copy alone would see). */
-type VaultHook = ProductionVault & { onAlarm?: (message: string) => void; pollMs?: number };
+type VaultHook = ProductionVault & {
+  onAlarm?: (message: string) => void;
+  pollMs?: number;
+  /** CL1 Part D seams: the host's `fetch`, the name resolver and the clock. */
+  fetch?: typeof fetch;
+  resolve?: Resolver;
+  now?: () => number;
+};
 const vaultHook = globalThis as typeof globalThis & { __fiatVaultForTest?: VaultHook };
 
 function buildBackend(): Promise<{ deps: FiatSessionDeps; service: FiatSessionService }> {
@@ -528,6 +550,17 @@ function buildBackend(): Promise<{ deps: FiatSessionDeps; service: FiatSessionSe
       outbox,
       config,
       marketplaceAddress: vault.marketplaceAddress,
+      // CL1 D3/D4 — asks a chat's own host to end it. A vault with no address
+      // reader (a scripted one) gives '' for every host: HOST_CANNOT.
+      sessionEnd: new SessionEnd({
+        ledger,
+        hostApiUrl: vault.hostApiUrl ?? (async () => ''),
+        fetch: vaultHook.__fiatVaultForTest?.fetch ?? ((input, init) => fetch(input, init)),
+        now: vaultHook.__fiatVaultForTest?.now ?? Date.now,
+        ...(vaultHook.__fiatVaultForTest?.resolve ? { resolve: vaultHook.__fiatVaultForTest.resolve } : {}),
+        sign: signSessionEnd,
+        onAlarm: (m) => outbox.alarm(m),
+      }),
     };
     // TX1 — refund legs a previous process left `pending` (it died between the
     // debit and Stripe's answer): look each up and confirm, complete or reverse

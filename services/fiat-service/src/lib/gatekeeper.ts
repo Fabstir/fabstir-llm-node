@@ -10,8 +10,9 @@
  *  fine-tuning run, which lives hours and posts a proof per slice; `passes` is
  *  a Long VFX Passes render (D21: up to 361 frames on a 4-hour session kept
  *  alive by proofs); `chat` is a card chat (CT1: the same 4-hour shape, so a
- *  conversation is not ended at the hour, with the STANDARD caps and daily
- *  window, so a user's limits do not move with the kind). The SERVICE owns the
+ *  conversation is not ended at the hour; CL1 B1: its own per-session cap when
+ *  FIAT_CHAT_MAX_SESSION_DEPOSIT_MICRO is set, otherwise the standard one, and
+ *  always the STANDARD daily window). The SERVICE owns the
  *  on-chain shape per kind (escrow.ts) and the caps per kind (here): the vault
  *  fronts the money, so a browser chooses neither. */
 export type SessionKind = 'standard' | 'training' | 'passes' | 'chat';
@@ -36,9 +37,11 @@ export interface GatekeeperConfig {
    *  absent here falls back to them, so an unconfigured kind is never LOOSER
    *  than standard. Training's daily window is its own budget; `passes`
    *  spend counts in the STANDARD window (the ledger's `windowKind`), so its
-   *  daily figure is the standard one (D21). `chat` has NO entry by rule
-   *  (CT1 D3): it opens under the standard caps and counts in the standard
-   *  window, so it can never be a second budget. */
+   *  daily figure is the standard one (D21). `chat` has an entry ONLY when
+   *  FIAT_CHAT_MAX_SESSION_DEPOSIT_MICRO is set (CL1 B1): its own per-session
+   *  cap, and the standard daily figure by rule, because chat counts in the
+   *  standard window and so can never be a second budget. Without the setting
+   *  chat opens under the standard caps, as CT1 D3 had it. */
   perKind?: Partial<Record<Exclude<SessionKind, 'standard'>, KindCaps>>;
   /** FT1 D10 — the registered TRAINING model ids, compared lowercased. The
    *  binding is symmetric: `kind: "training"` needs one of these, and one of
@@ -69,11 +72,12 @@ export function capsFor(config: GatekeeperConfig, kind: SessionKind | undefined)
 }
 
 /** A kind is ENABLED when something can actually open it: `standard` and
- *  `chat` always (chat raises no cap, so it has no model list to protect,
- *  CT1 D4); `training` only once a training model id is configured (D10);
- *  `passes` only once a passes model id is (D21). Everything sized against "the
- *  largest cap" ranges over enabled kinds only, so a deployment with a kind
- *  disabled keeps today's float and alarm floor (D5). */
+ *  `chat` always (CL1 P4: chat has no model list, by choice, even with its own
+ *  cap set: the day's limit and the host list bound it; CT1 D4); `training`
+ *  only once a training model id is configured (D10); `passes` only once a
+ *  passes model id is (D21). Everything sized against "the largest cap" ranges
+ *  over enabled kinds only, so a deployment with a kind disabled keeps today's
+ *  float and alarm floor (D5). */
 export function isKindEnabled(config: GatekeeperConfig, kind: SessionKind): boolean {
   if (kind === 'training') return (config.trainingModelIds?.length ?? 0) > 0;
   if (kind === 'passes') return (config.passesModelIds?.length ?? 0) > 0;
@@ -98,8 +102,10 @@ export function largestSessionCapMicro(config: GatekeeperConfig): bigint {
 /** Snapshot of one user's ledger state, taken under the ledger mutex. */
 export interface LedgerView {
   availableMicro: bigint;
-  /** Sum of holds OF THE REQUEST'S KIND this user opened in the last 24h
-   *  (settled or not — velocity measures money moved, not money kept). */
+  /** What this user's holds IN THE REQUEST'S WINDOW opened in the last 24h
+   *  count (CL1 B2): a live hold its full amount, a settled hold what it
+   *  spent, a released hold nothing, and every hold at least
+   *  DAY_MINIMUM_PER_HOLD_MICRO (which bounds how many sessions a day). */
   spentInWindowMicro: bigint;
   /** Holds this user opened in the last 60s. */
   opensInWindow: number;
@@ -223,6 +229,19 @@ function listEnv(name: string): string[] {
     .filter((h) => h.length > 0);
 }
 
+/** CL1 B1 — the chat cap's setting, or undefined when it is unset, empty or
+ *  only spaces: then NO chat entry is built and nothing differs from before
+ *  (a value of spaces must not be read as a cap of 0, which `BigInt` would). */
+function chatCapEnv(): bigint | undefined {
+  const raw = (process.env.FIAT_CHAT_MAX_SESSION_DEPOSIT_MICRO ?? '').trim();
+  if (raw === '') return undefined;
+  try {
+    return BigInt(raw);
+  } catch {
+    throw new Error(`FIAT_CHAT_MAX_SESSION_DEPOSIT_MICRO must be an integer USDC micro-unit amount, got "${raw}"`);
+  }
+}
+
 /**
  * Server env (Decision 8 / "What Jules provides" #3):
  *   FIAT_ALLOWED_HOSTS=0x...,0x...            (managed hosts only; unset = refuse all)
@@ -241,13 +260,19 @@ function listEnv(name: string): string[] {
  *   FIAT_PASSES_MAX_SESSION_DEPOSIT_MICRO    (passes kind, per session; default 4 USDC — a Full
  *                                             361 deposit is ~2.93). Its DAILY figure is the
  *                                             standard one: passes spend counts in that window.
+ *   FIAT_CHAT_MAX_SESSION_DEPOSIT_MICRO      (CL1 B1: chat kind, per session; unset or blank =
+ *                                             no chat entry, chat takes the standard cap). Its
+ *                                             DAILY figure is the standard one, by rule.
  * The training caps are a separate budget, set here rather than by raising the
- * globals (the design doc rejects that). Both count GROSS holds for 24h. Env
+ * globals (the design doc rejects that). Each window counts, over 24h from each
+ * hold's opening, a live hold in full, a settled hold what it spent, a released
+ * hold nothing, and every hold at least 0.5 USDC (CL1 B2, in the ledger). Env
  * typos are silent defaults, so the effective values are logged once at boot
  * (`describeGatekeeperConfig`).
  */
 export function gatekeeperConfigFromEnv(): GatekeeperConfig {
   const maxDailySpendMicro = bigintEnv('FIAT_MAX_DAILY_SPEND_MICRO', 10_000_000n);
+  const chatCap = chatCapEnv();
   return {
     allowedHosts: listEnv('FIAT_ALLOWED_HOSTS'),
     maxDepositPerSessionMicro: bigintEnv('FIAT_MAX_SESSION_DEPOSIT_MICRO', 2_000_000n),
@@ -264,6 +289,10 @@ export function gatekeeperConfigFromEnv(): GatekeeperConfig {
         // window, so a separate figure would be a second daily budget.
         maxDailySpendMicro,
       },
+      // CL1 B1: built ONLY when the setting is given. The daily figure is the
+      // standard one BY RULE (the same variable passes uses): chat counts in
+      // the standard window, so a separate figure would be a second budget.
+      ...(chatCap !== undefined ? { chat: { maxDepositPerSessionMicro: chatCap, maxDailySpendMicro } } : {}),
     },
     trainingModelIds: listEnv('FIAT_TRAINING_MODEL_IDS').map((m) => m.toLowerCase()),
     maxConcurrentTraining: intEnv('FIAT_TRAINING_MAX_CONCURRENT', 1),
@@ -287,6 +316,8 @@ export function describeGatekeeperConfig(config: GatekeeperConfig): string {
     `passes ${isKindEnabled(config, 'passes') ? 'ENABLED' : 'disabled (no FIAT_PASSES_MODEL_IDS)'} ` +
     `session=${p.maxDepositPerSessionMicro} day=${p.maxDailySpendMicro} (standard window) ` +
     `ids=[${(config.passesModelIds ?? []).join(',')}] ` +
-    `chat ENABLED session=${c.maxDepositPerSessionMicro} day=${c.maxDailySpendMicro} (standard caps and window)`
+    (config.perKind?.chat
+      ? `chat ENABLED session=${c.maxDepositPerSessionMicro} (FIAT_CHAT_MAX_SESSION_DEPOSIT_MICRO) day=${c.maxDailySpendMicro} (standard window)`
+      : `chat ENABLED session=${c.maxDepositPerSessionMicro} day=${c.maxDailySpendMicro} (standard caps and window)`)
   );
 }

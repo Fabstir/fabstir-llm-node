@@ -3,6 +3,10 @@
 // already use, under the STANDARD caps and the standard daily window (one
 // budget, both ways), never disabled, refused on a training model, reclaimed
 // only after its own 6 h delay. Each test names the mutation that turns it red.
+// CL1 B1 since: chat may have its OWN per-session cap
+// (FIAT_CHAT_MAX_SESSION_DEPOSIT_MICRO). This file's CONFIG sets none, so every
+// cap test here is the case "without the chat setting"; the setting's own
+// tests are in cl1-chat-cap.test.ts.
 import { afterEach, describe, expect, it } from 'vitest';
 import { POST } from '../app/v1/fiat/session/route';
 import { GET as headroom } from '../app/v1/fiat/headroom/route';
@@ -186,7 +190,10 @@ describe('CT1 D3/D4: caps, window and binding', () => {
     expect((await openFiatSession(deps, chat(token))).status).toBe('ok');
   });
 
-  it('chat on a passes model is a chat session (no passes cap)', async () => {
+  it('chat on a passes model is a chat session (no passes cap): the standard cap without the chat setting, the chat cap with it', async () => {
+    // CL1 P4: chat has no model list by choice; on a passes model it takes
+    // chat's cap, never the passes one. mutation: a chat model list, or the
+    // passes cap applied to chat → refused, or 3 USDC taken without the setting.
     const withPasses: GatekeeperConfig = {
       ...CONFIG,
       passesModelIds: [PASSES_ID],
@@ -197,17 +204,25 @@ describe('CT1 D3/D4: caps, window and binding', () => {
       status: 'refused',
       reason: 'DEPOSIT_OVER_CAP',
     });
+    const withChatCap: GatekeeperConfig = {
+      ...withPasses,
+      maxDailySpendMicro: 50_000_000n,
+      perKind: { ...withPasses.perKind, chat: { maxDepositPerSessionMicro: 25_000_000n, maxDailySpendMicro: 50_000_000n } },
+    };
+    const atCap = await makeDeps(withChatCap);
+    expect((await openFiatSession(atCap.deps, chat(atCap.token, { modelId: PASSES_ID, depositMicro: 25_000_000n }))).status).toBe('ok');
   });
 
-  it('the float check and the alarm floor do not move with chat', () => {
-    // chat has the standard cap, so the largest ENABLED cap is unchanged.
+  it('without the chat setting, the float check and the alarm floor do not move with chat', () => {
+    // No chat entry: chat has the standard cap, so the largest ENABLED cap is
+    // unchanged (with the setting they follow chat: cl1-chat-cap.test.ts).
     const noTraining: GatekeeperConfig = { ...CONFIG, trainingModelIds: [] };
     expect(largestSessionCapMicro(noTraining)).toBe(1_700_000n);
     expect(() => assertBootInvariants(noTraining, 1_700_000n)).not.toThrow();
     expect(productionMinSpendableMicro(noTraining)).toBe(1_700_000n);
   });
 
-  it('the boot line names chat with the standard figures', () => {
+  it('without the chat setting, the boot line names chat with the standard figures', () => {
     // mutation: chat left out of describeGatekeeperConfig.
     expect(describeGatekeeperConfig(CONFIG)).toContain('chat ENABLED session=1700000 day=3100000');
   });

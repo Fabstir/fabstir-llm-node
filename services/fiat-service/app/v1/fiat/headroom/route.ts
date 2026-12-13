@@ -4,8 +4,12 @@
 // `payerId` is the stable opaque payer the helper records per batch.
 // `?kind=training` reports the training budget; `?kind=passes` (D21) the
 // passes per-session cap with the STANDARD daily window it shares; `?kind=chat`
-// (CT1) the standard figures, which chat uses; absent = standard. A 200 for
-// `?kind=chat` is also how a page tells a service that knows the kind.
+// (CT1, CL1 B1) chat's own per-session cap when FIAT_CHAT_MAX_SESSION_DEPOSIT_MICRO
+// is set (else the standard one) with the STANDARD daily window; absent =
+// standard. A 200 for `?kind=chat` is also how a page tells a service that knows
+// the kind. `spentInWindowMicro` keeps its name; since CL1 B2 it counts what the
+// window's holds spent (a live hold in full, at least 0.5 USDC a hold). A page
+// calls this from the browser (CL1 B5: listed in middleware.ts).
 import { getFiatDeps } from '../../../../src/lib/fiat-session-service';
 import { fiatPayerId } from '../../../../src/lib/fiat-identity';
 import { capsFor, SESSION_KINDS, type SessionKind } from '../../../../src/lib/gatekeeper';
