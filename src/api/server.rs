@@ -2808,6 +2808,13 @@ impl ApiServer {
         self.fiat_vault_addresses = vaults;
     }
 
+    /// TEST ONLY: the backend auth addresses (production reads
+    /// FIAT_BACKEND_AUTH_ADDRESS in `ApiServer::new`).
+    #[doc(hidden)]
+    pub fn set_fiat_backend_auth_addresses_for_test(&mut self, addresses: Vec<String>) {
+        self.fiat_backend_auth_addresses = addresses;
+    }
+
     /// TEST ONLY: the `GET /v1/sessions/active` token (production reads
     /// ACTIVE_SESSIONS_TOKEN in `ApiServer::new`).
     #[doc(hidden)]
@@ -4347,6 +4354,13 @@ impl ApiServer {
                 "/v1/session-auth",
                 post(crate::api::session_auth::session_auth_handler),
             )
+            // CL1 (plan D1): the payment service asks this host to end a card
+            // session nothing holds (self-authenticating; 404 when no backend
+            // auth address is configured).
+            .route(
+                "/v1/session-end",
+                post(crate::api::session_end::session_end_handler),
+            )
             .route("/v1/ws", get(websocket_handler))
             .route("/metrics", get(metrics_handler))
             .layer(CorsLayer::permissive())
@@ -4618,6 +4632,23 @@ pub async fn version_body_with_tool_calling(server: &ApiServer) -> serde_json::V
             features.push(serde_json::json!(
                 crate::api::tool_calling::summary::MARKER
             ));
+        }
+    }
+    // CL1 (plan A4): the host's "tokens left" figure, sent where it holds a
+    // ledger. True once a checkpoint manager is installed (so false in the
+    // first moments after start, or for good when one could not be built).
+    let manager = server.get_checkpoint_manager().await.is_some();
+    v["capabilities"]["sessionDepositLeft"] = serde_json::json!(manager);
+    if let Some(features) = v["features"].as_array_mut() {
+        if manager {
+            features.push(serde_json::json!(
+                crate::api::deposit_guard::TOKENS_LEFT_MARKER
+            ));
+        }
+        // CL1 (plan D1): ending a dead card chat on the payment service's
+        // request: a trusted backend key AND a manager to settle with.
+        if manager && !server.fiat_backend_auth_addresses().is_empty() {
+            features.push(serde_json::json!(crate::api::session_end::MARKER));
         }
     }
     v
@@ -5450,6 +5481,18 @@ async fn send_session_settled_refusal<S>(
             .send(axum::extract::ws::Message::Text(ended.to_string()))
             .await;
     }
+}
+
+/// CL1 (plan A2, A3): the host's "tokens left" figure for `job`, read from
+/// its ledger; `None` with no job, no checkpoint manager, or no budget. A pure
+/// read: no gate, no grant, no tracker created.
+async fn deposit_tokens_left_for(server: &ApiServer, job: Option<u64>) -> Option<u64> {
+    let job = job?;
+    server
+        .get_checkpoint_manager()
+        .await?
+        .deposit_tokens_left(job)
+        .await
 }
 
 /// DX1 (plan D2): may a turn on `job_id` start? `None`: yes (also on a host
@@ -6585,6 +6628,23 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                         "history_messages_held": history_messages_held,
                                                         "message": "Encrypted session initialized successfully"
                                                     });
+                                                    // CL1 (plan A3): the figure, from the init's own job, when the
+                                                    // host holds a ledger for it and has not begun to settle it. No
+                                                    // chain read here: a session with no ledger yet gets its figure
+                                                    // with its first reply.
+                                                    if let Some(jid) = job_id {
+                                                        // Announced as settled, or its completion already decided
+                                                        // (closing, before the announcement lands).
+                                                        let announced = server.settled_sessions().reason_for(jid).is_some()
+                                                            || server.job_work().is_closing(jid);
+                                                        crate::api::deposit_guard::apply_tokens_left(
+                                                            &mut response,
+                                                            crate::api::deposit_guard::ack_tokens_left(
+                                                                announced,
+                                                                deposit_tokens_left_for(&server, Some(jid)).await,
+                                                            ),
+                                                        );
+                                                    }
 
                                                     if let Some(msg_id) = json_msg.get("id") {
                                                         response["id"] = msg_id.clone();
@@ -8377,6 +8437,8 @@ native_turn.clone(),
 if vlm_tokens_used > 0 { end_msg["vlm_tokens"] = json!(vlm_tokens_used); }
                                                                                                         if let Some(ref msg_id) = message_id { end_msg["id"] = msg_id.clone(); }
                                                                                                         if let Some(ref sid) = current_session_id { end_msg["session_id"] = json!(sid); }
+// CL1 (plan A2): the frame's own job; the cancel path's order is unchanged.
+crate::api::deposit_guard::apply_tokens_left(&mut end_msg, deposit_tokens_left_for(&server, frame_job).await);
                                                                                                         crate::api::websocket::chat_write::send_chat_frame(&mut ws_sender, axum::extract::ws::Message::Text(end_msg.to_string()), crate::api::websocket::chat_write::chat_ws_write_timeout(), &mut liveness, cancel_flag.as_deref()).await;
                                                                                                         break;
                                                                                                     }
@@ -8573,6 +8635,8 @@ if let Some(receipt) = response.receipt.as_ref() {
                                                                                                             // engine's result says and also when it has not arrived. The sealed
                                                                                                             // word above stays the frame's own ("stop").
                                                                                                             crate::api::deposit_guard::apply_deposit_mark(&mut stream_end_msg, response.deposit_stop);
+                                                                                                            // CL1 (plan A2): the host's figure, under the frame's own job.
+                                                                                                            crate::api::deposit_guard::apply_tokens_left(&mut stream_end_msg, deposit_tokens_left_for(&server, frame_job).await);
                                                                                                             crate::api::websocket::chat_write::send_chat_frame(&mut ws_sender, axum::extract::ws::Message::Text(stream_end_msg.to_string()), crate::api::websocket::chat_write::chat_ws_write_timeout(), &mut liveness, cancel_flag.as_deref()).await;
                                                                                                         }
                                                                                                         false => {
@@ -9332,6 +9396,8 @@ Some(session.turn_cancel.begin_turn())
 // CC1 (plan D2): image reading billed before generation stays billed; say so here too.
 if vlm_tokens_used > 0 { end_msg["vlm_tokens"] = json!(vlm_tokens_used); }
                                                                 if let Some(ref sid) = session_id { end_msg["session_id"] = json!(sid); }
+// CL1 (plan A2): the job this turn's gate and count use; the cancel path's order is unchanged.
+crate::api::deposit_guard::apply_tokens_left(&mut end_msg, deposit_tokens_left_for(&server, billed_job).await);
                                                                 crate::api::websocket::chat_write::send_chat_frame(&mut ws_sender, axum::extract::ws::Message::Text(end_msg.to_string()), crate::api::websocket::chat_write::chat_ws_write_timeout(), &mut liveness, cancel_flag.as_deref()).await;
                                                                 break;
                                                             }
@@ -9411,6 +9477,8 @@ if let Some(receipt) = response.receipt.as_ref() {
                                                 // DX1 (plan D8): a reply cut by the deposit says so here, whatever
                                                 // the engine's result says and also when it has not arrived.
                                                 crate::api::deposit_guard::apply_deposit_mark(&mut end_msg, response.deposit_stop);
+                                                // CL1 (plan A2): the host's figure, under the job this turn's gate and count use.
+                                                crate::api::deposit_guard::apply_tokens_left(&mut end_msg, deposit_tokens_left_for(&server, billed_job).await);
 
                                                 crate::api::websocket::chat_write::send_chat_frame(&mut ws_sender, axum::extract::ws::Message::Text(end_msg.to_string()), crate::api::websocket::chat_write::chat_ws_write_timeout(), &mut liveness, cancel_flag.as_deref()).await;
                                                 break;

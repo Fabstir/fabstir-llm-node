@@ -2532,6 +2532,16 @@ impl CheckpointManager {
         tokio::spawn(retry);
     }
 
+    /// CL1 (plan A2, A3): the "tokens left" figure of `job_id`'s ledger, or
+    /// `None` when the job has no tracker or its tracker has no budget. A pure
+    /// read under the trackers' READ lock; `ledger()` loads `reserved` once.
+    /// It never calls the gate, creates no tracker and sets nothing.
+    pub async fn deposit_tokens_left(&self, job_id: u64) -> Option<u64> {
+        let trackers = self.job_trackers.read().await;
+        let tracker = trackers.get(&job_id)?;
+        deposit_ledger::tokens_left(&tracker.ledger())
+    }
+
     /// D2: may a turn on `job_id` start? Called after the caller's settled
     /// gate and before any work for the turn.
     ///
@@ -3979,6 +3989,24 @@ impl SessionModelQuery {
     }
 }
 
+/// CL1 (plan D1, step 5): what `POST /v1/session-end` reads, through the
+/// gate's own bounded reader (4 s, one retry), judged by the gate's own
+/// admission rule in `session_end::judge_record`.
+#[async_trait::async_trait]
+impl crate::api::session_end::SessionRecordSource for CheckpointManager {
+    async fn session_record_raw(&self, job_id: u64) -> std::result::Result<Vec<u8>, String> {
+        Self::read_session_bounded(&self.claims, job_id).await
+    }
+
+    fn this_host(&self) -> Address {
+        self.host_address
+    }
+
+    fn vaults(&self) -> &[String] {
+        &self.vault_addresses
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5135,6 +5163,93 @@ mod tests {
                 tail_retries: 0,
             },
         );
+    }
+
+    /// CL1.4: the accessor. mutation: the gate called to get a figure (on
+    /// this chain it WOULD open a ledger: a tracker appears and a read is made).
+    #[tokio::test]
+    async fn cl1_a_job_with_no_tracker_gives_none_and_creates_none() {
+        let (cm, chain) = dx1_manager().await;
+        chain.set_record(dx1_record(41, 25_000, 0, 0));
+        assert_eq!(cm.deposit_tokens_left(41).await, None);
+        assert!(cm.job_trackers.read().await.get(&41).is_none());
+        assert_eq!(chain.reads(), 0);
+        // The same chain does open one when the gate is asked.
+        assert!(cm.deposit_gate(41).await.is_ok());
+        assert_eq!(cm.deposit_tokens_left(41).await, Some(25_000));
+    }
+
+    /// CL1.4: two jobs, each its own figure. mutation: the first tracker read.
+    #[tokio::test]
+    async fn cl1_the_accessor_reads_the_named_job() {
+        let (cm, _) = dx1_manager().await;
+        dx1_seed(&cm, 51, Some(dx1_budget(40_000, 0)), 2_000, 2_000).await;
+        dx1_seed(&cm, 52, Some(dx1_budget(30_000, 0)), 1_500, 1_500).await;
+        dx1_seed(&cm, 53, None, 900, 0).await;
+        assert_eq!(cm.deposit_tokens_left(51).await, Some(38_000));
+        assert_eq!(cm.deposit_tokens_left(52).await, Some(28_500));
+        assert_eq!(
+            cm.deposit_tokens_left(53).await,
+            None,
+            "no budget, no figure"
+        );
+    }
+
+    /// CL1.4b: the production record source (this host, the vault list, the
+    /// gate's bounded read) through the endpoint's whole decision, signed as
+    /// the payment service signs (v of 27 or 28). mutation: `this_host()` or
+    /// `vaults()` wrong → every real request 403.
+    #[tokio::test]
+    async fn cl1_the_manager_is_the_endpoints_record_source() {
+        use crate::api::session_end::{
+            decide, session_end_digest, EndContext, SessionRecordSource, SESSION_END_SCHEME,
+        };
+        let chain = Arc::new(ScriptedChain::default());
+        let mut cm = d23_manager().await;
+        cm.claims = chain.clone();
+        let vault: Address = "0x00000000000000000000000000000000000000aa"
+            .parse()
+            .unwrap();
+        cm.vault_addresses = vec![format!("{:#x}", vault)];
+        cm.host_address = "0x00000000000000000000000000000000000a11ce"
+            .parse()
+            .unwrap();
+        let mut raw = dx1_record(61, 25_000, 0, 0);
+        U256::from_big_endian(vault.as_bytes()).to_big_endian(&mut raw[32..64]);
+        U256::from_big_endian(cm.host_address.as_bytes()).to_big_endian(&mut raw[64..96]);
+        chain.set_record(raw);
+        let now = 1_797_144_873u64;
+        let key = k256::ecdsa::SigningKey::from_bytes(&[0x11u8; 32].into()).unwrap();
+        let (signature, recovery) = key
+            .sign_prehash_recoverable(&session_end_digest(61, now))
+            .unwrap();
+        let mut sig = signature.to_bytes().to_vec();
+        sig.push(recovery.to_byte() + 27);
+        let body = serde_json::to_vec(&serde_json::json!({
+            "sessionId": "61", "issuedAt": now, "scheme": SESSION_END_SCHEME,
+            "signature": format!("0x{}", hex::encode(sig)),
+        }))
+        .unwrap();
+        let completed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = completed.clone();
+        let work = crate::api::job_work::JobWork::new(
+            Arc::new(move |job| seen.lock().unwrap().push(job)),
+            Duration::from_secs(60),
+        );
+        let backend = vec!["0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a".to_string()];
+        let (status, _) = decide(
+            &body,
+            EndContext {
+                backend_addresses: &backend,
+                now_secs: now,
+                source: Some(&cm as &dyn SessionRecordSource),
+                job_work: &work,
+            },
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+        assert_eq!(*completed.lock().unwrap(), vec![61]);
+        assert_eq!(chain.reads(), 1);
     }
 
     async fn dx1_tracker(cm: &CheckpointManager, job_id: u64) -> JobTokenTracker {

@@ -104,9 +104,9 @@ fn ha2_every_gate_code_is_on_the_list() {
 #[test]
 fn ha2_the_version_lists_the_feature() {
     assert!(fabstir_llm_node::version::FEATURES.contains(&"host-access-rule"));
-    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.79.0");
+    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.80.0");
     assert_eq!(
         fabstir_llm_node::version::VERSION,
-        "v8.79.0-conversation-summary-2026-12-13"
+        "v8.80.0-credits-left-2026-12-13"
     );
 }

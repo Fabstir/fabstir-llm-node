@@ -25,6 +25,7 @@ pub mod session_history_release;
 pub mod session_scope;
 pub mod session_settled;
 pub mod session_auth;
+pub mod session_end;
 pub mod streaming;
 pub mod token_tracker;
 pub mod tool_calling;

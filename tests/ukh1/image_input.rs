@@ -216,7 +216,7 @@ async fn the_version_route_carries_the_capability() {
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
         v["capabilities"],
-        json!({"conversationSummary": false, "imageInput": false, "sessionContextReuse": false, "sessionHistoryCompaction": false, "sessionHistoryKeptDocuments": false, "sessionHistoryKeptImages": false, "toolCalling": false, "webSearch": false, "webSearchInRegion": false})
+        json!({"conversationSummary": false, "imageInput": false, "sessionContextReuse": false, "sessionHistoryCompaction": false, "sessionHistoryKeptDocuments": false, "sessionHistoryKeptImages": false, "sessionDepositLeft": false, "toolCalling": false, "webSearch": false, "webSearchInRegion": false})
     );
 }
 

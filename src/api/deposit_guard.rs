@@ -217,3 +217,28 @@ pub fn apply_deposit_mark(stream_end: &mut Value, deposit_stop: bool) {
         stream_end["deposit_exhausted"] = json!(true);
     }
 }
+
+/// CL1 (plan A4): the `/v1/version` feature marker of the figure, added at
+/// run time with `capabilities.sessionDepositLeft` only when it is true.
+pub const TOKENS_LEFT_MARKER: &str = "deposit-tokens-left";
+
+/// CL1 (plan A2, A3): write `deposit_tokens_left` at the top of a frame the
+/// caller has built (a `stream_end` of a turn that ran, or the encrypted
+/// `session_init_ack`) when there is a figure, and nothing otherwise: a page
+/// keeps its own count wherever the field is absent. Never on a refusal.
+pub fn apply_tokens_left(frame: &mut Value, tokens_left: Option<u64>) {
+    if let Some(left) = tokens_left {
+        frame["deposit_tokens_left"] = json!(left);
+    }
+}
+
+/// CL1 (plan A3): the acknowledgement's figure from the settled registry's
+/// answer and the accessor's. A session already announced as settled gets
+/// none: its first prompt would be refused `SESSION_SETTLED`.
+pub fn ack_tokens_left(announced_settled: bool, tokens_left: Option<u64>) -> Option<u64> {
+    if announced_settled {
+        None
+    } else {
+        tokens_left
+    }
+}

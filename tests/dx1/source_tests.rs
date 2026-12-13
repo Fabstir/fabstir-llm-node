@@ -125,6 +125,7 @@ fn both_stream_consumers_mark_their_stream_end_after_the_engine_result_block() {
     // engine-result block (the engine's word would overwrite it); the mark
     // removed; the sealed word taken from the mark.
     let src = server();
+    // CL1 (8.80.0): the host's figure (`deposit_tokens_left`) is written after the mark and before the send.
     // Encrypted: the sealed word is the frame's own, as before.
     assert!(src.contains(
         "letfinish_reason_str=response.finish_reason.as_ref().unwrap();matchcrate::crypto::encrypt_with_aead(finish_reason_str.as_bytes(),"
@@ -133,14 +134,14 @@ fn both_stream_consumers_mark_their_stream_end_after_the_engine_result_block() {
         "ifletOk(meta)=result_rx.try_recv(){stream_end_msg[\"finish_reason\"]=json!(&meta.finish_reason);"
     ));
     assert!(src.contains(
-        "crate::api::native_turn::add_image_usage(&mutstream_end_msg[\"usage\"],native_turn.as_ref());}}crate::api::deposit_guard::apply_deposit_mark(&mutstream_end_msg,response.deposit_stop);crate::api::websocket::chat_write::send_chat_frame(&mutws_sender,axum::extract::ws::Message::Text(stream_end_msg.to_string()),"
+        "crate::api::native_turn::add_image_usage(&mutstream_end_msg[\"usage\"],native_turn.as_ref());}}crate::api::deposit_guard::apply_deposit_mark(&mutstream_end_msg,response.deposit_stop);crate::api::deposit_guard::apply_tokens_left(&mutstream_end_msg,deposit_tokens_left_for(&server,frame_job).await);crate::api::websocket::chat_write::send_chat_frame(&mutws_sender,axum::extract::ws::Message::Text(stream_end_msg.to_string()),"
     ));
     // Plaintext.
     assert!(src.contains(
         "ifletOk(meta)=result_rx.try_recv(){end_msg[\"finish_reason\"]=json!(&meta.finish_reason);"
     ));
     assert!(src.contains(
-        "\"context_window_size\":cu.context_window_size});}}crate::api::deposit_guard::apply_deposit_mark(&mutend_msg,response.deposit_stop);crate::api::websocket::chat_write::send_chat_frame(&mutws_sender,axum::extract::ws::Message::Text(end_msg.to_string()),"
+        "\"context_window_size\":cu.context_window_size});}}crate::api::deposit_guard::apply_deposit_mark(&mutend_msg,response.deposit_stop);crate::api::deposit_guard::apply_tokens_left(&mutend_msg,deposit_tokens_left_for(&server,billed_job).await);crate::api::websocket::chat_write::send_chat_frame(&mutws_sender,axum::extract::ws::Message::Text(end_msg.to_string()),"
     ));
     assert_eq!(src.matches("apply_deposit_mark(").count(), 2);
 }
@@ -262,9 +263,9 @@ fn the_one_store_in_the_producers_is_the_deposit_stop_and_the_count_call_is_unch
 #[test]
 fn the_version_lists_the_feature() {
     assert!(fabstir_llm_node::version::FEATURES.contains(&"deposit-guard"));
-    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.79.0");
+    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.80.0");
     assert_eq!(
         fabstir_llm_node::version::VERSION,
-        "v8.79.0-conversation-summary-2026-12-13"
+        "v8.80.0-credits-left-2026-12-13"
     );
 }

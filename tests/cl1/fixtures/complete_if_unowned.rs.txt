@@ -1,0 +1,18 @@
+    pub fn complete_if_unowned(&self, job_id: u64) -> bool {
+        {
+            let mut jobs = self.lock();
+            let entry = jobs.entry(job_id).or_default();
+            if entry.count > 0 || !entry.connections.is_empty() || entry.closing {
+                return false;
+            }
+            entry.closing = true;
+        }
+        tracing::info!(
+            "[SCI-C] job {}: its connection moved to another job and nothing else carries it; completing",
+            job_id
+        );
+        crate::monitoring::session_completion_metrics::SCI_C.completed_unowned();
+        (self.completer)(job_id);
+        true
+    }
+

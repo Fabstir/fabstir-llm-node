@@ -3,16 +3,16 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.79.0-conversation-summary-2026-12-13";
+pub const VERSION: &str = "v8.80.0-credits-left-2026-12-13";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.79.0";
+pub const VERSION_NUMBER: &str = "8.80.0";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
 
 /// Minor version number
-pub const VERSION_MINOR: u32 = 79;
+pub const VERSION_MINOR: u32 = 80;
 
 /// Patch version number
 pub const VERSION_PATCH: u32 = 0;
@@ -22,6 +22,15 @@ pub const BUILD_DATE: &str = "2026-12-13";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.80.0 (CL1): the host's "tokens left" figure. Every chat turn that ran (complete, cut by the deposit,
+    // cancelled) ends with deposit_tokens_left at the top of stream_end: the tokens the host will still serve on the
+    // session's deposit by its own count (exactly what its gate grants; 0 = the next prompt is refused
+    // DEPOSIT_EXHAUSTED), and the encrypted session_init_ack carries it when the host holds a ledger for the session
+    // and has not begun to settle it. Absent where the host holds no count. capabilities.sessionDepositLeft with the
+    // run-time marker deposit-tokens-left. And POST /v1/session-end: on a request signed by the payment service's
+    // session-auth key, the host settles a card session that nothing holds, through its ordinary completion
+    // (run-time marker session-end-on-request). Clients test the run-time markers, never this name.
+    "host-credits-left-and-dead-chat-end",
     // v8.79.0 (CS1): a summary of a conversation the client holds, written by the host on request. A `messages`
     // request whose encrypted payload carries "history_compaction": {"summary": true} is not answered: the host
     // writes its summary of the conversation with its own instruction, size, temperature and seed, thinking off,
@@ -1898,14 +1907,14 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.79.0"));
+        assert!(version.contains("8.80.0"));
         assert!(version.contains("2026-12-13"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.79.0-conversation-summary-2026-12-13");
-        assert_eq!(VERSION_NUMBER, "8.79.0");
+        assert_eq!(VERSION, "v8.80.0-credits-left-2026-12-13");
+        assert_eq!(VERSION_NUMBER, "8.80.0");
         assert_eq!(BUILD_DATE, "2026-12-13");
     }
 

@@ -278,6 +278,7 @@ GET /v1/version
 | `capabilities.sessionHistoryKeptDocuments` | Boolean | v8.78.0+. `true` exactly when this host summarises (`SESSION_HISTORY_COMPACTION`) and keeps attached documents through it (`SESSION_HISTORY_KEEP_ATTACHMENTS` not `false`); see [Attached documents and images](#attached-documents-and-images-v8780). Whether a given turn kept them is said by that turn's `stream_end.usage` |
 | `capabilities.sessionHistoryKeptImages` | Boolean | v8.78.0+. `sessionHistoryKeptDocuments`, and the host reads chat images natively (a model with a projector): held images are kept as documents are |
 | `capabilities.conversationSummary` | Boolean | v8.79.0+. `true` exactly when this host summarises (`SESSION_HISTORY_COMPACTION`), offers tool calling for its chat model, and that model's window is 8,192 tokens or more; then `features` also carries the marker `conversation-summary-v1`. A client may then ask for a summary of a conversation it holds (see [A summary on request](#a-summary-on-request-v8790)) |
+| `capabilities.sessionDepositLeft` | Boolean | v8.80.0+. `true` once the host has a checkpoint manager (so it can be `false` in the first moments after start, or for good on a host whose manager could not be built); then `features` also carries the marker `deposit-tokens-left`. Such a host sends `deposit_tokens_left` for the sessions it holds a count of (see [The host's tokens-left figure](#the-hosts-tokens-left-figure-v8800)); a host that says `true` can still send no figure for a given session. Where the field is absent, a client keeps its own count |
 
 #### History compaction (v8.68.0+)
 
@@ -2429,6 +2430,56 @@ The session checked is the one the work would bill: the connection's job, else t
 
 This covers plaintext `prompt` and `inference`, an `encrypted_message` chat or tool-calling turn, encrypted image generation, and `POST /v1/inference`. A prompt also gets `{"type": "stream_end", "reason": "error", "tokens_used": 0}` with its `id`, as with `SESSION_SETTLED`; an encrypted frame that names an `action` gets the `error` alone. Image generation is refused when the deposit cannot pay for the whole picture (its cost is worked out from the request), with the same plaintext `error` frame and nothing generated; a prompt the host routed to image generation gets the `stream_end` as well. `POST /v1/inference` answers with the status above and `{"error": "<code>", "code": "<code>", "job_id": "1843", "message": ...}`; a REST reply near the end of a deposit is generated with `max_tokens` cut to what the deposit pays for, and so ends with `finish_reason: "length"`. A session that has already ended on chain is refused `SESSION_SETTLED` (409 on REST) where before it was served unpaid. LTX clips, training runs and transcodes keep their own checks. A host with no chain key bills nothing and is unchanged.
 
+#### The host's tokens-left figure (v8.80.0+, capability `sessionDepositLeft`, marker `deposit-tokens-left`)
+
+From v8.80.0 a host tells the client how many tokens it will still serve on a session's deposit, by its own count. One field, a whole number of tokens, `deposit_tokens_left`, exactly the number the host's own gate uses (the deposit guard above). A page turns it into credits with the session's price, which it has.
+
+- **At the top of `stream_end`** (never inside `usage`, which can be missing) of every chat turn that ran: a complete reply, a reply cut by the deposit (where it is `0`), and a cancelled reply. Both encrypted and plaintext sessions; the session is the frame's own (a connection can carry more than one session).
+- **In the encrypted `session_init_ack`**, when the host already holds a count for the session and has not begun to settle it. Absent for a new session, on first contact after a host restart, and for a session being settled (its first prompt would be refused `SESSION_SETTLED`). The plaintext acknowledgement does not carry it. A figure read while another connection's reply is running can be low by that reply's reservation (one token on the chat path).
+- **Absent** wherever the host holds no count for the session (no deposit read yet, or a host with no checkpoint manager), on the `stream_end` of a refused turn (`DEPOSIT_EXHAUSTED`, `SESSION_SETTLED` and the other refusals), on the end frames of turns that broke (an inference start error, a failed chunk encryption), and on REST (`POST /v1/inference` has no `stream_end`). A client keeps its last figure through these.
+
+```json
+{"type": "stream_end", "reason": "complete", "tokens_used": 250, "finish_reason": "stop", "deposit_tokens_left": 199750, "id": "<your id>"}
+```
+
+What the number means, exactly:
+
+- **`0`: the next prompt is refused `DEPOSIT_EXHAUSTED`.** That includes the case where, after the session's first claim, under 100 tokens can be reached (the contract takes no smaller proof: those tokens stay in the deposit and are refunded at completion), and a count the host closed while it reads the chain again after a refused proof (from which the figure can come back).
+- **Before a new session's first claim the figure does not yet show that claim's minimum.** The first claim is padded to the session's proof interval (1,000 tokens for a card chat). When that claim is made the figure falls by the difference between the proof interval and the tokens claimed (at most 900 tokens beyond what the replies used, once per session), and it moves back and down again by the same amount if that claim fails and is sent again. Example (deposit of 200,000 tokens, interval 1,000): after a first reply of 250 tokens, 199,750, or 199,000 if the claim was made before the frame was built; after a later reply of 100 tokens, 198,900.
+- **On a cancelled reply it can be one token low** (a token reserved for a frame that will not be sent); the next figure is right.
+- **A session that also runs a transcode or a render** is charged for those on the chain without this count knowing: its figure is too high until a proof is refused. A card chat session does chat only.
+- The figure is held to 9,007,199,254,740,991 (the largest whole number a page holds exactly).
+
+Nothing is billed, claimed or refunded differently: the number is read from the host's count and written into frames that already exist.
+
+#### Ending a card chat that nothing holds: `POST /v1/session-end` (v8.80.0+, marker `session-end-on-request`)
+
+For the payment service, not for pages or the SDK. When a page reports a card chat session dead, the payment service asks the session's own host to settle it. The host does so only if nothing is connected to the session and no work is counted on it, through its ordinary completion: the session is announced as settled before anything else (every later prompt is refused `SESSION_SETTLED`, and a connection that arrives meanwhile is told `work_finished`), a turn admitted a moment before is finished and billed, what the host still holds a count of is claimed, and then the session is completed on the chain. The refund reaches the depositor by the contract's own figure. A count the host lost in a crash is not recovered by this (nor by anything).
+
+```json
+POST /v1/session-end
+{"sessionId": "1897", "issuedAt": 1797144873, "scheme": "fc1-session-end-v1", "signature": "0x<65 bytes r||s||v>"}
+```
+
+The signature is by the key the host already trusts for card sessions (`FIAT_BACKEND_AUTH_ADDRESS`, the session-auth key), over the raw digest `keccak256("FC1-SESSION-END:<sessionId decimal>:<issuedAt unix seconds decimal>")` with no prefix: a text of its own, so a session-auth signature can never be replayed as an end request, nor the reverse. Vector: session 1897 at 1797144873 gives `0x47ed1ead72de3ce17541f8e50175090314d382ea494d54d7aec042ebeacab323`. Answers, in this order:
+
+| Case | Answer |
+|---|---|
+| no backend auth address configured (a node before 8.80.0 has no route and answers the same) | 404 |
+| a body that is not this request, another scheme, a `sessionId` that is not decimal, a signature that is not hex | 400 |
+| the signature does not recover to a configured backend auth address | 401 |
+| `issuedAt` more than 300 s from the host's clock, either way | 409 `{"status": "stale"}` |
+| the host has no checkpoint manager | 503 |
+| a connection is registered for the job, or work is counted on it (answered with no read of the chain) | 409 `{"status": "in_use"}` |
+| the session record cannot be read (one bounded read: 4 s, one retry after 0.5 s, so up to about 8.5 s; a caller that waits less simply asks again later) | 503 |
+| no such session, a session of another host, or a depositor that is not a configured vault | 403 |
+| the session is not Active | 200 `{"status": "settled"}` |
+| the completion was started | 202 `{"status": "settling"}` |
+| the job was already being settled (a repeated request) | 200 `{"status": "settling"}` |
+| a connection arrived while the record was read | 409 `{"status": "in_use"}` |
+
+"In use" means a registered connection: a tab still inside its own init when the request arrives is not yet one, and can find its session settled and its first prompt refused (nothing is served unpaid). If the completion fails for good (the chain unreachable through all its retries), the session stays Active and later requests answer `settling`: the deposit then returns by the payment service's ordinary timeout, as before 8.80.0. The host logs the job and the answer, nothing else (a request whose signature is not a configured key is answered and not logged). The completion itself is logged by the node's ordinary completion step, whose line still reads "its connection moved to another job and nothing else carries it" (that step is unchanged): the `[CL1] session-end` lines beside it say which request it was, and the SCI-C metric `completed_unowned` counts these completions too. The marker `session-end-on-request` is in `features` only when a backend auth address is configured and a checkpoint manager is installed.
+
 #### A host's own access rule (v8.76.0+, feature `host-access-rule`)
 
 A host may state in its own NodeRegistry metadata who may use it: `"access": {"mode": "private", "accounts": ["0x...", ...]}` (only the host's key can write it, with `updateMetadata`; no key, or `"mode": "public"`, means anyone; a rule that is present but malformed admits nobody). From v8.76.0 the host applies two checks at a session's first billed turn, at the same time as the deposit check above (the session's record gives the host and the depositor; the rule is read from the registry and held for 30 s), before any work:
@@ -3406,7 +3457,7 @@ Search error codes:
 | `"cancelled"` | Stopped by `stream_cancel` message |
 | `"error"` | Inference encountered an error |
 
-A `stream_end` with `reason: "complete"` can also carry `finish_reason` (the engine's: `stop`, `length`, `cancelled`) and `usage`. From v8.75.0 a reply cut because the session's deposit is used up carries `finish_reason: "length"` and `deposit_exhausted: true` (see "A session's deposit: the stop and the refusal").
+A `stream_end` with `reason: "complete"` can also carry `finish_reason` (the engine's: `stop`, `length`, `cancelled`) and `usage`. From v8.75.0 a reply cut because the session's deposit is used up carries `finish_reason: "length"` and `deposit_exhausted: true` (see "A session's deposit: the stop and the refusal"). From v8.80.0 a `stream_end` of a turn that ran (`complete` or `cancelled`) carries `deposit_tokens_left` at its top where the host holds a count for the session (see "The host's tokens-left figure").
 
 After cancellation the session is ready for new prompts — the next turn starts with its own cancel flag. From 8.72.0 the host first finishes counting the cancelled turn (normally at once, a few seconds at most) before it reads the next message on that connection.
 

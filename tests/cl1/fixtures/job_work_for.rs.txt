@@ -1,0 +1,74 @@
+fn job_work_for(
+    checkpoint_manager: &Arc<RwLock<Option<Arc<CheckpointManager>>>>,
+    ltx_tracker: &Arc<crate::ltx::billing::LtxTracker>,
+) -> Arc<crate::api::job_work::JobWork> {
+    let slot = checkpoint_manager.clone();
+    let ltx = ltx_tracker.clone();
+    crate::api::job_work::JobWork::new(
+        Arc::new(move |job_id| {
+            let slot = slot.clone();
+            let ltx = ltx.clone();
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                tracing::warn!("[SCI-C] job {}: no runtime to run its completion", job_id);
+                return;
+            };
+            runtime.spawn(async move {
+                // An LTX proof in flight owns completion, exactly as on a disconnect.
+                if ltx.defer_completion(job_id).await {
+                    tracing::info!(
+                        "[SCI-C] job {}: LTX proof in flight; completion deferred to the generation task",
+                        job_id
+                    );
+                    return;
+                }
+                let Some(cm) = slot.read().await.clone() else {
+                    tracing::warn!(
+                        "[SCI-C] job {}: completion due but no checkpoint manager is configured",
+                        job_id
+                    );
+                    return;
+                };
+                // The same steps as the disconnect path: sit out a recent LTX
+                // proof's dispute window, latch out new clips, retry once.
+                let window = cm.dispute_window_secs()
+                    + crate::contracts::checkpoint_manager::DISPUTE_WINDOW_BUFFER_SECS;
+                let wait = ltx.proof_wait_remaining(job_id, window).await;
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+                if !ltx.mark_completing_if_idle(job_id).await {
+                    tracing::info!(
+                        "[SCI-C] job {}: a new LTX clip owns completion now; skipping",
+                        job_id
+                    );
+                    return;
+                }
+                if let Err(e) = cm
+                    .complete_session_job_because(job_id, crate::api::session_settled::reason::WORK_FINISHED)
+                    .await
+                    .map_err(|e| e.to_string())
+                {
+                    tracing::warn!(
+                        "[SCI-C] job {}: node-owned completion failed ({}); retrying once after {}s",
+                        job_id, e, window
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(window)).await;
+                    if !ltx.mark_completing_if_idle(job_id).await {
+                        return;
+                    }
+                    if let Err(e) = cm
+                        .complete_session_job_because(job_id, crate::api::session_settled::reason::WORK_FINISHED)
+                        .await
+                        .map_err(|e| e.to_string())
+                    {
+                        tracing::error!(
+                            "[SCI-C] job {}: node-owned completion retry failed: {}",
+                            job_id, e
+                        );
+                    }
+                }
+            });
+        }),
+        crate::api::job_work::JobWork::grace_from_env(),
+    )
+}

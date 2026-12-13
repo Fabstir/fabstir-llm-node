@@ -306,6 +306,24 @@ pub fn grantable(view: &LedgerView) -> u64 {
     free
 }
 
+/// CL1 (plan A1): the largest whole number a page holds exactly (2^53 - 1).
+/// A cap can be the largest u64 (`Budget::from_record`).
+pub const PAGE_SAFE_MAX: u64 = 9_007_199_254_740_991;
+
+/// CL1 (plan A1): the host's "tokens left" figure for a session, as sent to
+/// the client: exactly `grantable`, the number the gate and the per-frame cut
+/// already use, held to `PAGE_SAFE_MAX`. `None` when the tracker has no
+/// budget (nothing is known, nothing is sent), and that comes first, also for
+/// a closed tracker with no budget. So 0 means exactly: the next prompt is
+/// refused `DEPOSIT_EXHAUSTED`. Before a new session's first claim the figure
+/// does not yet show that claim's padding: it falls by (proof interval less
+/// the tokens claimed) when the claim is planned, and rises back if the claim
+/// fails. No new arithmetic on money.
+pub fn tokens_left(view: &LedgerView) -> Option<u64> {
+    view.budget?;
+    Some(grantable(view).min(PAGE_SAFE_MAX))
+}
+
 /// Where a claim is being made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimAt {
