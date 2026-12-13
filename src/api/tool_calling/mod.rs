@@ -12,6 +12,8 @@
 //! - [`wire`]: the AADs and the sealing of the new objects.
 //! - [`serve`]: what the server needs to run a turn: refusals, preparation, the
 //!   parser thread.
+//! - [`summary`]: a summary of the conversation, written by the host on request
+//!   (plan CS1; contract section 3a).
 //!
 //! Nothing on this path names a model or a template family.
 
@@ -24,5 +26,6 @@ pub mod deltas;
 pub mod model;
 pub mod request;
 pub mod serve;
+pub mod summary;
 pub mod turn;
 pub mod wire;

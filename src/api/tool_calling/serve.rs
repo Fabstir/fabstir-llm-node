@@ -172,6 +172,10 @@ pub struct PreparedTurn {
     pub thinking: Option<Thinking>,
     pub rendered: Rendered,
     pub tool_model: Arc<ToolCallingModel>,
+    /// CS1 (plan D10): the tokens of the window the turn's reply must have
+    /// free, checked before anything is generated. 0 from [`prepare`]: every
+    /// turn but a summary turn runs only the window check it always ran.
+    pub reply_room: usize,
 }
 
 /// Validate a `messages` request and render it (plan D3a, D5, D8). `outer` is the
@@ -196,6 +200,7 @@ pub fn prepare(
         thinking,
         rendered,
         tool_model,
+        reply_room: 0,
     })
 }
 

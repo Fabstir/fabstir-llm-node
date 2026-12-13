@@ -1,0 +1,47 @@
+{
+  "model": "deep",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Probe the folder."
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_stub_1797125036938_1",
+          "type": "function",
+          "function": {
+            "name": "shell",
+            "arguments": "{\"command\":\"echo probe step 1; printf 'line %s\\\\n' 1 2 3\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_stub_1797125036938_1",
+      "content": "probe step 1\nline 1\nline 2\nline 3\n"
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_stub_1797125037126_2",
+          "type": "function",
+          "function": {
+            "name": "read",
+            "arguments": "{\"path\":\"opencode.json\",\"limit\":5}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_stub_1797125037126_2",
+      "content": "Read file opencode.json, lines 1-5\n1: {\n2:  \"$schema\": \"https://opencode.ai/config.json\",\n3:  \"model\": \"fabstir/deep\",\n4:  \"share\": \"disabled\",\n5:  \"plugins\": [\n[Output truncated. Continue reading with offset: 6]"
+    }
+  ]
+}

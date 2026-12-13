@@ -3940,6 +3940,26 @@ impl ApiServer {
         self.tool_calling_for("").await.is_some()
     }
 
+    /// CS1 (plan D12): the window of `requested_model` when this host writes a
+    /// summary of a conversation the client holds (`capabilities.conversationSummary`):
+    /// summarising on, tool calling offered for the model, and a window of at
+    /// least HC1's minimum. `None` otherwise, and when the window is not known.
+    pub async fn conversation_summary_window(&self, requested_model: &str) -> Option<usize> {
+        let engine = self.engine.read().await.clone()?;
+        let model_id = self.resolve_model_id(&engine, requested_model).await;
+        let n_ctx = engine.model_context_size(&model_id);
+        let tool_calling = engine.tool_calling_model(&model_id).is_some();
+        if crate::api::tool_calling::summary::offered(
+            self.history_compaction.enabled,
+            tool_calling,
+            n_ctx,
+        ) {
+            n_ctx
+        } else {
+            None
+        }
+    }
+
     /// TC1 (plan D3a, D3b, D10, D11): run a tool-calling turn that was validated
     /// and rendered (`tool_calling::serve::prepare`).
     ///
@@ -4057,6 +4077,24 @@ impl ApiServer {
                     "Prompt ({tokens} tokens) exceeds context window ({context} tokens) by {} tokens",
                     tokens - context
                 )));
+            }
+        }
+        // CS1 (plan D10): a summary turn's prompt must also leave the room its
+        // reply needs. Refused here as the check above refuses, before anything
+        // is generated or billed; the words "exceeds context window" give the
+        // client TOKEN_LIMIT_EXCEEDED with the prompt's true count and the
+        // window. Every other turn has no room to keep (0) and skips this.
+        let room = prepared.reply_room;
+        if room > 0 {
+            if let (Some(tokens), Some(context)) =
+                (prompt_tokens, engine.model_context_size(&model_id))
+            {
+                if !crate::api::tool_calling::summary::leaves_room(tokens, context, room) {
+                    return Err(ApiError::InternalError(format!(
+                        "Prompt ({tokens} tokens) with room for a summary ({room} tokens) exceeds context window ({context} tokens) by {} tokens",
+                        tokens.saturating_add(room).saturating_sub(context)
+                    )));
+                }
             }
         }
 
@@ -4569,6 +4607,17 @@ pub async fn version_body_with_tool_calling(server: &ApiServer) -> serde_json::V
     if offered {
         if let Some(features) = v["features"].as_array_mut() {
             features.push(serde_json::json!(crate::api::tool_calling::MARKER));
+        }
+    }
+    // CS1 (plan D12): a summary of a conversation the client holds, on request.
+    // The marker is added here with it, never to the static list.
+    let summary = server.conversation_summary_window("").await.is_some();
+    v["capabilities"]["conversationSummary"] = serde_json::json!(summary);
+    if summary {
+        if let Some(features) = v["features"].as_array_mut() {
+            features.push(serde_json::json!(
+                crate::api::tool_calling::summary::MARKER
+            ));
         }
     }
     v
@@ -7770,6 +7819,8 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                                     }
                                                                 };
                                                                 let mut tool_prepared: Option<crate::api::tool_calling::serve::PreparedTurn> = None;
+                                                                // CS1 (plan D7 step 4): the host's settings for a summary turn; `None` on every other turn.
+                                                                let mut summary_settings: Option<crate::api::tool_calling::summary::TurnSettings> = None;
 // The turn's images (plan D13), held until the turn has ended; never stored.
 let mut tool_images: Vec<crate::api::native_vision::HeldImage> = Vec::new();
                                                                 if crate::api::tool_calling::request::is_messages_request(&decrypted_json) {
@@ -7796,10 +7847,24 @@ max_image_bytes_per_request: server.native_images.limits.max_decoded_bytes,
 };
 let max_images_per_request = limits.max_images_per_request;
                                                                     let host_default = crate::utils::context::resolve_thinking_mode(None);
+                                                                    // CS1 (plan D6, D7): a summary request, on a host that offers it, is
+                                                                    // the host's own question about the client's conversation, prepared as
+                                                                    // an ordinary turn and run by the same call below. Anything else takes
+                                                                    // today's path, where rule 7 refuses the field.
+                                                                    let summary_window = server.conversation_summary_window(&chat_model).await;
+                                                                    let summary_turn = summary_window.filter(|_| crate::api::tool_calling::summary::wanted(&decrypted_json, true));
+                                                                    summary_settings = summary_turn.map(crate::api::tool_calling::summary::turn_settings);
                                                                     let (outer, payload) = (json_msg.clone(), decrypted_json.clone());
                                                                     // Rendering runs a template: off the async threads.
                                                                     let prepared = tokio::task::spawn_blocking(move || {
-                                                                        crate::api::tool_calling::serve::prepare(&outer, &payload, tool_model, &limits, host_default.as_deref())
+                                                                        match summary_turn {
+                                                                            Some(n_ctx) => crate::api::tool_calling::summary::prepare(&outer, &payload, tool_model, &limits, n_ctx).map(|made| {
+                                                                                // Counts only: never a word of the conversation.
+                                                                                info!("[CS1] summary request: {} messages, {} tool texts shortened", made.messages, made.shortened);
+                                                                                made.turn
+                                                                            }),
+                                                                            None => crate::api::tool_calling::serve::prepare(&outer, &payload, tool_model, &limits, host_default.as_deref()),
+                                                                        }
                                                                     })
                                                                     .await
                                                                     .unwrap_or_else(|_| Err(crate::api::tool_calling::serve::TurnRefusal::from_render(crate::api::tool_calling::model::RenderError::Internal)));
@@ -7834,6 +7899,15 @@ Ok(turn) => tool_prepared = Some(turn),
                                                                         }
                                                                     }
                                                                 }
+                                                                // CS1 (plan D7 step 4): on a summary turn the host's size, temperature and
+                                                                // seed stand in the payload in place of the client's. The payload is where
+                                                                // each is read first, so every read below (the reply's size, the sampling,
+                                                                // the reuse owner, the call of the turn) gets the host's value. Every
+                                                                // other turn keeps its payload as it came.
+                                                                let decrypted_json = match summary_settings {
+                                                                    Some(settings) => settings.apply(decrypted_json),
+                                                                    None => decrypted_json,
+                                                                };
                                                                 // TC1 (contract 4.3): the request id that every encrypted object of a
                                                                 // tool-calling turn is bound to. `None` on a `prompt` turn.
                                                                 let tool_turn_id: Option<String> = tool_prepared.as_ref().map(|turn| turn.request.id.clone());

@@ -280,3 +280,11 @@ The whole of it is specified in [TOOL-CALLING-WIRE-CONTRACT.md](./TOOL-CALLING-W
 2. **`client_held_conversation: true`** in the encrypted payload of a `prompt` request says the client holds the whole conversation: no stored history is added and nothing of the turn is stored. Absent or `false`: unchanged. Not a boolean: `INVALID_REQUEST`, nothing billed. A host without the marker ignores the field.
 3. Detail: [API.md](./API.md), "Stream Cancellation" and "A conversation the client holds"; [TOOL-CALLING-WIRE-CONTRACT.md](./TOOL-CALLING-WIRE-CONTRACT.md) version 1.1.
 
+
+## A summary on request (v8.79.0+, feature `conversation-summary-request`; marker `conversation-summary-v1` on a host that offers it)
+
+1. **Advert.** The feature `conversation-summary-request` is in the list of every 8.79.0 node and does NOT mean the host offers it. `GET /v1/version` carries `capabilities.conversationSummary` (boolean, on every host from 8.79.0): `true` when the host summarises (`SESSION_HISTORY_COMPACTION`), offers tool calling for its chat model, and that model's window is 8,192 tokens or more; the `features` list then also carries `conversation-summary-v1`. **Ask only a host that says `true`:** from 8.71.0 another host refuses the request, nothing billed; a host before 8.71.0 would answer the payload as a prompt and bill it.
+2. **Request.** A `messages` request (section above) whose encrypted payload carries `"history_compaction": {"summary": true}`, with no `tools` and no `images`. The conversation may end with any role. `max_tokens`, the sampling fields and `seed` are not read: the host's own settings apply.
+3. **Response.** The stream of a `messages` turn, unchanged: the summary is the final message's `content`, `tool_calls` is `[]`, `finish_reason` is `stop` or `length`. Billed as the reply it is, at most `summary_max_tokens` (2,048 on a 131,072 token window).
+4. **Refusals** as for any `messages` request; a conversation that leaves no room for the summary gets `TOKEN_LIMIT_EXCEEDED` before anything is generated, nothing billed.
+5. Detail: [TOOL-CALLING-WIRE-CONTRACT.md](./TOOL-CALLING-WIRE-CONTRACT.md) version 1.2, section 3a; [API.md](./API.md), "A summary on request"; example in `docs/tool-calling-vectors/summary-request.json`.

@@ -48,6 +48,10 @@ Requests that are refused, with the two frames a client receives for each (`erro
 
 One worked example of the four AADs of contract section 4.3 with a fixed key, fixed nonces and a fixed request id: for each, the AAD text, the nonce, the plaintext and the ciphertext (XChaCha20-Poly1305). A client that builds the same AAD and decrypts the ciphertext with the key and nonce must get the plaintext; with any other AAD it must fail.
 
+## `summary-request.json`: a summary request (contract version 1.2, section 3a)
+
+One conversation as a client sends it for a summary (`payload`, the decrypted payload, ending with the assistant's answer and holding a tool result that tries to pass for a `User:` line), the `transcript` the node writes of it (no system message, no reasoning, every line of tool text quoted with `| `), the exact `request_text`, the one user message the node then renders with the model's own template, and the host's `settings` for a window of 131,072 tokens (`context_window`). Made by the node's own functions; `tests/cs1/vector_tests.rs` checks the file against them.
+
 ## `live-qwen4-35b-a3b/<case>.json`: real replies of Qwen4 from host2
 
 Made on 5 December 2026 by the node's reference client in paid sessions on host2 (node 8.71.0; jobs 1808 and 1810 on Base Sepolia). The host's default thinking mode was `low`; every request here sets its own.

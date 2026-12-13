@@ -153,6 +153,39 @@ pub fn is_messages_request(payload: &Value) -> bool {
 /// Validate. `outer` is the plaintext `encrypted_message` frame (it holds `id`, and may hold
 /// the search fields); `payload` is the decrypted payload object.
 pub fn validate(outer: &Value, payload: &Value, limits: &Limits) -> Result<ToolRequest, Refusal> {
+    validate_as(outer, payload, limits, Kind::Turn)
+}
+
+/// Validate a summary request (plan CS1, D6; contract section 3a): a `messages`
+/// request whose payload carries `"history_compaction": {"summary": true}`. As
+/// [`validate`], with four differences: that object is taken in the PAYLOAD
+/// (on the outer frame, and any other value, it is refused as rule 7 says);
+/// the last message may have any role; at least one message is not `system`;
+/// and `tools` or `images` that hold anything are refused, by name, after the
+/// frame `id` and rule 7 and before the conversation, the tools or the images
+/// are read (the host cannot honour them here and drops no content silently). The conversation comes back as [`validate`]
+/// gives it.
+pub fn validate_summary(
+    outer: &Value,
+    payload: &Value,
+    limits: &Limits,
+) -> Result<ToolRequest, Refusal> {
+    validate_as(outer, payload, limits, Kind::Summary)
+}
+
+/// Which entry a request came in by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Turn,
+    Summary,
+}
+
+fn validate_as(
+    outer: &Value,
+    payload: &Value,
+    limits: &Limits,
+    kind: Kind,
+) -> Result<ToolRequest, Refusal> {
     // Cheap structural checks first.
     let p = payload
         .as_object()
@@ -174,7 +207,11 @@ pub fn validate(outer: &Value, payload: &Value, limits: &Limits) -> Result<ToolR
 
     let id = check_id(outer, limits)?;
     check_other_features(outer)?;
-    check_other_features(payload)?;
+    if kind == Kind::Summary {
+        check_summary_payload(p)?;
+    } else {
+        check_other_features(payload)?;
+    }
 
     let tool_choice = match get(p, "tool_choice") {
         None => ToolChoice::Auto,
@@ -273,7 +310,7 @@ pub fn validate(outer: &Value, payload: &Value, limits: &Limits) -> Result<ToolR
     }
     let tools = check_tools(tools)?;
 
-    let normalised = check_messages(messages, limits)?;
+    let normalised = check_messages(messages, limits, kind)?;
     // The images come LAST: a conversation that breaks a rule is refused for
     // that rule whatever its images are (contract rule 5).
     let image_entries = check_image_totals(p, limits)?;
@@ -302,10 +339,15 @@ fn check_id(outer: &Value, limits: &Limits) -> Result<String, Refusal> {
 
 /// Contract rule 7: fields of other features are refused when they ask for something.
 fn check_other_features(v: &Value) -> Result<(), Refusal> {
-    let o = match v.as_object() {
-        Some(o) => o,
-        None => return Ok(()),
-    };
+    match v.as_object() {
+        Some(o) => check_other_fields(o, true),
+        None => Ok(()),
+    }
+}
+
+/// Rule 7 over one object; `history_compaction` is left to the caller when
+/// `compaction` is false (a summary request's payload, which checks it itself).
+fn check_other_fields(o: &Map<String, Value>, compaction: bool) -> Result<(), Refusal> {
     if let Some(Value::Bool(true)) = o.get("web_search") {
         return Err(refuse(
             "web_search",
@@ -320,7 +362,7 @@ fn check_other_features(v: &Value) -> Result<(), Refusal> {
             ));
         }
     }
-    match o.get("history_compaction") {
+    match o.get("history_compaction").filter(|_| compaction) {
         Some(Value::Bool(true)) | Some(Value::Object(_)) => {
             return Err(refuse(
                 "history_compaction",
@@ -340,6 +382,40 @@ fn check_other_features(v: &Value) -> Result<(), Refusal> {
             "mediaFormats",
             "Media formats cannot be asked for on a messages request.",
         ));
+    }
+    Ok(())
+}
+
+/// A summary request's payload (plan CS1, D6): rule 7 with the one exception,
+/// and nothing that this path cannot honour.
+fn check_summary_payload(p: &Map<String, Value>) -> Result<(), Refusal> {
+    match p.get("history_compaction") {
+        Some(Value::Object(o)) if o.len() == 1 && o.get("summary") == Some(&Value::Bool(true)) => {}
+        _ => {
+            return Err(refuse(
+                "history_compaction",
+                "A summary request carries history_compaction exactly as {\"summary\": true}.",
+            ))
+        }
+    }
+    check_other_fields(p, false)?;
+    if let Some(Value::Array(tools)) = get(p, "tools") {
+        if !tools.is_empty() {
+            return Err(refuse(
+                "tools",
+                "Tools cannot be sent on a summary request.",
+            ));
+        }
+    }
+    match get(p, "images") {
+        None => {}
+        Some(Value::Array(images)) if images.is_empty() => {}
+        Some(_) => {
+            return Err(refuse(
+                "images",
+                "Images cannot be sent on a summary request.",
+            ))
+        }
     }
     Ok(())
 }
@@ -538,7 +614,7 @@ fn content_text(m: &Map<String, Value>) -> Result<Option<String>, Refusal> {
     }
 }
 
-fn check_messages(messages: &[Value], limits: &Limits) -> Result<Vec<Value>, Refusal> {
+fn check_messages(messages: &[Value], limits: &Limits, kind: Kind) -> Result<Vec<Value>, Refusal> {
     let mut out = Vec::with_capacity(messages.len());
     let mut call_ids: HashSet<&str> = HashSet::new();
     let mut answered: HashSet<&str> = HashSet::new();
@@ -633,6 +709,17 @@ fn check_messages(messages: &[Value], limits: &Limits) -> Result<Vec<Value>, Ref
             n.insert("tool_call_id".into(), Value::String(tid.to_string()));
         }
         out.push(Value::Object(n));
+    }
+    if kind == Kind::Summary {
+        // A user compacts after the assistant has answered: any role may come
+        // last. Something other than the system message must be there.
+        if !out.iter().any(|m| m["role"] != "system") {
+            return Err(refuse(
+                "messages",
+                "A summary request needs a message that is not the system message.",
+            ));
+        }
+        return Ok(out);
     }
     let last = out.last().and_then(|m| m["role"].as_str()).unwrap_or("");
     if last != "user" && last != "tool" {

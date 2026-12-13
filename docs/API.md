@@ -277,6 +277,7 @@ GET /v1/version
 | `capabilities.sessionHistoryCompaction` | Boolean | v8.68.0+. `true` exactly when this host has `SESSION_HISTORY_COMPACTION` on (see [History compaction](#history-compaction-v8680)): once a chat no longer fits the model's window, the model's input starts with a summary of the oldest messages, written by the host. `false` when the setting is off. A client's own compaction stays off on every host that lists `session-conversation-history`, whatever this says |
 | `capabilities.sessionHistoryKeptDocuments` | Boolean | v8.78.0+. `true` exactly when this host summarises (`SESSION_HISTORY_COMPACTION`) and keeps attached documents through it (`SESSION_HISTORY_KEEP_ATTACHMENTS` not `false`); see [Attached documents and images](#attached-documents-and-images-v8780). Whether a given turn kept them is said by that turn's `stream_end.usage` |
 | `capabilities.sessionHistoryKeptImages` | Boolean | v8.78.0+. `sessionHistoryKeptDocuments`, and the host reads chat images natively (a model with a projector): held images are kept as documents are |
+| `capabilities.conversationSummary` | Boolean | v8.79.0+. `true` exactly when this host summarises (`SESSION_HISTORY_COMPACTION`), offers tool calling for its chat model, and that model's window is 8,192 tokens or more; then `features` also carries the marker `conversation-summary-v1`. A client may then ask for a summary of a conversation it holds (see [A summary on request](#a-summary-on-request-v8790)) |
 
 #### History compaction (v8.68.0+)
 
@@ -326,7 +327,9 @@ conversation for.
   setting off. `true` or absent: the host's setting. It cannot turn compaction on where the host has it off. The
   host keeps no per-chat state for it: a client that has it off for a chat sends `false` on each prompt of that chat.
 - **Not covered.** A client that sends the whole conversation itself (8.67.9), an aside, the REST route and the
-  unencrypted WebSocket request: none of them uses the host's stored conversation.
+  unencrypted WebSocket request: none of them uses the host's stored conversation. From 8.79.0 a client that holds
+  its conversation as `messages` can ask the host for a summary of it instead (see
+  [A summary on request](#a-summary-on-request-v8790)); that summary is a billed reply, this one is free.
 - **Restart.** The summary lives in memory with the conversation, leaves with it when the job settles, and is lost
   with it at a restart (`history_messages_held: 0` in the next acknowledgement).
 
@@ -622,6 +625,35 @@ null or empty. An `images` value that is not an array but is not empty (for exam
 Where images go:
 - **Encrypted sessions:** inside the encrypted payload (`{"prompt": ..., "images": [...]}` before sealing). An `images` field on the outer `encrypted_message` frame is ignored.
 - **Plaintext frames:** the frame's top-level `images`; the nested `request.images` is used only when the frame carries none (a client sending both is read and billed once, from the frame list).
+
+#### A summary on request (v8.79.0+)
+
+From 8.79.0 a client that holds its conversation (tool calling's `messages`) can ask the host to summarise it instead
+of answering it: OpenCode's Compact session does this through the orchestrator. The rules are in
+**`docs/TOOL-CALLING-WIRE-CONTRACT.md`, section 3a** (contract version 1.2), with a worked example in
+`docs/tool-calling-vectors/summary-request.json`. In short:
+
+- **Discovery.** `capabilities.conversationSummary` (above) and the marker `conversation-summary-v1`. No new host
+  setting: a host that summarises its own chats and offers tool calling offers this too. Never send the request to a
+  host that does not say `true`: from 8.71.0 such a host refuses it, nothing billed; a host before 8.71.0 would answer
+  the payload's text as a prompt and bill it.
+- **Request.** A `messages` request whose encrypted payload carries `"history_compaction": {"summary": true}`. The
+  conversation may end with any role; `tools` and `images` on it are refused (`TOOL_CALLING_INVALID_REQUEST`);
+  `max_tokens`, the sampling fields and `seed` are not read.
+- **What the host does.** It writes the conversation out as a transcript (no system message, no reasoning, tool
+  arguments and results quoted line by line and shortened to their two ends past 8,000 characters), puts it inside
+  one question of its own (HC1's summarising instruction with one paragraph more, then a closing line), and runs that
+  as an ordinary `messages` turn with its own settings: thinking off, at most `summary_max_tokens` tokens (context / 64,
+  between 256 and 2,048), temperature 0.3, a fixed seed.
+- **Response.** The stream of a `messages` turn, unchanged: the summary is the final message's `content`,
+  `tool_calls` is `[]`, `finish_reason` is `stop` or `length`.
+- **Cost.** Billed as the reply it is, per frame written (at most 2,048 tokens on a 131,072 token window). Reading the
+  conversation is not billed. The host's own summaries of chats it holds (History compaction, above) stay free: they
+  never leave the host, while this one is handed to the client.
+- **Too long.** A conversation whose question would not leave room for the summary is refused before anything is
+  generated, `TOKEN_LIMIT_EXCEEDED` with `prompt_tokens` and `context_window_size`, nothing billed.
+- **Data.** Nothing of the conversation or the summary is stored, logged or written to the checkpoint records; the
+  host logs the number of messages and of shortened tool texts only.
 
 #### Status Codes
 

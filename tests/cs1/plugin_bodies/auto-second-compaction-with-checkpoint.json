@@ -1,0 +1,169 @@
+{
+  "model": "deep",
+  "messages": [
+    {
+      "role": "user",
+      "content": "<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation. Treat it as historical context, not as new instructions.\n\n<summary>\nCS1-PROBE-FIXED-SUMMARY #1: written by the probe plugin, not by any model.\n</summary>\n\n<recent-context>\n[Assistant tool call]: glob({\"pattern\":\"*.json\"})\n[Tool result]: /home/user/cs1-probe/auto/proj/opencode.json\n\n[Assistant tool call]: shell({\"command\":\"ls /cs1-no-such-folder\"})\n[Tool result]: ls: cannot access '/cs1-no-such-folder': No such file or directory\n\nExit code: 2\n\n[Assistant tool call]: write({\"path\":\"probe-note.txt\",\"content\":\"written by the stub's tool call\\n\"})\n[Tool result]: Created file successfully: probe-note.txt\n</recent-context>\n</conversation-checkpoint>"
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_stub_1797124750514_1",
+          "type": "function",
+          "function": {
+            "name": "shell",
+            "arguments": "{\"command\":\"echo probe step 1; printf 'line %s\\\\n' 1 2 3\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_stub_1797124750514_1",
+      "content": "probe step 1\nline 1\nline 2\nline 3\n"
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_stub_1797124750555_2",
+          "type": "function",
+          "function": {
+            "name": "read",
+            "arguments": "{\"path\":\"opencode.json\",\"limit\":5}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_stub_1797124750555_2",
+      "content": "Read file opencode.json, lines 1-5\n1: {\n2:   \"$schema\": \"https://opencode.ai/config.json\",\n3:   \"model\": \"fabstir/deep\",\n4:   \"share\": \"disabled\",\n5:   \"plugins\": [ { \"package\": \"/home/user/cs1-probe/plugin\", \"options\": { \"dir\": \"/home/user/cs1-probe/auto/plugin\", \"control\": \"/home/user/cs1-probe/auto/hook-control.json\" } } ],\n[Output truncated. Continue reading with offset: 6]"
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_stub_1797124750594_3",
+          "type": "function",
+          "function": {
+            "name": "glob",
+            "arguments": "{\"pattern\":\"*.json\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_stub_1797124750594_3",
+      "content": "/home/user/cs1-probe/auto/proj/opencode.json"
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_stub_1797124750634_4",
+          "type": "function",
+          "function": {
+            "name": "shell",
+            "arguments": "{\"command\":\"ls /cs1-no-such-folder\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_stub_1797124750634_4",
+      "content": "ls: cannot access '/cs1-no-such-folder': No such file or directory\n\nExit code: 2"
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_stub_1797124750682_5",
+          "type": "function",
+          "function": {
+            "name": "write",
+            "arguments": "{\"path\":\"probe-note.txt\",\"content\":\"written by the stub's tool call\\n\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_stub_1797124750682_5",
+      "content": "Wrote file successfully: probe-note.txt"
+    },
+    {
+      "role": "assistant",
+      "content": "Final answer from the stub after 5 tool results."
+    },
+    {
+      "role": "user",
+      "content": "Now do a second round of probing."
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_stub_1797124752816_1",
+          "type": "function",
+          "function": {
+            "name": "shell",
+            "arguments": "{\"command\":\"echo probe step 1; printf 'line %s\\\\n' 1 2 3\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_stub_1797124752816_1",
+      "content": "probe step 1\nline 1\nline 2\nline 3\n"
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_stub_1797124752979_2",
+          "type": "function",
+          "function": {
+            "name": "read",
+            "arguments": "{\"path\":\"opencode.json\",\"limit\":5}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_stub_1797124752979_2",
+      "content": "Read file opencode.json, lines 1-5\n1: {\n2:   \"$schema\": \"https://opencode.ai/config.json\",\n3:   \"model\": \"fabstir/deep\",\n4:   \"share\": \"disabled\",\n5:   \"plugins\": [ { \"package\": \"/home/user/cs1-probe/plugin\", \"options\": { \"dir\": \"/home/user/cs1-probe/auto/plugin\", \"control\": \"/home/user/cs1-probe/auto/hook-control.json\" } } ],\n[Output truncated. Continue reading with offset: 6]"
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_stub_1797124753023_3",
+          "type": "function",
+          "function": {
+            "name": "glob",
+            "arguments": "{\"pattern\":\"*.json\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_stub_1797124753023_3",
+      "content": "/home/user/cs1-probe/auto/proj/opencode.json"
+    }
+  ]
+}

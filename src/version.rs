@@ -3,25 +3,32 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.78.0-kept-attachments-2026-12-12";
+pub const VERSION: &str = "v8.79.0-conversation-summary-2026-12-13";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.78.0";
+pub const VERSION_NUMBER: &str = "8.79.0";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
 
 /// Minor version number
-pub const VERSION_MINOR: u32 = 78;
+pub const VERSION_MINOR: u32 = 79;
 
 /// Patch version number
 pub const VERSION_PATCH: u32 = 0;
 
 /// Build date
-pub const BUILD_DATE: &str = "2026-12-12";
+pub const BUILD_DATE: &str = "2026-12-13";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.79.0 (CS1): a summary of a conversation the client holds, written by the host on request. A `messages`
+    // request whose encrypted payload carries "history_compaction": {"summary": true} is not answered: the host
+    // writes its summary of the conversation with its own instruction, size, temperature and seed, thinking off,
+    // and streams it as an ordinary billed reply (at most summary_max_tokens). Offered where the host summarises
+    // and offers tool calling (capabilities.conversationSummary in /v1/version, with the run-time marker
+    // conversation-summary-v1, never in this list).
+    "conversation-summary-request",
     // v8.78.0 (KA1): attachments kept through summarising. On a host that summarises, the documents the user attached
     // (the page's === FILE: === blocks) and the images the host still holds, of messages that left the window, stay
     // in the model's input word for word, in one block after the summary, up to three quarters of the window; past
@@ -941,6 +948,8 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.79.0 - a summary of a client-held conversation on request (Dec 2026); additive on the wire
+    "v8.79.0: additive on the wire (tool-calling contract version 1.2, section 3a). On a host that says capabilities.conversationSummary: true (SESSION_HISTORY_COMPACTION on, tool calling offered for its chat model, a window of 8,192 tokens or more), a `messages` request in an encrypted session whose PAYLOAD carries \"history_compaction\": {\"summary\": true} asks the host to summarise the conversation instead of answering it. The conversation may end with any role; tools and images on it are refused (TOOL_CALLING_INVALID_REQUEST); max_tokens, the sampling fields and seed are not read. The reply is the ordinary stream of a `messages` turn, the summary as message.content, tool_calls [], billed per frame as any reply, at most summary_max_tokens(n_ctx) tokens (2,048 on a 131,072 window). A conversation whose prompt leaves no room for the summary is refused before generation with TOKEN_LIMIT_EXCEEDED, nothing billed. The same object on the outer frame, any other value, or a host that does not offer it: refused by rule 7 as before, nothing billed. Logs carry counts only. Feature marker conversation-summary-request; run-time marker conversation-summary-v1.",
     // v8.78.0 - attachments kept through summarising (Dec 2026); additive on the wire
     "v8.78.0: additive on the wire, and no change on a host that does not summarise. On a host with SESSION_HISTORY_COMPACTION=true, when an encrypted WebSocket chat's stored messages leave the model's window, every document the user attached in them (a block from a line `=== FILE: <name> ===` to a line `=== END OF FILE ===` inside a user message) and every image the host still holds of them stays in the model's input word for word, in one block after the summary and before the recent messages; the messages themselves are rendered as stored. Attachments may take up to three quarters of the usable window; past that the least recently sent are dropped, summarised as before, and named to the model. stream_end.usage gains, on every turn this applies to, history_documents_kept, history_documents_dropped, history_images_kept and history_images_dropped: arrays of [message, ordinal] for every FILE block and image of every stored message before the window (numbers only; message = index of the stored message, ordinal = its place among that message's blocks or images, from 0). Absent when it does not apply. /v1/version gains capabilities.sessionHistoryKeptDocuments and sessionHistoryKeptImages. New optional setting SESSION_HISTORY_KEEP_ATTACHMENTS (unset, empty or true = on where summarising is on; false = off = 8.77.0; anything else refuses the start); keeping needs a window of 65,536 tokens or more. Nothing new is billed, proven or published; no document name, text or digest is logged (one numbers-only log line per turn with a kept block). Feature marker session-history-kept-attachments.",
     // v8.77.0 - a session's state belongs to its owner (Dec 2026); no change for sdk-core clients
@@ -1621,6 +1630,9 @@ mod tests {
         assert!(FEATURES.contains(&"session-state-owned"));
         // v8.78.0 (KA1)
         assert!(FEATURES.contains(&"session-history-kept-attachments"));
+        // v8.79.0 (CS1): the run-time marker conversation-summary-v1 is NOT in this list
+        assert!(FEATURES.contains(&"conversation-summary-request"));
+        assert!(!FEATURES.contains(&"conversation-summary-v1"));
         // v8.76.0 (HA2)
         assert!(FEATURES.contains(&"host-access-rule"));
         // v8.72.0
@@ -1886,15 +1898,15 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.78.0"));
-        assert!(version.contains("2026-12-12"));
+        assert!(version.contains("8.79.0"));
+        assert!(version.contains("2026-12-13"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.78.0-kept-attachments-2026-12-12");
-        assert_eq!(VERSION_NUMBER, "8.78.0");
-        assert_eq!(BUILD_DATE, "2026-12-12");
+        assert_eq!(VERSION, "v8.79.0-conversation-summary-2026-12-13");
+        assert_eq!(VERSION_NUMBER, "8.79.0");
+        assert_eq!(BUILD_DATE, "2026-12-13");
     }
 
     #[test]

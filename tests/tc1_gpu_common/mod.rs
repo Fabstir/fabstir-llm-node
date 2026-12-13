@@ -48,6 +48,17 @@ pub async fn rig_with(tool_calling: bool, vision: bool) -> Rig {
 
 /// `reuse`: the host keeps a session's context between turns (`sessionContextReuse`).
 pub async fn rig_opts(tool_calling: bool, vision: bool, reuse: bool) -> Rig {
+    rig_full(tool_calling, vision, reuse, false).await
+}
+
+/// CS1 (plan section 7): tool calling on, context reuse on, and summarising
+/// (`SESSION_HISTORY_COMPACTION`) as given: what a host that offers
+/// `capabilities.conversationSummary` runs with.
+pub async fn rig_summary(summarising: bool) -> Rig {
+    rig_full(true, false, true, summarising).await
+}
+
+pub async fn rig_full(tool_calling: bool, vision: bool, reuse: bool, summarising: bool) -> Rig {
     std::env::set_var("MODEL_CHAT_TEMPLATE", "chatml");
     std::env::remove_var("MODEL_STOP_TOKENS");
     std::env::remove_var("DEFAULT_THINKING_MODE");
@@ -100,6 +111,14 @@ pub async fn rig_opts(tool_calling: bool, vision: bool, reuse: bool) -> Rig {
     let node = SecretKey::random(&mut OsRng);
     let mut server = ApiServer::new_for_test();
     server.set_node_private_key_for_test(node.to_bytes().into());
+    if summarising {
+        server.set_history_compaction_for_test(
+            fabstir_llm_node::api::history_compaction::CompactionSettings {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+    }
     let server = Arc::new(server);
     let engine = Arc::new(engine);
     server.set_engine(engine.clone()).await;
