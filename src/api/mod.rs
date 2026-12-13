@@ -17,6 +17,7 @@ pub mod native_turn;
 pub mod native_vision;
 pub mod ocr;
 pub mod pool;
+pub mod reload_grace;
 pub mod response_formatter;
 pub mod search;
 pub mod server;

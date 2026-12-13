@@ -55,7 +55,7 @@ This document describes the current state of the fabstir-llm-node WebSocket API 
 - **Permission System**: Role-based access control (User, Host, Admin)
 
 ### ✅ Phase 8.13: Automatic Payment Settlement on Disconnect (v5+, September 2024)
-- **Automatic Settlement**: WebSocket disconnect triggers `completeSessionJob()`
+- **Automatic Settlement**: WebSocket disconnect triggers `completeSessionJob()` (from v8.81.0 a card chat closed without leaving on purpose is settled when its close grace ends; see "Payment Settlement on Disconnect")
 - **Payment Distribution**: Host receives 90%, Treasury 10%, User gets refund
 - **No User Action Required**: Payments settle even on unexpected disconnects
 - **Session Cleanup**: Token trackers and state cleared after settlement
@@ -362,11 +362,15 @@ The host maintains conversation cache with these constraints:
 
 **Automatic Settlement (v5+, September 2024)**
 
-When a WebSocket connection closes for ANY reason:
+When the last WebSocket connection of a session closes for ANY reason:
 - Browser tab closed
 - Network disconnection
 - Client crash
 - Explicit `session_end` message
+
+**From v8.81.0, a card chat is kept first.** A session paid by a configured vault, on which a chat frame was sent and no render, training run or transcode, whose last connection closed WITHOUT leaving on purpose, is kept for `SESSION_CLOSE_GRACE_SECS` (900 s by default; `capabilities.sessionCloseGraceSecs` in `/v1/version`, marker `session-close-grace`). An encrypted init on the same job in that time, signed by the same key, cancels the wait: the session goes on with its deposit and the conversation the host holds. Send in it what the first init sent (an adapter's `lora` above all). If nobody comes back, the node settles it when the grace ends, as below.
+
+A connection leaves on purpose, and its session is settled at once as before, when it sends the plaintext frame `{"type": "session_end"}` (no answer; may be sent during a reply; send it bare: a frame over 1 KiB is not read as a goodbye) or closes the socket with code 1000 or with no code. A browser unloading a page closes with 1001 or with no close frame: that is not a deliberate leave. The encrypted `session_init_ack` carries `settled: true` when the host has settled the session or decided to (absent otherwise), so a page can tell after its init, without a prompt.
 
 The node automatically:
 1. Submits any pending checkpoints (100+ token batches)
@@ -379,7 +383,7 @@ The node automatically:
 **SDK Implications:**
 - Users don't need to explicitly end sessions for payment
 - Payments are guaranteed even on unexpected disconnects
-- The `session_end` message is optional (for clean shutdown)
+- The `session_end` message (or a close with code 1000) is a deliberate leave: from v8.81.0 a card chat ended that way is settled at once, any other close of a card chat waits for the close grace
 - Monitor blockchain events for payment confirmation
 
 **Monitoring Settlement in SDK:**
@@ -730,7 +734,7 @@ describe('End-to-End Conversation', () => {
 - `session_resume`: Resume with context
 - `prompt`: Send user prompt
 - `batch_prompt`: Multiple prompts
-- `session_end`: Clean termination
+- `session_end`: Leaving on purpose (plaintext; v8.81.0+ settles a card chat at once rather than after the close grace; no answer)
 - `encrypted_message` (action: `image_generation`): Generate image over encrypted channel (v8.16.0+)
 - `encrypted_message` (action: `transcode`): Submit transcoding job over encrypted channel (v8.25.0+)
 - `transcode_cancel`: Cancel transcoding progress streaming (plaintext, v8.25.0+)

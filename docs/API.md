@@ -279,6 +279,7 @@ GET /v1/version
 | `capabilities.sessionHistoryKeptImages` | Boolean | v8.78.0+. `sessionHistoryKeptDocuments`, and the host reads chat images natively (a model with a projector): held images are kept as documents are |
 | `capabilities.conversationSummary` | Boolean | v8.79.0+. `true` exactly when this host summarises (`SESSION_HISTORY_COMPACTION`), offers tool calling for its chat model, and that model's window is 8,192 tokens or more; then `features` also carries the marker `conversation-summary-v1`. A client may then ask for a summary of a conversation it holds (see [A summary on request](#a-summary-on-request-v8790)) |
 | `capabilities.sessionDepositLeft` | Boolean | v8.80.0+. `true` once the host has a checkpoint manager (so it can be `false` in the first moments after start, or for good on a host whose manager could not be built); then `features` also carries the marker `deposit-tokens-left`. Such a host sends `deposit_tokens_left` for the sessions it holds a count of (see [The host's tokens-left figure](#the-hosts-tokens-left-figure-v8800)); a host that says `true` can still send no figure for a given session. Where the field is absent, a client keeps its own count |
+| `capabilities.sessionCloseGraceSecs` | Number | v8.81.0+. How long, in seconds, this host keeps a card chat after its last connection closed without leaving on purpose (see [A reloaded card chat keeps its session](#a-reloaded-card-chat-keeps-its-session-v8810-marker-session-close-grace)): the host setting `SESSION_CLOSE_GRACE_SECS` (default 900) on a host that serves card sessions, else `0`. When above 0, `features` also carries the run-time marker `session-close-grace`. Test the marker or this number, never the static feature name `reload-grace`, which every 8.81.0 node lists |
 
 #### History compaction (v8.68.0+)
 
@@ -2373,8 +2374,9 @@ Only the identity that ordered the work may fetch it: the signer the node recove
 | `TRANSCODE_RESULT_MAX_ENTRIES` | 5000 | Store cap (oldest finished records evicted first) |
 | `TRANSCODE_OUTPUT_WAIT_SECS` | 120 | v8.62.1: how long a run at 100% waits for the sidecar to list its outputs (they appear only after the S5 upload). Capped at half of `TRANSCODE_MIN_PROOF_WINDOW_SECS` less 20 s, never below 10 s, so the wait cannot outlast the proof window |
 | `TRANSCODE_COMPLETE_GRACE_SECS` | 60 | Wait before a billed transcode's session is completed under a connection left open |
+| `SESSION_CLOSE_GRACE_SECS` | 900 | v8.81.0: how long a card chat is kept after its last connection closed without leaving on purpose, so a reloaded page can join it again. `0` = off (settled at the close, as before); at most 3600; blank or not a number = 900. Read once at start. Card chats only: see "A reloaded card chat keeps its session" |
 | `WS_PING_AFTER_SECS` / `WS_PING_UNANSWERED_CLOSE_SECS` | 30 / 60 | Idle socket: one Ping, then close if unanswered (floor 10 s each) |
-| `CHAT_WS_WRITE_TIMEOUT_SECS` | 90 | v8.62.3: longest a chat stream write may stay parked (a client that stopped reading). Past it the node stops generation and closes the connection, which settles the session as any disconnect does. LTX (300 s) and training (900 s) writes keep their own bounds |
+| `CHAT_WS_WRITE_TIMEOUT_SECS` | 90 | v8.62.3: longest a chat stream write may stay parked (a client that stopped reading). Past it the node stops generation and closes the connection; the session is then settled as at any close that is not a deliberate leave (from v8.81.0 a card chat is kept for `SESSION_CLOSE_GRACE_SECS` first). LTX (300 s) and training (900 s) writes keep their own bounds |
 | `SESSION_SWEEP_INTERVAL_SECS` / `SESSION_SWEEP_MARGIN_SECS` | 300 / 300 | Expiry sweeper cadence (floor 30 s), and margin past expiry before it completes a stranded session |
 | `SESSION_SWEEP_ENABLED` | true | `false` turns the expiry sweeper off |
 | `SESSION_SETTLE_TURN_WAIT_SECS` | 900 | v8.74.0: longest a settlement waits for a reply (or an image generation) already running on the session to end and be counted |
@@ -2384,13 +2386,13 @@ Records are encrypted at rest under a key derived from `HOST_PRIVATE_KEY` (never
 
 #### Settled sessions: the notice and the refusal (v8.63.0+, feature `session-settled-notice`)
 
-The node settles a session on its own: when its last connection closes, 60 s after a billed transcode under a connection left open, at the end of an LTX clip or a training run, on the expiry sweep, or when a chain read finds it already ended. From v8.63.0 every connection carrying that session is told, the moment the node decides, with one plaintext frame (it carries no secret):
+The node settles a session on its own: when its last connection closes (from v8.81.0 a card chat whose page did not leave on purpose is kept for `SESSION_CLOSE_GRACE_SECS` first, see "A reloaded card chat keeps its session"), 60 s after a billed transcode under a connection left open, at the end of an LTX clip or a training run, on the expiry sweep, or when a chain read finds it already ended. From v8.63.0 every connection carrying that session is told, the moment the node decides, with one plaintext frame (it carries no secret):
 
 ```json
 {"type": "session_settled", "session_id": "<session id>", "job_id": "1482", "reason": "work_finished"}
 ```
 
-`job_id` is a decimal string. `reason` is one of `last_connection_closed`, `work_finished` (the transcode grace), `ltx_finished`, `training_finished`, `expired` (the sweeper), `settled_on_chain` (a chain read found it Completed or TimedOut) or `completion` (any other node path). It is sent once per connection and job, including straight after an init on a session the node has already settled. A connection busy relaying an LTX clip or a training run gets it when that relay ends. The decision is final: if the completion transaction fails, the node retries it (in the end through the expiry sweeper) and the session stays refused meanwhile. The node keeps this record in memory only: after a node restart, rely on your own chain read.
+`job_id` is a decimal string. `reason` is one of `last_connection_closed` (also for a card chat settled when its close grace ended), `work_finished` (the transcode grace), `ltx_finished`, `training_finished`, `expired` (the sweeper), `settled_on_chain` (a chain read found it Completed or TimedOut) or `completion` (any other node path). It is sent once per connection and job, including straight after an init on a session the node has already settled. A connection busy relaying an LTX clip or a training run gets it when that relay ends. The decision is final: if the completion transaction fails, the node retries it (in the end through the expiry sweeper) and the session stays refused meanwhile. The node keeps this record in memory only: after a node restart, rely on your own chain read.
 
 After that, new work on the session gets a plaintext error, with your `id` echoed, and is not answered:
 
@@ -2436,6 +2438,7 @@ From v8.80.0 a host tells the client how many tokens it will still serve on a se
 
 - **At the top of `stream_end`** (never inside `usage`, which can be missing) of every chat turn that ran: a complete reply, a reply cut by the deposit (where it is `0`), and a cancelled reply. Both encrypted and plaintext sessions; the session is the frame's own (a connection can carry more than one session).
 - **In the encrypted `session_init_ack`**, when the host already holds a count for the session and has not begun to settle it. Absent for a new session, on first contact after a host restart, and for a session being settled (its first prompt would be refused `SESSION_SETTLED`). The plaintext acknowledgement does not carry it. A figure read while another connection's reply is running can be low by that reply's reservation (one token on the chat path).
+- **From v8.81.0 the encrypted `session_init_ack` also carries `settled: true`** when the host has settled the session or has decided to (its completion has begun), as far as this host has recorded it: a session whose completion is starting at that very moment can still be acknowledged without it and then receive `session_settled`. Then send no new work on it: offer a new session. Absent otherwise (never `false`): this host has not settled the session and does not know it to be over. A first prompt can still be refused `SESSION_SETTLED` in the rare case that the session was ended on the chain by someone else. The `session_settled` notice still follows such an acknowledgement.
 - **Absent** wherever the host holds no count for the session (no deposit read yet, or a host with no checkpoint manager), on the `stream_end` of a refused turn (`DEPOSIT_EXHAUSTED`, `SESSION_SETTLED` and the other refusals), on the end frames of turns that broke (an inference start error, a failed chunk encryption), and on REST (`POST /v1/inference` has no `stream_end`). A client keeps its last figure through these.
 
 ```json
@@ -2451,6 +2454,18 @@ What the number means, exactly:
 - The figure is held to 9,007,199,254,740,991 (the largest whole number a page holds exactly).
 
 Nothing is billed, claimed or refunded differently: the number is read from the host's count and written into frames that already exist.
+
+#### A reloaded card chat keeps its session (v8.81.0+, marker `session-close-grace`)
+
+Before v8.81.0 a host settled a session the moment its last connection closed, so a page that reloaded lost its card chat: the first prompt after the reload was refused `SESSION_SETTLED`. From v8.81.0 the host waits before it settles a **card chat** whose last connection closed **without leaving on purpose**, for `SESSION_CLOSE_GRACE_SECS` (900 s by default; `capabilities.sessionCloseGraceSecs` says how long). A connection that inits again on the same job in that time, with a key the host admits as always (the depositor itself or the client the payment service authorised), cancels the wait and goes on in the SAME session: the same deposit, the same count, the conversation the host holds (`history_messages_held`). The grace adds no claim: nothing is settled at the close or at the rejoin, and a reply's own end-of-turn claim runs as always. If nobody comes back, the host settles the session when the grace ends, exactly as it would have at the close (reason `last_connection_closed`).
+
+- **A card chat** is a session paid by a configured vault (its init passed the card gate), on which a chat frame passed the encrypted gate (a frame with no `action` that is not a cancel, or `image_generation`), and that carried no `ltx_generate`, `train` or `transcode` frame. Every other session settles at its last close as before: wallet paid sessions, renders, training runs, transcodes, and a card session closed before its first message.
+- **Leaving on purpose settles at once, as before.** A connection has left on purpose when it sent the plaintext frame `{"type": "session_end"}` (any time, also during a reply; any `session_id` in it is ignored; send it bare: a text frame over 1 KiB is not read as a goodbye; it gets no answer, is not refused on a settled session, and is not work) or closed the socket in the ordinary way: a close frame with code 1000 or with no code. A close with any other code (a browser sends 1001, "going away", when it unloads a page), no close frame at all, an error or the host's own liveness close is not a deliberate leave. An init that passes clears an earlier `session_end`.
+- **`POST /v1/session-end`** still ends a held session at once, and the end of the session's lifetime (the expiry sweep) still ends it. The grace never extends a session's lifetime.
+- **What a page reads after its init** (no prompt needed): an acknowledgement with `settled: true` means the session is over; one without it means this host has not settled it. `SESSION_AUTH_DENIED` may be a chain read that failed just then (try once more), or a host that restarted and no longer knows the session. No connection at all may be a network fault: the session may still be in its grace.
+- **A rejoin must send what the first init sent**, an adapter's `lora` above all (an adapter is unloaded at every close). The first reply after a rejoin starts more slowly: the host reads the conversation into the model again.
+- **A host stop** ends every grace with it: the session stays open on the chain and its hold returns as for any session open at a stop.
+- The host logs each decision at a close with its reason (`[RG1]`): held, cancelled by a rejoin, ended, or settled at once and by which sign.
 
 #### Ending a card chat that nothing holds: `POST /v1/session-end` (v8.80.0+, marker `session-end-on-request`)
 
@@ -2663,7 +2678,7 @@ Search results are cached with a configurable TTL (default 1 hour):
 
 ## WebSocket API (Production Ready - Phases 8.7-8.12)
 
-For real-time bidirectional communication and conversation management, connect via WebSocket. The WebSocket API has been completely rebuilt with production features including stateless memory caching, compression, rate limiting, JWT authentication, Ed25519 signatures, and **automatic payment settlement on disconnect (v5+)**.
+For real-time bidirectional communication and conversation management, connect via WebSocket. The WebSocket API has been completely rebuilt with production features including stateless memory caching, compression, rate limiting, JWT authentication, Ed25519 signatures, and **automatic payment settlement on disconnect (v5+; from v8.81.0 a card chat is kept for its close grace first)**.
 
 ### Connection Endpoints
 
@@ -3347,7 +3362,7 @@ The server maintains conversation context in memory during active sessions:
 | `prompt` | Client → Server | Send user prompt (minimal data) |
 | `response` | Server → Client | Non-streaming complete response |
 | `stream_chunk` | Server → Client | Streaming response token |
-| `session_end` | Client → Server | Clean session termination (optional - disconnect auto-settles v5+) |
+| `session_end` | Client → Server | Plaintext. This connection is leaving on purpose: its close settles the session at once if nothing else carries it (v8.81.0+; no answer; send it bare, a frame over 1 KiB is not read as a goodbye). A close with code 1000 or no code says the same. Any other close of a card chat is kept for `SESSION_CLOSE_GRACE_SECS` first |
 | `error` | Server → Client | Error message with code |
 | `token_refresh` | Server → Client | New JWT token |
 | `rate_limit` | Server → Client | Rate limit warning |
@@ -3649,7 +3664,7 @@ console.log(`Checkpoints submitted: ${events.length}`);
 
 Starting with v5, payment settlement is automatic when WebSocket disconnects:
 
-1. **Connection Closes**: Any disconnect reason (user action, network, timeout)
+1. **Connection Closes**: Any disconnect reason (user action, network, timeout). From v8.81.0 a card chat whose last connection closed without leaving on purpose (no `session_end`, and no close code 1000 or empty close) is kept for `SESSION_CLOSE_GRACE_SECS` (900 s) first, so a reloaded page can join it again; it is settled when that ends if nobody does (see "A reloaded card chat keeps its session")
 2. **Node Action**: Automatically calls `completeSessionJob()`
 3. **Blockchain Transaction**: Submits settlement to JobMarketplace contract
 4. **Payment Distribution**:
@@ -4797,11 +4812,12 @@ class FabstirWebSocketClient {
   }
 
   disconnect() {
-    // Note: Disconnect triggers automatic payment settlement (v5+)
+    // Note: a close with code 1000 (or no code) settles the session at once (v5+);
+    // from v8.81.0 a card chat closed any other way is kept for the close grace first.
     // No need to explicitly call completeSessionJob
     if (this.ws) {
-      this.ws.close();
-      console.log('WebSocket disconnected - payment settlement triggered automatically');
+      this.ws.close(1000);
+      console.log('WebSocket closed on purpose - payment settlement triggered automatically');
     }
   }
 }

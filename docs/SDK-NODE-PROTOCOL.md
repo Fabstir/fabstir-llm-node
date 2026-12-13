@@ -53,14 +53,24 @@
 
   Session Termination and Payment Settlement (v5+)
 
-  // When WebSocket disconnects (any reason)
-  // Node automatically triggers payment settlement
+  // When the last WebSocket on a session closes, the node settles it.
+  // v8.81.0+: a CARD CHAT (vault paid, a chat frame sent, no render, training
+  // or transcode) whose connection closed WITHOUT leaving on purpose is kept
+  // for SESSION_CLOSE_GRACE_SECS (default 900 s; /v1/version
+  // capabilities.sessionCloseGraceSecs, marker session-close-grace) first.
+  // An encrypted init on the same job in that time, with the same key,
+  // cancels the wait and the session goes on; nobody back: settled at its end.
+  // Leaving on purpose (settled at once): send this frame, or close the
+  // socket with code 1000 or no code. A browser unload (1001, or no close
+  // frame) is not a deliberate leave.
   {
-    "type": "session_end",  // Optional - disconnect auto-settles
+    "type": "session_end",  // Plaintext, no answer; any session_id is ignored; send it bare (a frame over 1 KiB is not read as a goodbye)
     "session_id": "user-generated-uuid"
   }
+  // The encrypted session_init_ack carries "settled": true when the host has
+  // settled the session or decided to; absent otherwise.
 
-  // Node automatically on disconnect:
+  // Node automatically when it settles:
   // 1. Submits pending checkpoints (100+ tokens)
   // 2. Calls completeSessionJob() on blockchain
   // 3. Distributes payments:
@@ -143,8 +153,9 @@
      e. User stores prompt + response in S5
      f. Host adds response to memory cache
   7. Session ends:
-     - Host automatically settles payment on disconnect (v5+)
-     - Host clears memory
+     - Host automatically settles payment on disconnect (v5+); from v8.81.0 a card chat
+       closed without leaving on purpose is settled when its close grace ends instead
+     - Host clears memory (at settlement)
      - User has full history in S5
 
   Recovery Flow (Host Crash or Connection Loss)
@@ -199,7 +210,9 @@
   2. On each prompt: Append to cache, maintain last N messages based on token limit
   3. On response generation: Add to cache for context continuity
   4. On session_end/disconnect:
-     - Automatically trigger payment settlement (v5+)
+     - Automatically trigger payment settlement (v5+); from v8.81.0 a card chat
+       closed without leaving on purpose is settled when its close grace ends,
+       unless its page joins it again first (the conversation is kept until then)
      - Call completeSessionJob() on blockchain
      - Distribute payments (90% host, 10% treasury)
      - Clear all session data from memory
@@ -236,7 +249,7 @@
   - Full recovery is possible since users have complete history
   - WebSocket maintains efficiency by sending only new prompts during active sessions
   - HTTP provides fallback for simple stateless queries
-  - Payment settlement is automatic on disconnect (v5+), ensuring hosts are always compensated
+  - Payment settlement is automatic on disconnect (v5+; a card chat after its close grace from v8.81.0), ensuring hosts are always compensated
 
   The key insight is that hosts act as stateless compute providers with temporary memory cache and guaranteed payment settlement,
   while users maintain full data sovereignty through decentralized storage. The automatic payment mechanism (v5+) ensures hosts

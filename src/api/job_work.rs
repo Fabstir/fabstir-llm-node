@@ -18,9 +18,16 @@
 //!
 //! The completion itself goes through `CheckpointManager::complete_session_job`,
 //! whose held latch makes every owner safe to call it.
+//!
+//! RG1 (plan `IMPLEMENTATION-RELOAD-GRACE.md`, D1 to D3): when the last
+//! connection of a CARD CHAT closes without leaving on purpose, the close path
+//! asks `hold_after_last_close`; a held job is completed by the close completer
+//! (installed once with `install_close_grace`) when its grace ends, unless a
+//! connection registers for it first (`connection_opened` cancels the wait).
+//! The transcode grace above and its epoch are not touched by any of it.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// Starts settlement of a job; it must not block (it spawns).
@@ -42,6 +49,14 @@ struct JobWorkEntry {
     billed: bool,
     epoch: u64,
     closing: bool,
+    /// RG1 (plan D1): a chat frame passed the encrypted gate on this job.
+    chat_frame: bool,
+    /// RG1 (plan D1): a render, training run or transcode frame passed it.
+    work_frame: bool,
+    /// RG1 (plan D2): the close grace pending on this job, by its number.
+    pending_grace: Option<u64>,
+    /// The number of the last close grace armed on this job.
+    graces_armed: u64,
 }
 
 /// What the disconnect path needs to know about a job.
@@ -64,6 +79,9 @@ pub struct JobWork {
     jobs: Mutex<HashMap<u64, JobWorkEntry>>,
     completer: Completer,
     grace: Duration,
+    /// RG1 (plan D2): the close completer and the close grace, installed once
+    /// after construction. Empty: no job is ever held.
+    close_grace: OnceLock<CloseGrace>,
 }
 
 impl JobWork {
@@ -72,6 +90,7 @@ impl JobWork {
             jobs: Mutex::new(HashMap::new()),
             completer,
             grace,
+            close_grace: OnceLock::new(),
         })
     }
 
@@ -91,13 +110,21 @@ impl JobWork {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Connection `conn_id` now carries job `job_id`.
+    /// Connection `conn_id` now carries job `job_id`. RG1 (plan D2, "Cancel"):
+    /// a pending close grace on the job is cancelled; the epoch is not touched.
     pub fn connection_opened(&self, job_id: u64, conn_id: &str) {
-        self.lock()
-            .entry(job_id)
-            .or_default()
-            .connections
-            .insert(conn_id.to_string());
+        let cancelled = {
+            let mut jobs = self.lock();
+            let entry = jobs.entry(job_id).or_default();
+            entry.connections.insert(conn_id.to_string());
+            entry.pending_grace.take().is_some()
+        };
+        if cancelled {
+            tracing::info!(
+                "[RG1] job {}: a connection joined during its close grace; the grace is cancelled and the session goes on",
+                job_id
+            );
+        }
     }
 
     /// Connection `conn_id` no longer carries job `job_id` (closed, or re-inited
@@ -265,6 +292,206 @@ impl JobWork {
             _ => false,
         }
     }
+
+    // ---- RG1 (plan D1 to D3): the close grace of a card chat. ----
+
+    /// The close grace from `SESSION_CLOSE_GRACE_SECS` (plan D3).
+    pub fn close_grace_from_env() -> Duration {
+        close_grace_from(std::env::var("SESSION_CLOSE_GRACE_SECS").ok().as_deref())
+    }
+
+    /// Install the close completer and its grace, once, after construction
+    /// (plan D2). A second call is ignored.
+    pub fn install_close_grace(&self, completer: Completer, grace: Duration) {
+        if self
+            .close_grace
+            .set(CloseGrace { completer, grace })
+            .is_err()
+        {
+            tracing::warn!("[RG1] a close grace was already installed; the second is ignored");
+        }
+    }
+
+    /// The installed close grace in seconds, 0 when none is installed or it is off.
+    pub fn close_grace_secs(&self) -> u64 {
+        self.close_grace
+            .get()
+            .map(|g| g.grace.as_secs())
+            .unwrap_or(0)
+    }
+
+    /// RG1 (plan D1): record what a frame that passed the encrypted gate says
+    /// about its job. The marks only ever switch on.
+    pub fn note_frame(&self, job_id: u64, mark: FrameMark) {
+        match mark {
+            FrameMark::Chat => self.lock().entry(job_id).or_default().chat_frame = true,
+            FrameMark::OtherWork => self.lock().entry(job_id).or_default().work_frame = true,
+            FrameMark::Nothing => {}
+        }
+    }
+
+    /// Whether a close grace is pending on job `job_id` (for the log and tests).
+    pub fn in_close_grace(&self, job_id: u64) -> bool {
+        self.lock()
+            .get(&job_id)
+            .is_some_and(|e| e.pending_grace.is_some())
+    }
+
+    /// RG1 (plan D2, "Arm"): the last connection of job `job_id` closed, it
+    /// passed the vault gate and did not leave on purpose. One decision under
+    /// the registry's lock: not held (the caller completes now, as before);
+    /// taken (something arrived meanwhile and holds the job: its own end
+    /// decides); or held (a timer completes it when the grace ends).
+    pub fn hold_after_last_close(self: &Arc<Self>, job_id: u64) -> CloseHold {
+        let Some(close) = self.close_grace.get() else {
+            return CloseHold::No(NotHeld::Off);
+        };
+        if close.grace.is_zero() {
+            return CloseHold::No(NotHeld::Off);
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return CloseHold::No(NotHeld::NoRuntime);
+        };
+        let number = {
+            let mut jobs = self.lock();
+            let entry = jobs.entry(job_id).or_default();
+            if entry.closing {
+                return CloseHold::No(NotHeld::Closing);
+            }
+            if !entry.chat_frame || entry.work_frame {
+                return CloseHold::No(NotHeld::NotAChat);
+            }
+            if entry.count > 0 || !entry.connections.is_empty() {
+                return CloseHold::Taken;
+            }
+            entry.graces_armed += 1;
+            entry.pending_grace = Some(entry.graces_armed);
+            entry.graces_armed
+        };
+        let work = self.clone();
+        let grace = close.grace;
+        runtime.spawn(async move {
+            tokio::time::sleep(grace).await;
+            if work.close_grace_ends(job_id, number) {
+                tracing::info!(
+                    "[RG1] job {}: close grace of {}s ended with nobody back; settling the session",
+                    job_id,
+                    grace.as_secs()
+                );
+                if let Some(close) = work.close_grace.get() {
+                    (close.completer)(job_id);
+                }
+            }
+        });
+        CloseHold::Held
+    }
+
+    /// RG1 (plan D2, "Fire"): the timer's decision. Completes only if the
+    /// pending grace is still THIS one and the job is not closing (a job that
+    /// `POST /v1/session-end` has taken is left to it). Clears the pending
+    /// grace. Does NOT set `closing`, as the close path does not (plan N3).
+    fn close_grace_ends(&self, job_id: u64, number: u64) -> bool {
+        let mut jobs = self.lock();
+        let Some(entry) = jobs.get_mut(&job_id) else {
+            return false;
+        };
+        if entry.pending_grace != Some(number) {
+            return false;
+        }
+        entry.pending_grace = None;
+        if entry.closing {
+            tracing::info!(
+                "[RG1] job {}: close grace ended; its completion was already decided elsewhere",
+                job_id
+            );
+            return false;
+        }
+        // Follows from the pending grace (every registration clears it, and
+        // work begins only on a registered connection); checked again anyway.
+        entry.count == 0 && entry.connections.is_empty()
+    }
+}
+
+// ===== RG1 (plan D1 to D3): the close grace of a card chat. =====
+
+/// The default close grace (plan P1): fifteen minutes.
+pub const CLOSE_GRACE_DEFAULT_SECS: u64 = 900;
+/// The ceiling (plan D3): a card chat with no proof for an hour can be timed
+/// out on the chain by anyone, so the host never promises more.
+pub const CLOSE_GRACE_MAX_SECS: u64 = 3_600;
+
+/// What a frame that passed the encrypted gate says about its job (plan D1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameMark {
+    /// A chat turn, a tool calling turn, a summary request, an image generation.
+    Chat,
+    /// A render (every VFX pass and relight included), a training run, a transcode.
+    OtherWork,
+    /// A fetch, a cancel, an action this host does not route.
+    Nothing,
+}
+
+/// The cancels a frame may name by its inner `type` (or its `action`).
+const CANCELS: [&str; 4] = [
+    "stream_cancel",
+    "ltx_cancel",
+    "train_cancel",
+    "transcode_cancel",
+];
+
+/// RG1 (plan D1): the mark of a frame at the encrypted gate, from its
+/// `action`, its inner `type` and whether `enter_turn` admitted it. Chat is a
+/// positive list; an action this host does not know marks nothing.
+pub fn frame_mark(action: Option<&str>, inner_type: Option<&str>, admitted: bool) -> FrameMark {
+    match action {
+        Some("ltx_generate") | Some("train") | Some("transcode") => FrameMark::OtherWork,
+        Some("image_generation") if admitted => FrameMark::Chat,
+        None if admitted && !inner_type.is_some_and(|t| CANCELS.contains(&t)) => FrameMark::Chat,
+        _ => FrameMark::Nothing,
+    }
+}
+
+/// RG1 (plan D3): the close grace from the text of `SESSION_CLOSE_GRACE_SECS`.
+/// Unset, blank or not a whole number: the default; 0: off; never above the
+/// ceiling.
+pub fn close_grace_from(value: Option<&str>) -> Duration {
+    let secs = value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(CLOSE_GRACE_DEFAULT_SECS);
+    Duration::from_secs(secs.min(CLOSE_GRACE_MAX_SECS))
+}
+
+/// Why a closing connection's job is not held (plan D2, "No").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotHeld {
+    /// No close grace installed, or a grace of zero.
+    Off,
+    /// No runtime to run the timer on.
+    NoRuntime,
+    /// The job's completion is already decided.
+    Closing,
+    /// Not a card chat by its marks: no chat frame, or a render, training run
+    /// or transcode frame.
+    NotAChat,
+}
+
+/// The answer of `hold_after_last_close` (plan D2, "Arm").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseHold {
+    /// Not held: the caller completes the job now, as before RG1.
+    No(NotHeld),
+    /// A connection or a unit of work arrived meanwhile and holds the job:
+    /// the caller does nothing, that holder's own end decides.
+    Taken,
+    /// Held: a timer completes the job when the grace ends, unless a
+    /// connection registers for it first.
+    Held,
+}
+
+/// The close completer and its grace, installed once after construction.
+struct CloseGrace {
+    completer: Completer,
+    grace: Duration,
 }
 
 /// What happens when a unit of work ends.

@@ -52,9 +52,9 @@ async fn the_version_says_whether_a_summary_is_offered() {
 
 #[test]
 fn the_version_is_8_79_0() {
-    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.80.0");
+    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.81.0");
     assert_eq!(
         fabstir_llm_node::version::VERSION,
-        "v8.80.0-credits-left-2026-12-13"
+        "v8.81.0-reload-grace-2026-12-13"
     );
 }

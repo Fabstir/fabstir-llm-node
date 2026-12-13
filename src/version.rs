@@ -3,16 +3,16 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.80.0-credits-left-2026-12-13";
+pub const VERSION: &str = "v8.81.0-reload-grace-2026-12-13";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.80.0";
+pub const VERSION_NUMBER: &str = "8.81.0";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
 
 /// Minor version number
-pub const VERSION_MINOR: u32 = 80;
+pub const VERSION_MINOR: u32 = 81;
 
 /// Patch version number
 pub const VERSION_PATCH: u32 = 0;
@@ -22,6 +22,14 @@ pub const BUILD_DATE: &str = "2026-12-13";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.81.0 (RG1): a reloaded card chat keeps its session. When the last connection of a card chat (vault paid, a
+    // chat frame passed the encrypted gate, no ltx_generate/train/transcode frame) closes without leaving on purpose,
+    // the host waits SESSION_CLOSE_GRACE_SECS (default 900, 0 off, at most 3600) before it settles; a connection that
+    // registers for the job meanwhile cancels the wait. Leaving on purpose (plaintext session_end, or a close with
+    // code 1000 or no code) settles at once. The encrypted session_init_ack carries settled: true when the host has
+    // settled or decided to. capabilities.sessionCloseGraceSecs with the run-time marker session-close-grace.
+    // Clients test the run-time marker, never this name.
+    "reload-grace",
     // v8.80.0 (CL1): the host's "tokens left" figure. Every chat turn that ran (complete, cut by the deposit,
     // cancelled) ends with deposit_tokens_left at the top of stream_end: the tokens the host will still serve on the
     // session's deposit by its own count (exactly what its gate grants; 0 = the next prompt is refused
@@ -957,6 +965,8 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.81.0 - a reloaded card chat keeps its session (Dec 2026); additive on the wire, one change of timing
+    "v8.81.0: a card chat (a session paid by a configured vault, with a chat frame and no render, training or transcode frame) whose last connection closes without leaving on purpose is settled SESSION_CLOSE_GRACE_SECS later (default 900 s; 0 restores the old timing), not at the close; an encrypted init on the same job in that time continues the session. A deliberate leave settles at once as before: the plaintext frame {\"type\":\"session_end\"} (no longer counted as work, no answer) or a close with code 1000 or no code. Every other session settles at its last close as before. The encrypted session_init_ack gains settled: true (absent otherwise). /v1/version gains capabilities.sessionCloseGraceSecs and the run-time marker session-close-grace.",
     // v8.79.0 - a summary of a client-held conversation on request (Dec 2026); additive on the wire
     "v8.79.0: additive on the wire (tool-calling contract version 1.2, section 3a). On a host that says capabilities.conversationSummary: true (SESSION_HISTORY_COMPACTION on, tool calling offered for its chat model, a window of 8,192 tokens or more), a `messages` request in an encrypted session whose PAYLOAD carries \"history_compaction\": {\"summary\": true} asks the host to summarise the conversation instead of answering it. The conversation may end with any role; tools and images on it are refused (TOOL_CALLING_INVALID_REQUEST); max_tokens, the sampling fields and seed are not read. The reply is the ordinary stream of a `messages` turn, the summary as message.content, tool_calls [], billed per frame as any reply, at most summary_max_tokens(n_ctx) tokens (2,048 on a 131,072 window). A conversation whose prompt leaves no room for the summary is refused before generation with TOKEN_LIMIT_EXCEEDED, nothing billed. The same object on the outer frame, any other value, or a host that does not offer it: refused by rule 7 as before, nothing billed. Logs carry counts only. Feature marker conversation-summary-request; run-time marker conversation-summary-v1.",
     // v8.78.0 - attachments kept through summarising (Dec 2026); additive on the wire
@@ -1641,6 +1651,9 @@ mod tests {
         assert!(FEATURES.contains(&"session-history-kept-attachments"));
         // v8.79.0 (CS1): the run-time marker conversation-summary-v1 is NOT in this list
         assert!(FEATURES.contains(&"conversation-summary-request"));
+        // v8.81.0 (RG1)
+        assert!(FEATURES.contains(&"reload-grace"));
+        assert!(!FEATURES.contains(&"session-close-grace"));
         assert!(!FEATURES.contains(&"conversation-summary-v1"));
         // v8.76.0 (HA2)
         assert!(FEATURES.contains(&"host-access-rule"));
@@ -1907,14 +1920,14 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.80.0"));
+        assert!(version.contains("8.81.0"));
         assert!(version.contains("2026-12-13"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.80.0-credits-left-2026-12-13");
-        assert_eq!(VERSION_NUMBER, "8.80.0");
+        assert_eq!(VERSION, "v8.81.0-reload-grace-2026-12-13");
+        assert_eq!(VERSION_NUMBER, "8.81.0");
         assert_eq!(BUILD_DATE, "2026-12-13");
     }
 

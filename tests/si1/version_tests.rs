@@ -5,9 +5,9 @@
 #[test]
 fn the_version_lists_session_state_owned() {
     assert!(fabstir_llm_node::version::FEATURES.contains(&"session-state-owned"));
-    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.80.0");
+    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.81.0");
     assert_eq!(
         fabstir_llm_node::version::VERSION,
-        "v8.80.0-credits-left-2026-12-13"
+        "v8.81.0-reload-grace-2026-12-13"
     );
 }

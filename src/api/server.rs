@@ -744,6 +744,11 @@ impl ApiServer {
             server_task: None,
             listener: None,
         };
+        // RG1 (plan D2): the close grace, from the same two handles.
+        server.job_work.install_close_grace(
+            close_completer_for(&checkpoint_manager_slot, &ltx_tracker_slot),
+            crate::api::job_work::JobWork::close_grace_from_env(),
+        );
         server.start_session_history_tasks();
         server
     }
@@ -1044,6 +1049,12 @@ impl ApiServer {
                 );
             }
         }
+
+        // RG1 (plan D2): the close grace, from the same two handles.
+        server.job_work.install_close_grace(
+            close_completer_for(&checkpoint_manager_slot, &ltx_tracker_slot),
+            crate::api::job_work::JobWork::close_grace_from_env(),
+        );
 
         // U11: a settled job's conversation leaves memory, on every host.
         server.start_session_history_tasks();
@@ -2806,6 +2817,15 @@ impl ApiServer {
     #[doc(hidden)]
     pub fn set_fiat_vault_addresses_for_test(&mut self, vaults: Vec<String>) {
         self.fiat_vault_addresses = vaults;
+    }
+
+    /// TEST ONLY (RG1): the depositor of `job_id` as if already read from the
+    /// chain, so a vault gate can pass with no chain behind a stub manager.
+    #[doc(hidden)]
+    pub fn seed_session_depositor_for_test(&self, job_id: u64, depositor: &str) {
+        if let Ok(mut cache) = self.session_depositor_cache.lock() {
+            cache.insert(job_id, depositor.to_string());
+        }
     }
 
     /// TEST ONLY: the backend auth addresses (production reads
@@ -4651,6 +4671,20 @@ pub async fn version_body_with_tool_calling(server: &ApiServer) -> serde_json::V
             features.push(serde_json::json!(crate::api::session_end::MARKER));
         }
     }
+    // RG1 (plan D7): the close grace a card chat gets on this host: the
+    // setting on a host that serves vault money, else 0; the marker only
+    // when above 0.
+    let close_grace = if server.serves_vault_money() {
+        server.job_work().close_grace_secs()
+    } else {
+        0
+    };
+    v["capabilities"]["sessionCloseGraceSecs"] = serde_json::json!(close_grace);
+    if close_grace > 0 {
+        if let Some(features) = v["features"].as_array_mut() {
+            features.push(serde_json::json!(crate::api::reload_grace::MARKER));
+        }
+    }
     v
 }
 
@@ -5567,12 +5601,165 @@ fn deposit_rest_response(
         .into_response()
 }
 
+/// RG1 (plan D2): the close completer. What the close path does when it
+/// completes: an LTX proof in flight owns the completion; otherwise the
+/// completion sequence with today's reason, `last_connection_closed`. Built
+/// from the same two handles `job_work_for` takes.
+fn close_completer_for(
+    checkpoint_manager: &Arc<RwLock<Option<Arc<CheckpointManager>>>>,
+    ltx_tracker: &Arc<crate::ltx::billing::LtxTracker>,
+) -> crate::api::job_work::Completer {
+    let slot = checkpoint_manager.clone();
+    let ltx = ltx_tracker.clone();
+    Arc::new(move |job_id| {
+        let slot = slot.clone();
+        let ltx = ltx.clone();
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!("[RG1] job {}: no runtime to run its completion", job_id);
+            return;
+        };
+        runtime.spawn(async move {
+            if ltx.defer_completion(job_id).await {
+                info!(
+                    "[RG1] job {}: LTX proof in flight; completion deferred to the generation task",
+                    job_id
+                );
+                return;
+            }
+            complete_after_last_close(&slot, &ltx, job_id).await;
+        });
+    })
+}
+
+/// The completion of a job whose last connection closed (8.80.0's block of the
+/// close path, moved here by RG1 with only its three `server.` receivers
+/// changed): sit out a recent LTX proof's dispute window, latch out new clips,
+/// complete with `last_connection_closed`, retry once. Called by the immediate
+/// close and by the close completer.
+async fn complete_after_last_close(
+    checkpoint_manager: &Arc<RwLock<Option<Arc<CheckpointManager>>>>,
+    ltx_tracker: &Arc<crate::ltx::billing::LtxTracker>,
+    jid: u64,
+) {
+    // Get checkpoint manager and complete the session job
+    let cm = checkpoint_manager.read().await;
+    info!("   Checkpoint manager available: {}", cm.is_some());
+
+    if let Some(checkpoint_manager) = cm.clone() {
+        info!(
+            "✅ Spawning complete_session_job in background for job_id: {}",
+            jid
+        );
+        drop(cm); // Release lock before spawning
+
+        // LTX: a proof landed shortly before this disconnect ⇒ the host
+        // caller reverts "Dispute wait" until window (+ buffer) elapses
+        // since that proof. Snapshot the remaining wait now; the spawned
+        // task sleeps it out first. Zero for LLM-only sessions (the LLM
+        // wait machinery lives inside complete_session_job).
+        let window_secs = checkpoint_manager.dispute_window_secs()
+            + crate::contracts::checkpoint_manager::DISPUTE_WINDOW_BUFFER_SECS;
+        let ltx_wait = ltx_tracker
+            .proof_wait_remaining(jid, window_secs)
+            .await;
+
+        // ASYNC: Spawn session completion in background to avoid blocking
+        let ltx_tracker = ltx_tracker.clone();
+        tokio::spawn(async move {
+            info!(
+                "[WS-BG] 🚀 Starting background session completion for job_id: {}",
+                jid
+            );
+            if !ltx_wait.is_zero() {
+                info!(
+                    "[WS-BG] ⏳ LTX dispute window: waiting {}s before completing job {}",
+                    ltx_wait.as_secs(),
+                    jid
+                );
+                tokio::time::sleep(ltx_wait).await;
+            }
+
+            // Atomic pre-dispatch guard: if a clip was accepted (on a fast
+            // RECONNECT) since the defer check — including mid-sleep — its
+            // lifecycle owns completion; otherwise set the completing
+            // latch so the accept path rejects new clips for the tx
+            // duration. No-op effect on LLM-only sessions (nothing
+            // consults the latch there).
+            if !ltx_tracker.mark_completing_if_idle(jid).await {
+                info!(
+                    "[WS-BG] ⏸ New LTX clip in flight for job {} — completion ownership \
+                     moved to its lifecycle",
+                    jid
+                );
+                return;
+            }
+
+            // Stringify errors: complete_session_job's Box<dyn Error> is
+            // not Send across the retry-sleep await.
+            match checkpoint_manager
+                .complete_session_job_because(
+                    jid,
+                    crate::api::session_settled::reason::LAST_CONNECTION_CLOSED,
+                )
+                .await
+                .map_err(|e| e.to_string())
+            {
+                Ok(()) => {
+                    info!(
+                        "[WS-BG] 💰 Settlement completed successfully for job_id: {}",
+                        jid
+                    );
+                }
+                Err(e) => {
+                    error!("[WS-BG] ❌ Failed to complete session job {}: {}", jid, e);
+                    // Belt-and-braces for the LTX path (cm may itself retry
+                    // internally): wait one window and retry ONCE.
+                    warn!(
+                        "[WS-BG] Retrying completion for job {} once after {}s",
+                        jid, window_secs
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(window_secs)).await;
+                    // Atomically re-latch for the retry; false = a newer
+                    // clip owns completion now.
+                    if !ltx_tracker.mark_completing_if_idle(jid).await {
+                        info!(
+                            "[WS-BG] ⏸ New LTX clip in flight for job {} — abandoning the \
+                             completion retry to its lifecycle",
+                            jid
+                        );
+                        return;
+                    }
+                    if let Err(e2) = checkpoint_manager
+                        .complete_session_job_because(
+                            jid,
+                            crate::api::session_settled::reason::LAST_CONNECTION_CLOSED,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())
+                    {
+                        error!("[WS-BG] ❌ Completion retry failed for job {}: {}", jid, e2);
+                    }
+                }
+            }
+        });
+    } else {
+        drop(cm);
+        warn!("⚠️ No checkpoint manager available for settlement");
+        warn!("   This means the node is running without blockchain integration");
+        warn!("   Check if RPC_URL and HOST_PRIVATE_KEY are configured");
+    }
+}
+
 async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
     use futures::{SinkExt, StreamExt};
     use serde_json::json;
 
     // Split ws_sender into sender + receiver for concurrent access (stream_cancel support)
-    let (mut ws_sender, mut ws_receiver) = socket.split();
+    let (mut ws_sender, ws_receiver) = socket.split();
+    // RG1 (plan D5): every frame this connection receives passes this one
+    // adaptor, whichever loop reads the socket, so a goodbye (`session_end`, or
+    // a close with code 1000 or no code) is seen even where a loop drops it.
+    let mut ws_receiver = crate::api::reload_grace::LeavingReceiver::new(ws_receiver);
     // SCI-C D16: one liveness clock for this connection, shared by the outer
     // read loop and every nested loop that reads the same socket.
     let mut liveness = crate::api::websocket::liveness::Liveness::from_env();
@@ -5767,8 +5954,9 @@ async fn handle_websocket(socket: WebSocket, server: Arc<ApiServer>) {
                 // Parse WebSocket message
                 if let Ok(json_msg) = serde_json::from_str::<serde_json::Value>(&text) {
                     // SCI-C D19(e): any plaintext frame is work (encrypted frames are
-                    // judged after decryption, where a fetch is told apart).
-                    if json_msg["type"] != "encrypted_message" {
+                    // judged after decryption, where a fetch is told apart). RG1
+                    // (plan D5): a goodbye is not work.
+                    if json_msg["type"] != "encrypted_message" && json_msg["type"] != "session_end" {
                         did_work = true;
                         if fetch_only {
                             fetch_only = false;
@@ -5955,6 +6143,7 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                         init_signer = None;
                         did_work = false;
                         fetch_only = false;
+                        ws_receiver.clear_leaving();
                         chain_id = attempted_chain_id;
                         session_id =
                             crate::api::session_scope::label_for_init(attempted_sid.as_deref(), job_id);
@@ -6360,6 +6549,7 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                         Some(client_address.to_ascii_lowercase());
                                                     did_work = false;
                                                     fetch_only = false;
+                                                    ws_receiver.clear_leaving();
                                                     // SI1 (SI-D1, D2): the label, the chain and the scope, in
                                                     // the same one write. The key is the signed job and the
                                                     // recovered signer; a job that does not parse gets a key
@@ -6643,6 +6833,15 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                                 announced,
                                                                 deposit_tokens_left_for(&server, Some(jid)).await,
                                                             ),
+                                                        );
+                                                    }
+                                                    // RG1 (plan D6): `settled: true` when the host has
+                                                    // settled the session or decided to; absent otherwise.
+                                                    if let Some(jid) = job_id {
+                                                        crate::api::reload_grace::apply_settled(
+                                                            &mut response,
+                                                            server.settled_sessions().reason_for(jid).is_some(),
+                                                            server.job_work().is_closing(jid),
                                                         );
                                                     }
 
@@ -7126,6 +7325,16 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                                         .await;
                                                                         continue;
                                                                     }
+                                                                    // RG1 (plan D1): what this frame says about
+                                                                    // its own job: a chat, other work, nothing.
+                                                                    server.job_work().note_frame(
+                                                                        jid,
+                                                                        crate::api::job_work::frame_mark(
+                                                                            frame_action,
+                                                                            decrypted_json.get("type").and_then(|v| v.as_str()),
+                                                                            _turn_in_flight.is_some(),
+                                                                        ),
+                                                                    );
                                                                 }
                                                                 if let Some(j) = job_id {
                                                                     if frame_action
@@ -9973,114 +10182,51 @@ receiver.settle().await;
             return;
         }
 
-        // Get checkpoint manager and complete the session job
-        let cm = server.checkpoint_manager.read().await;
-        info!("   Checkpoint manager available: {}", cm.is_some());
-
-        if let Some(checkpoint_manager) = cm.clone() {
-            info!(
-                "✅ Spawning complete_session_job in background for job_id: {}",
-                jid
-            );
-            drop(cm); // Release lock before spawning
-
-            // LTX: a proof landed shortly before this disconnect ⇒ the host
-            // caller reverts "Dispute wait" until window (+ buffer) elapses
-            // since that proof. Snapshot the remaining wait now; the spawned
-            // task sleeps it out first. Zero for LLM-only sessions (the LLM
-            // wait machinery lives inside complete_session_job).
-            let window_secs = checkpoint_manager.dispute_window_secs()
-                + crate::contracts::checkpoint_manager::DISPUTE_WINDOW_BUFFER_SECS;
-            let ltx_wait = server
-                .ltx_tracker()
-                .proof_wait_remaining(jid, window_secs)
-                .await;
-
-            // ASYNC: Spawn session completion in background to avoid blocking
-            let ltx_tracker = server.ltx_tracker.clone();
-            tokio::spawn(async move {
-                info!(
-                    "[WS-BG] 🚀 Starting background session completion for job_id: {}",
-                    jid
-                );
-                if !ltx_wait.is_zero() {
+        // RG1 (plan D1, D2): a card chat whose last connection closed without
+        // leaving on purpose is held for the close grace, so that its page can
+        // join it again. Every other close completes now, as before.
+        let leaving = ws_receiver.signs();
+        if crate::api::reload_grace::close_may_be_held(vault_client.is_some(), leaving.on_purpose()) {
+            match server.job_work().hold_after_last_close(jid) {
+                crate::api::job_work::CloseHold::Held => {
                     info!(
-                        "[WS-BG] ⏳ LTX dispute window: waiting {}s before completing job {}",
-                        ltx_wait.as_secs(),
-                        jid
-                    );
-                    tokio::time::sleep(ltx_wait).await;
-                }
-
-                // Atomic pre-dispatch guard: if a clip was accepted (on a fast
-                // RECONNECT) since the defer check — including mid-sleep — its
-                // lifecycle owns completion; otherwise set the completing
-                // latch so the accept path rejects new clips for the tx
-                // duration. No-op effect on LLM-only sessions (nothing
-                // consults the latch there).
-                if !ltx_tracker.mark_completing_if_idle(jid).await {
-                    info!(
-                        "[WS-BG] ⏸ New LTX clip in flight for job {} — completion ownership \
-                         moved to its lifecycle",
-                        jid
+                        "[RG1] job {}: card chat's last connection closed ({}); held {}s for its page to join again",
+                        jid,
+                        leaving.reason(),
+                        server.job_work().close_grace_secs()
                     );
                     return;
                 }
-
-                // Stringify errors: complete_session_job's Box<dyn Error> is
-                // not Send across the retry-sleep await.
-                match checkpoint_manager
-                    .complete_session_job_because(
+                crate::api::job_work::CloseHold::Taken => {
+                    info!(
+                        "[RG1] job {}: closed ({}); a connection or work holds the job now, completion left to it",
                         jid,
-                        crate::api::session_settled::reason::LAST_CONNECTION_CLOSED,
-                    )
-                    .await
-                    .map_err(|e| e.to_string())
-                {
-                    Ok(()) => {
-                        info!(
-                            "[WS-BG] 💰 Settlement completed successfully for job_id: {}",
-                            jid
-                        );
-                    }
-                    Err(e) => {
-                        error!("[WS-BG] ❌ Failed to complete session job {}: {}", jid, e);
-                        // Belt-and-braces for the LTX path (cm may itself retry
-                        // internally): wait one window and retry ONCE.
-                        warn!(
-                            "[WS-BG] Retrying completion for job {} once after {}s",
-                            jid, window_secs
-                        );
-                        tokio::time::sleep(std::time::Duration::from_secs(window_secs)).await;
-                        // Atomically re-latch for the retry; false = a newer
-                        // clip owns completion now.
-                        if !ltx_tracker.mark_completing_if_idle(jid).await {
-                            info!(
-                                "[WS-BG] ⏸ New LTX clip in flight for job {} — abandoning the \
-                                 completion retry to its lifecycle",
-                                jid
-                            );
-                            return;
-                        }
-                        if let Err(e2) = checkpoint_manager
-                            .complete_session_job_because(
-                                jid,
-                                crate::api::session_settled::reason::LAST_CONNECTION_CLOSED,
-                            )
-                            .await
-                            .map_err(|e| e.to_string())
-                        {
-                            error!("[WS-BG] ❌ Completion retry failed for job {}: {}", jid, e2);
-                        }
-                    }
+                        leaving.reason()
+                    );
+                    return;
                 }
-            });
+                crate::api::job_work::CloseHold::No(why) => {
+                    info!(
+                        "[RG1] job {}: closed ({}); not held ({:?}), settling now",
+                        jid,
+                        leaving.reason(),
+                        why
+                    );
+                }
+            }
         } else {
-            drop(cm);
-            warn!("⚠️ No checkpoint manager available for settlement");
-            warn!("   This means the node is running without blockchain integration");
-            warn!("   Check if RPC_URL and HOST_PRIVATE_KEY are configured");
+            info!(
+                "[RG1] job {}: closed ({}); {}, settling now",
+                jid,
+                leaving.reason(),
+                if vault_client.is_some() {
+                    "a card session left on purpose"
+                } else {
+                    "not a card session"
+                }
+            );
         }
+        complete_after_last_close(&server.checkpoint_manager, &server.ltx_tracker, jid).await;
     } else {
         info!("ℹ️ WebSocket closed without job_id - no settlement needed");
         info!("   Session might not have been properly initialized");
