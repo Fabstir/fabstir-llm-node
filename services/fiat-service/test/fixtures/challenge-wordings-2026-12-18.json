@@ -1,0 +1,116 @@
+{
+  "input": {
+    "address": "0xabcdef0123456789abcdef0123456789abcdef01",
+    "nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "expiresAt": 1797595200000
+  },
+  "rendering": {
+    "message": "Platformless AI — authorise card-paid rendering\naddress: 0xabcdef0123456789abcdef0123456789abcdef01\nnonce: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nexpires: 2026-12-18T12:00:00.000Z",
+    "typedData": {
+      "domain": {
+        "name": "Platformless AI",
+        "version": "1",
+        "chainId": 84532
+      },
+      "types": {
+        "Ownership": [
+          {
+            "name": "intent",
+            "type": "string"
+          },
+          {
+            "name": "wallet",
+            "type": "address"
+          },
+          {
+            "name": "nonce",
+            "type": "string"
+          },
+          {
+            "name": "expires",
+            "type": "string"
+          }
+        ]
+      },
+      "primaryType": "Ownership",
+      "message": {
+        "intent": "authorise card-paid rendering",
+        "wallet": "0xabcdef0123456789abcdef0123456789abcdef01",
+        "nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "expires": "2026-12-18T12:00:00.000Z"
+      }
+    }
+  },
+  "compute": {
+    "message": "Platformless AI — authorise card-paid compute\naddress: 0xabcdef0123456789abcdef0123456789abcdef01\nnonce: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nexpires: 2026-12-18T12:00:00.000Z",
+    "typedData": {
+      "domain": {
+        "name": "Platformless AI",
+        "version": "1",
+        "chainId": 84532
+      },
+      "types": {
+        "Ownership": [
+          {
+            "name": "intent",
+            "type": "string"
+          },
+          {
+            "name": "wallet",
+            "type": "address"
+          },
+          {
+            "name": "nonce",
+            "type": "string"
+          },
+          {
+            "name": "expires",
+            "type": "string"
+          }
+        ]
+      },
+      "primaryType": "Ownership",
+      "message": {
+        "intent": "authorise card-paid compute",
+        "wallet": "0xabcdef0123456789abcdef0123456789abcdef01",
+        "nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "expires": "2026-12-18T12:00:00.000Z"
+      }
+    }
+  },
+  "defaultMessage": "Platformless AI — authorise card-paid compute\naddress: 0xabcdef0123456789abcdef0123456789abcdef01\nnonce: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nexpires: 2026-12-18T12:00:00.000Z",
+  "defaultTypedData": {
+    "domain": {
+      "name": "Platformless AI",
+      "version": "1",
+      "chainId": 84532
+    },
+    "types": {
+      "Ownership": [
+        {
+          "name": "intent",
+          "type": "string"
+        },
+        {
+          "name": "wallet",
+          "type": "address"
+        },
+        {
+          "name": "nonce",
+          "type": "string"
+        },
+        {
+          "name": "expires",
+          "type": "string"
+        }
+      ]
+    },
+    "primaryType": "Ownership",
+    "message": {
+      "intent": "authorise card-paid compute",
+      "wallet": "0xabcdef0123456789abcdef0123456789abcdef01",
+      "nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expires": "2026-12-18T12:00:00.000Z"
+    }
+  }
+}

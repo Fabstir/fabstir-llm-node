@@ -1,0 +1,48 @@
+{
+  "input": {
+    "address": "0xabcdef0123456789abcdef0123456789abcdef01",
+    "nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "expiresAt": 1797595200000,
+    "code": "BCDF-GHJK"
+  },
+  "message": "Platformless AI — authorise a computer to spend card credits\naddress: 0xabcdef0123456789abcdef0123456789abcdef01\nnonce: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nexpires: 2026-12-18T12:00:00.000Z\ncode: BCDF-GHJK",
+  "typedData": {
+    "domain": {
+      "name": "Platformless AI",
+      "version": "1",
+      "chainId": 84532
+    },
+    "types": {
+      "Connect": [
+        {
+          "name": "intent",
+          "type": "string"
+        },
+        {
+          "name": "wallet",
+          "type": "address"
+        },
+        {
+          "name": "code",
+          "type": "string"
+        },
+        {
+          "name": "nonce",
+          "type": "string"
+        },
+        {
+          "name": "expires",
+          "type": "string"
+        }
+      ]
+    },
+    "primaryType": "Connect",
+    "message": {
+      "intent": "authorise a computer to spend card credits",
+      "wallet": "0xabcdef0123456789abcdef0123456789abcdef01",
+      "code": "BCDF-GHJK",
+      "nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "expires": "2026-12-18T12:00:00.000Z"
+    }
+  }
+}

@@ -9,6 +9,7 @@
 // old lookup by `?address=` ({ availableMicro } only) for a client that has
 // not moved to the credential yet; leave it unset in production.
 import { getFiatDeps } from '../../../../src/lib/fiat-session-service';
+import { admitBearer } from '../../../../src/lib/agent-notes';
 import { fiatUserId } from '../../../../src/lib/fiat-identity';
 import { refundWindowDays } from '../../../../src/lib/fiat-cashout-service';
 
@@ -47,10 +48,20 @@ export async function GET(req: Request): Promise<Response> {
     console.error(`[fiat/balance] backend unavailable: ${e instanceof Error ? e.message : String(e)}`);
     return Response.json({ error: 'service_unavailable' }, { status: 503 });
   }
-  const userId = deps.credentials.authenticate(header.slice('Bearer '.length));
-  if (!userId) return Response.json({ error: 'unauthorised' }, { status: 401 });
+  // CK1 D3: admits a coding kit's `agent` key too (503 while paused).
+  const admitted = await admitBearer(deps, header.slice('Bearer '.length));
+  if (!admitted.ok) return Response.json({ error: admitted.error }, { status: admitted.status });
+  const userId = admitted.who.userId;
 
   const balance = deps.ledger.availableMicro(userId);
+  if (admitted.who.purpose === 'agent') {
+    // CK1 D3: a coding kit's key reads the balance only; the refundable figure
+    // and the dispute flag come from the account's purchases.
+    return Response.json({
+      availableMicro: (balance > 0n ? balance : 0n).toString(),
+      owedMicro: (balance < 0n ? -balance : 0n).toString(),
+    });
+  }
   return Response.json({
     // Never negative on the wire: a balance below zero is 0 to spend, and the
     // debt is its own figure.

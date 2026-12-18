@@ -139,6 +139,9 @@ export async function POST(req: Request): Promise<Response> {
         // D20: the vault outbox is stuck (or the boot nonce wait is running).
         // The helper waits (FIAT_UNAVAILABLE); no money moves meanwhile.
         return Response.json({ error: 'vault_stuck' }, { status: 503, headers: { 'retry-after': '60' } });
+      case 'agent_keys_paused':
+        // CK1 D6: card coding is off or paused; the kit says so and waits.
+        return Response.json({ error: 'agent_keys_paused' }, { status: 503 });
     }
   } catch (e) {
     // A create that succeeded but could not be recorded lands here — loud, not silent.

@@ -16,6 +16,7 @@
 // A job asked about less than a minute ago gets the answer given then, with no
 // new call. Callable from a browser: listed in middleware.ts.
 import { getFiatDeps } from '../../../../../src/lib/fiat-session-service';
+import { admitBearer } from '../../../../../src/lib/agent-notes';
 
 const JOB_ID_RE = /^\d{1,78}$/;
 
@@ -41,8 +42,11 @@ export async function POST(req: Request): Promise<Response> {
     console.error(`[fiat/session/end] backend unavailable: ${e instanceof Error ? e.message : String(e)}`);
     return Response.json({ error: 'service_unavailable' }, { status: 503 });
   }
-  const userId = deps.credentials.authenticate(header.slice('Bearer '.length));
-  if (!userId) return Response.json({ error: 'unauthorised' }, { status: 401 });
+  // CK1 D3: admits a coding kit's `agent` key too (503 while paused); the
+  // hold must still be the caller's own (session-end.ts).
+  const admitted = await admitBearer(deps, header.slice('Bearer '.length));
+  if (!admitted.ok) return Response.json({ error: admitted.error }, { status: admitted.status });
+  const userId = admitted.who.userId;
   if (!deps.sessionEnd) return Response.json({ error: 'service_unavailable' }, { status: 503 });
 
   const answer = await deps.sessionEnd.request(userId, BigInt(jobId));

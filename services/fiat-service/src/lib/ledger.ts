@@ -1051,6 +1051,18 @@ export class CreditsLedger {
     return hold ? this.snapshot(hold) : undefined;
   }
 
+  /** CK1 (plan 2b point 4): what this user's live holds (held or bound, not
+   *  yet settled or released) keep from their balance, for headroom's
+   *  `heldMicro`. A read; it scans the holds as the other per-user reads do. */
+  heldMicro(userId: string): bigint {
+    const who = userId.toLowerCase();
+    let total = 0n;
+    for (const hold of this.holds.values()) {
+      if ((hold.state === 'held' || hold.state === 'bound') && hold.userId.toLowerCase() === who) total += hold.amountMicro;
+    }
+    return total;
+  }
+
   allHolds(): HoldSnapshot[] {
     return [...this.holds.values()].map((h) => this.snapshot(h));
   }

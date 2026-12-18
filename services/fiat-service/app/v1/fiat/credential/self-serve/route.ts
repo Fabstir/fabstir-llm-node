@@ -66,8 +66,10 @@ export async function POST(req: Request): Promise<Response> {
   }
 
   // Decision 9: consume the nonce on ANY attempt that reaches verification.
-  const challenge = getChallengeStore().consume(nonce);
-  if (!challenge) {
+  // CK1 D9: a `connect` challenge is for the connect screen only; here it is
+  // unknown (and is not consumed), so it can never mint a credential.
+  const challenge = getChallengeStore().consume(nonce, (c) => c.intent !== 'connect');
+  if (!challenge || challenge.intent === 'connect') {
     return Response.json({ error: 'challenge unknown, expired, or already used' }, { status: 401 });
   }
 

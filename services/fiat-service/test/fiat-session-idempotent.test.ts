@@ -26,7 +26,10 @@ async function makeDeps(opts: { failCreate?: boolean } = {}) {
   let nextJobId = 990n;
   const deps: FiatSessionDeps = {
     ledger,
-    credentials: { authenticate: (c: string) => (c === 'good' ? USER : null) } as FiatSessionDeps['credentials'],
+    credentials: {
+      authenticate: (c: string) => (c === 'good' ? USER : null),
+      identify: (c: string) => (c === 'good' ? { userId: USER, purpose: 'helper', tokenHash: 'h' } : null),
+    } as unknown as FiatSessionDeps['credentials'],
     gatekeeper: makeGatekeeper({
       allowedHosts: [HOST],
       maxDepositPerSessionMicro: 2_000_000n,
@@ -141,7 +144,10 @@ describe('idempotent session opens (the reload and duplicate-tab cases)', () => 
     await openFiatSession(deps, REQUEST);
     const otherUser = {
       ...deps,
-      credentials: { authenticate: () => '0xdifferentuser' } as unknown as FiatSessionDeps['credentials'],
+      credentials: {
+        authenticate: () => '0xdifferentuser',
+        identify: () => ({ userId: '0xdifferentuser', purpose: 'helper', tokenHash: 'h' }),
+      } as unknown as FiatSessionDeps['credentials'],
     };
     const theirs = await openFiatSession(otherUser, REQUEST);
     expect(theirs.status).toBe('refused'); // their own (empty) balance, not a replay

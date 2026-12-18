@@ -46,6 +46,19 @@ export type ChallengeIntentName = keyof typeof CHALLENGE_INTENTS;
  *  it only when nothing asks for it. */
 export const DEFAULT_INTENT: ChallengeIntentName = 'compute';
 
+/** CK1 D9 — the wording of ONE screen, the page's "Connect a computer": a
+ *  signature given to pay for a chat can never connect a computer, and the
+ *  reverse. NOT in CHALLENGE_INTENTS: its message and typed form are its own
+ *  (a fifth line and a `code` field), so the two pinned wordings above and the
+ *  `Ownership` form stay byte for byte (a fixture test pins them). A connect
+ *  challenge is asked for with the code and carries it; it has its own slot per
+ *  (account, code); `self-serve` refuses it and `connect/approve` takes nothing
+ *  else. */
+export const CONNECT_WORDING = 'authorise a computer to spend card credits';
+
+/** Every wording a challenge can carry. */
+export type ChallengeIntent = ChallengeIntentName | 'connect';
+
 /** Narrow an untrusted query value to a known intent name, or null. */
 export function parseIntentName(raw: unknown): ChallengeIntentName | null {
   if (raw === undefined || raw === null || raw === '') return DEFAULT_INTENT;
@@ -54,25 +67,43 @@ export function parseIntentName(raw: unknown): ChallengeIntentName | null {
 
 const DEFAULT_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
-export interface Challenge {
+interface ChallengeBase {
   nonce: string;
   /** Lowercased fc1UserId — the SERVER's record of who the challenge is for. */
   address: string;
   message: string;
   expiresAt: number; // epoch ms
+}
+
+/** A challenge under one of the two pinned wordings (what `issue` returns). */
+export interface OwnershipChallenge extends ChallengeBase {
   /** Which wording this challenge was issued with, so verification rebuilds the
    *  EXACT payload that was signed rather than today's default. */
   intent: ChallengeIntentName;
+  code?: undefined;
 }
 
+/** CK1: a `connect` challenge, carrying its code `XXXX-XXXX` (the server's
+ *  pairing of the signature with one connection). */
+export interface ConnectChallenge extends ChallengeBase {
+  intent: 'connect';
+  code: string;
+}
+
+export type Challenge = OwnershipChallenge | ConnectChallenge;
+
 /** The human-legible string shown in the passkey prompt (personal_sign form).
- *  Binds the fixed intent, the lowercased address, the nonce, and the expiry. */
+ *  Binds the fixed intent, the lowercased address, the nonce, and the expiry.
+ *  A `connect` challenge (CK1) has its own form: the same four lines with its
+ *  wording, and a fifth, `code: XXXX-XXXX`. */
 export function buildChallengeMessage(c: {
   address: string;
   nonce: string;
   expiresAt: number;
-  intent?: ChallengeIntentName;
+  intent?: ChallengeIntent;
+  code?: string;
 }): string {
+  if (c.intent === 'connect') return buildConnectMessage({ ...c, code: c.code ?? '' });
   const prefix = `Platformless AI — ${CHALLENGE_INTENTS[c.intent ?? DEFAULT_INTENT]}`;
   return `${prefix}\naddress: ${c.address}\nnonce: ${c.nonce}\nexpires: ${new Date(c.expiresAt).toISOString()}`;
 }
@@ -85,6 +116,48 @@ const CHALLENGE_TYPES = {
     { name: 'expires', type: 'string' },
   ],
 } as const;
+
+/** CK1 D9: the `connect` message, its own shape (the existing builder above
+ *  is not touched for the two pinned wordings). */
+export function buildConnectMessage(c: { address: string; nonce: string; expiresAt: number; code: string }): string {
+  return (
+    `Platformless AI — ${CONNECT_WORDING}\naddress: ${c.address}\nnonce: ${c.nonce}\n` +
+    `expires: ${new Date(c.expiresAt).toISOString()}\ncode: ${c.code}`
+  );
+}
+
+/** CK1 D9: the `connect` typed form, a NEW type `Connect` (the `Ownership`
+ *  fields and `code`); `Ownership` itself does not change by a byte. */
+const CONNECT_TYPES = {
+  Connect: [
+    { name: 'intent', type: 'string' },
+    { name: 'wallet', type: 'address' },
+    { name: 'code', type: 'string' },
+    { name: 'nonce', type: 'string' },
+    { name: 'expires', type: 'string' },
+  ],
+} as const;
+
+export function buildConnectTypedData(c: { address: string; nonce: string; expiresAt: number; code: string }) {
+  return {
+    domain: { name: 'Platformless AI', version: '1', chainId: BASE_SEPOLIA_CHAIN_ID },
+    types: CONNECT_TYPES,
+    primaryType: 'Connect',
+    message: {
+      intent: CONNECT_WORDING,
+      wallet: c.address,
+      code: c.code,
+      nonce: c.nonce,
+      expires: new Date(c.expiresAt).toISOString(),
+    },
+  } as const;
+}
+
+/** The typed form a challenge was issued under: `Ownership` for the two pinned
+ *  wordings, `Connect` for a connect challenge. */
+export function challengeTypedDataFor(c: Challenge) {
+  return c.intent === 'connect' ? buildConnectTypedData(c) : buildChallengeTypedData(c);
+}
 
 /** The EIP-712 equivalent of the string message (same fields), for providers
  *  that expose eth_signTypedData_v4 rather than personal_sign. */
@@ -127,6 +200,10 @@ export class ChallengeStore {
   // handed a live challenge carrying the old one (it would refuse to sign it).
   // Per-intent slots keep the anti-eviction property intact within each wording,
   // and the intent list is fixed and tiny, so this cannot be grown by a caller.
+  // CK1 D9: a `connect` challenge has a slot per code, `${address}|connect|${code}`,
+  // so two computers connected within five minutes each get their own, and a
+  // stranger who knows the address cannot fill the slot of a code they do not
+  // know. The store's global cap still bounds the whole.
   private byAddress = new Map<string, string>(); // `${address}|${intent}` -> nonce
 
   constructor(
@@ -138,17 +215,17 @@ export class ChallengeStore {
   private dropExpired(): void {
     const t = this.now();
     for (const [nonce, c] of this.byNonce) {
-      if (c.expiresAt <= t) this.drop(nonce, c.address, c.intent);
+      if (c.expiresAt <= t) this.drop(nonce, c);
     }
   }
 
-  private static slot(address: string, intent: ChallengeIntentName): string {
-    return `${address}|${intent}`;
+  private static slot(address: string, intent: ChallengeIntent, code?: string): string {
+    return intent === 'connect' ? `${address}|connect|${code ?? ''}` : `${address}|${intent}`;
   }
 
-  private drop(nonce: string, address: string, intent: ChallengeIntentName): void {
+  private drop(nonce: string, c: { address: string; intent: ChallengeIntent; code?: string }): void {
     this.byNonce.delete(nonce);
-    const slot = ChallengeStore.slot(address, intent);
+    const slot = ChallengeStore.slot(c.address, c.intent, c.code);
     if (this.byAddress.get(slot) === nonce) this.byAddress.delete(slot);
   }
 
@@ -160,10 +237,21 @@ export class ChallengeStore {
    *  in-flight nonce so their mint 401s). A nonce is single-use — consumed on
    *  mint — so returning the same live one repeatedly is safe. Throws
    *  ChallengeStoreFullError past the global cap, or on a malformed address. */
-  issue(address: string, intent: ChallengeIntentName = DEFAULT_INTENT): Challenge {
+  issue(address: string, intent: ChallengeIntentName = DEFAULT_INTENT): OwnershipChallenge {
+    return this.issueIn(address, intent) as OwnershipChallenge;
+  }
+
+  /** CK1 D9: a `connect` challenge for `code` (`XXXX-XXXX`), in its own slot per
+   *  (account, code). Issued for ANY well-formed code: whether the code is
+   *  pending is learnt only at approve, so this cannot test codes. */
+  issueConnect(address: string, code: string): ConnectChallenge {
+    return this.issueIn(address, 'connect', code) as ConnectChallenge;
+  }
+
+  private issueIn(address: string, intent: ChallengeIntent, code?: string): Challenge {
     const addr = fiatUserId(address); // normalise + validate (throws on malformed)
     this.dropExpired();
-    const existingNonce = this.byAddress.get(ChallengeStore.slot(addr, intent));
+    const existingNonce = this.byAddress.get(ChallengeStore.slot(addr, intent, code));
     if (existingNonce) {
       const existing = this.byNonce.get(existingNonce);
       if (existing) return existing; // live (dropExpired cleared any expired) — idempotent
@@ -172,23 +260,29 @@ export class ChallengeStore {
 
     const nonce = randomBytes(24).toString('hex');
     const expiresAt = this.now() + this.ttlMs;
-    const message = buildChallengeMessage({ address: addr, nonce, expiresAt, intent });
-    const challenge: Challenge = { nonce, address: addr, message, expiresAt, intent };
+    const message = buildChallengeMessage({ address: addr, nonce, expiresAt, intent, ...(code ? { code } : {}) });
+    const challenge = { nonce, address: addr, message, expiresAt, intent, ...(code ? { code } : {}) } as Challenge;
     this.byNonce.set(nonce, challenge);
-    this.byAddress.set(ChallengeStore.slot(addr, intent), nonce);
+    this.byAddress.set(ChallengeStore.slot(addr, intent, code), nonce);
     return challenge;
   }
 
   /** Consume the nonce on ANY attempt (Decision 9): look it up, delete it, and
    *  return the stored challenge — or null if unknown/expired/already used. A
    *  failed verify still burns the nonce because consumption happens HERE, before
-   *  verification. */
-  consume(nonce: unknown): Challenge | null {
+   *  verification.
+   *
+   *  CK1 D9: `accept`, when given, says which challenges this caller may use; a
+   *  challenge it does not accept is answered as unknown and is NOT consumed (so
+   *  `self-serve` cannot burn a connect challenge, nor `approve` another
+   *  account's or another code's). */
+  consume(nonce: unknown, accept?: (c: Challenge) => boolean): Challenge | null {
     this.dropExpired();
     if (typeof nonce !== 'string' || nonce.length === 0) return null;
     const challenge = this.byNonce.get(nonce);
     if (!challenge) return null;
-    this.drop(nonce, challenge.address, challenge.intent);
+    if (accept && !accept(challenge)) return null;
+    this.drop(nonce, challenge);
     if (challenge.expiresAt <= this.now()) return null;
     return challenge;
   }

@@ -94,3 +94,62 @@ export function takeCheckoutStart(userId: string, ip?: string, nowMs: number = D
 export function resetCheckoutRateLimitForTest(): void {
   g.__fiatCheckoutStarts = new Map();
 }
+
+// ---------------------------------------------------------------------------
+// CK1 (plan IMPLEMENTATION-CODING-KIT-CARD-CREDITS 6.1 "Bounds") — a ration per
+// client address with its OWN budget (never checkout's): `takeIpSlot(namespace,
+// ip, max, windowMs)`. An IPv6 address counts by its /64 (one host gets a whole
+// /64, so counting full addresses would give it billions of budgets). No
+// address, as behind loopback, means no ration, as for checkout.
+
+/** The key an address is rationed under: IPv4 as is, an IPv4-mapped IPv6 as its
+ *  IPv4, any other IPv6 as its /64 prefix. */
+export function ipKey(ip: string): string {
+  let a = ip.trim().toLowerCase();
+  const zone = a.indexOf('%');
+  if (zone >= 0) a = a.slice(0, zone);
+  if (!a.includes(':')) return a;
+  // An IPv4 address written in IPv6 form (`::ffff:1.2.3.4`) is that IPv4.
+  const v4 = /:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(a);
+  if (v4) return v4[1]!;
+  const [head, tail] = a.split('::') as [string, string | undefined];
+  const headParts = head ? head.split(':') : [];
+  const tailParts = tail !== undefined && tail !== '' ? tail.split(':') : [];
+  const fill = tail !== undefined ? 8 - headParts.length - tailParts.length : 0;
+  const groups = [...headParts, ...Array<string>(Math.max(0, fill)).fill('0'), ...tailParts];
+  if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return a;
+  return `${groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(':')}::/64`;
+}
+
+const gIp = globalThis as typeof globalThis & { __fiatIpSlots?: Map<string, number[]> };
+
+export type IpSlot = { ok: true } | { ok: false; retryAfterS: number };
+
+/** Take one slot of `namespace` for `ip` (its /64 for IPv6): at most `max` in
+ *  any `windowMs`. No address = no ration. */
+export function takeIpSlot(
+  namespace: string,
+  ip: string | undefined,
+  max: number,
+  windowMs: number,
+  nowMs: number = Date.now()
+): IpSlot {
+  if (!ip) return { ok: true };
+  gIp.__fiatIpSlots ??= new Map();
+  const all = gIp.__fiatIpSlots;
+  const key = `${namespace}:${ipKey(ip)}`;
+  const recent = (all.get(key) ?? []).filter((at) => nowMs - at < windowMs);
+  all.set(key, recent);
+  if (recent.length >= max) {
+    return { ok: false, retryAfterS: Math.max(1, Math.ceil((recent[0]! + windowMs - nowMs) / 1000)) };
+  }
+  recent.push(nowMs);
+  if (all.size > 20_000) {
+    for (const [k, times] of all) if (times.every((at) => nowMs - at >= windowMs)) all.delete(k);
+  }
+  return { ok: true };
+}
+
+export function resetIpSlotsForTest(): void {
+  gIp.__fiatIpSlots = new Map();
+}

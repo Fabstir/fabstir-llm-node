@@ -11,6 +11,7 @@
 // window's holds spent (a live hold in full, at least 0.5 USDC a hold). A page
 // calls this from the browser (CL1 B5: listed in middleware.ts).
 import { getFiatDeps } from '../../../../src/lib/fiat-session-service';
+import { admitBearer } from '../../../../src/lib/agent-notes';
 import { fiatPayerId } from '../../../../src/lib/fiat-identity';
 import { capsFor, SESSION_KINDS, type SessionKind } from '../../../../src/lib/gatekeeper';
 
@@ -33,8 +34,10 @@ export async function GET(req: Request): Promise<Response> {
     console.error(`[fiat/headroom] backend unavailable: ${e instanceof Error ? e.message : String(e)}`);
     return Response.json({ error: 'service_unavailable' }, { status: 503 });
   }
-  const userId = deps.credentials.authenticate(header.slice('Bearer '.length));
-  if (!userId) return Response.json({ error: 'unauthorised' }, { status: 401 });
+  // CK1 D3: admits a coding kit's `agent` key too (503 while paused).
+  const admitted = await admitBearer(deps, header.slice('Bearer '.length));
+  if (!admitted.ok) return Response.json({ error: admitted.error }, { status: admitted.status });
+  const userId = admitted.who.userId;
   if (!deps.config) return Response.json({ error: 'fiat backend has no gatekeeper config' }, { status: 503 });
 
   const view = deps.ledger.headroomView(userId, kind);
@@ -46,6 +49,10 @@ export async function GET(req: Request): Promise<Response> {
     // were spent) reads as nothing to spend; never a negative on the wire.
     availableMicro: (view.availableMicro > 0n ? view.availableMicro : 0n).toString(),
     spentInWindowMicro: view.spentInWindowMicro.toString(),
+    // CK1 (plan 2b point 4): what the caller's live holds keep, so a client can
+    // tell "no credits" from "credits held by sessions still open". Added for
+    // every caller; no other field changes.
+    heldMicro: deps.ledger.heldMicro(userId).toString(),
     dailyCapMicro: caps.maxDailySpendMicro.toString(),
     sessionCapMicro: caps.maxDepositPerSessionMicro.toString(),
     opensPerMinute: deps.config.maxOpensPerMinute,

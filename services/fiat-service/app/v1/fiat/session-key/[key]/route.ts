@@ -7,6 +7,7 @@
 //   done(jobId)     — the key is bound to that session
 // plus the state of the hold opened under the key, when there is one.
 import { getFiatDeps } from '../../../../../src/lib/fiat-session-service';
+import { admitBearer } from '../../../../../src/lib/agent-notes';
 
 export async function GET(req: Request, ctx: { params: { key: string } }): Promise<Response> {
   const header = req.headers.get('authorization');
@@ -25,8 +26,11 @@ export async function GET(req: Request, ctx: { params: { key: string } }): Promi
   } catch (e) {
     return Response.json({ error: e instanceof Error ? e.message : 'fiat backend unavailable' }, { status: 503 });
   }
-  const userId = deps.credentials.authenticate(header.slice('Bearer '.length));
-  if (!userId) return Response.json({ error: 'unauthorised' }, { status: 401 });
+  // CK1 D3: admits a coding kit's `agent` key too (503 while paused); the
+  // search stays inside the caller's own keys.
+  const admitted = await admitBearer(deps, header.slice('Bearer '.length));
+  if (!admitted.ok) return Response.json({ error: admitted.error }, { status: admitted.status });
+  const userId = admitted.who.userId;
   if (!deps.idempotency) return Response.json({ error: 'idempotency keys are not enabled' }, { status: 501 });
 
   const record = await deps.idempotency.lookup(userId, key);

@@ -32,6 +32,18 @@ const BROWSER_ROUTES = new Set<string>([
   // session (both behind the bearer credential, the caller's own figures only).
   '/v1/fiat/headroom',
   '/v1/fiat/session/end',
+  // CK1 (plan 6.1): the page's "Connect a computer" screen and its list of
+  // connected computers (browser credential), and the public list of card
+  // hosts. NOT connect/start, connect/status or agents/self-remove (called by
+  // the coding kit, never a browser; they set no-store themselves), and not
+  // the operator's credential/revoke-account.
+  '/v1/fiat/connect/info',
+  '/v1/fiat/connect/lookup',
+  '/v1/fiat/connect/approve',
+  '/v1/fiat/connect/refuse',
+  '/v1/fiat/agents',
+  '/v1/fiat/agents/remove',
+  '/v1/fiat/hosts',
 ]);
 
 function isBrowserRoute(pathname: string): boolean {

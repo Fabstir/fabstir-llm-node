@@ -151,7 +151,11 @@ export type GateRefusal =
   | 'KIND_DISABLED'
   /** TX1 §3: decided by the ledger, not here — the user has an open
    *  chargeback, so no new session opens until it closes. */
-  | 'ACCOUNT_FROZEN';
+  | 'ACCOUNT_FROZEN'
+  /** CK1 D3: decided by the session service, not here — a coding kit's
+   *  `agent` key may open kind `chat` only. Refused right after
+   *  authentication: before the retry key, the attempts budget or any hold. */
+  | 'KEY_SCOPE';
 
 export type Gatekeeper = (view: LedgerView, request: OpenRequest) => GateDecision;
 

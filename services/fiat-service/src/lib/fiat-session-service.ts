@@ -6,6 +6,7 @@
 import { join } from 'node:path';
 import { sessionShapeFor } from './escrow';
 import { FiatCredentials } from './fiat-credentials';
+import { agentKeysOf, buildAgentKeys, describeAgentKeys, type AgentKeys } from './agent-notes';
 import { decideHostAccess } from './host-access';
 import {
   CREATE_APPEND_BY_MS,
@@ -68,7 +69,10 @@ export type FiatSessionOutcome =
    *  `held`, the key `pending`, and R5 resolves both from the outbox. */
   | { status: 'chain_pending'; message: string }
   /** D20: the vault outbox is stuck, or the boot nonce wait is running. */
-  | { status: 'vault_stuck' };
+  | { status: 'vault_stuck' }
+  /** CK1 D6: an `agent` key while card coding is off or paused (503, so the
+   *  kit says "paused", never "connect again"). */
+  | { status: 'agent_keys_paused' };
 
 /** The chain surface the service needs (structural subset of VaultChain). */
 export interface FiatChain {
@@ -125,6 +129,9 @@ export interface FiatSessionDeps {
    *  host and the memory-only marks: ONE instance on the shared backend, so
    *  the route's bundle and the listener's see one map. */
   sessionEnd?: SessionEnd;
+  /** CK1 — the coding kit's keys: the switch, the pause, the notes and the
+   *  90 days. Absent = off (every `agent` use answers agent_keys_paused). */
+  agentKeys?: AgentKeys;
 }
 
 /**
@@ -206,8 +213,21 @@ export async function openFiatSession(
   const now = deps.now ?? Date.now;
   // D20: the create's bounds run from ARRIVAL, so a lock wait counts.
   const arrival = now();
-  const userId = deps.credentials.authenticate(request.credential);
-  if (!userId) return { status: 'unauthorised' };
+  const who = deps.credentials.identify(request.credential);
+  if (!who) return { status: 'unauthorised' };
+  const userId = who.userId;
+  if (who.purpose === 'agent') {
+    // CK1 D3, D6 — a coding kit's key, immediately after authentication and
+    // before the retry key is looked at, the attempts budget is counted or any
+    // hold is made: off or paused is 503; a key the 90 days just ended is
+    // unknown; any kind but `chat` (absent included) is KEY_SCOPE.
+    const agentKeys = agentKeysOf(deps);
+    const verdict = await agentKeys.admit(who);
+    if (verdict === 'paused') return { status: 'agent_keys_paused' };
+    if (verdict === 'ended') return { status: 'unauthorised' };
+    if (request.kind !== 'chat') return { status: 'refused', reason: 'KEY_SCOPE' };
+    agentKeys.used(who.tokenHash);
+  }
 
   // FC2.8 — retry key. Checked AFTER authentication (an unauthenticated caller
   // learns nothing about anyone's keys) and BEFORE the hold, so a replay never
@@ -530,9 +550,17 @@ function buildBackend(): Promise<{ deps: FiatSessionDeps; service: FiatSessionSe
       ...(vaultHook.__fiatVaultForTest?.onAlarm ? { onAlarm: vaultHook.__fiatVaultForTest.onAlarm } : {}),
       ...(vaultHook.__fiatVaultForTest?.pollMs ? { pollMs: vaultHook.__fiatVaultForTest.pollMs } : {}),
     });
+    const credentials = await FiatCredentials.open(journals.credentials);
+    // CK1 — never throws: a bad setting reads as off, with one line.
+    const agentKeys = await buildAgentKeys(credentials, dataDir);
+    console.log(`[fiat] ${describeAgentKeys(agentKeys.settings)}`);
+    // D1: the 90 days once now and once a day (the sweep never throws).
+    void agentKeys.sweep();
+    setInterval(() => void agentKeys.sweep(), 86_400_000).unref?.();
     const deps: FiatSessionDeps = {
       ledger,
-      credentials: await FiatCredentials.open(journals.credentials),
+      credentials,
+      agentKeys,
       // Its alarms (a corrupt non-final line) go to the backend's one sink.
       idempotency: await IdempotencyStore.open(journals.idempotency, { onAlarm: (m) => outbox.alarm(m) }),
       gatekeeper: makeGatekeeper(config),
