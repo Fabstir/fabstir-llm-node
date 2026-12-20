@@ -610,8 +610,11 @@ fn format_messages_for_template(
         None
     };
 
-    // Format using template (with thinking mode control for GLM-4)
-    let mut formatted = template.format_messages_with_thinking(&messages, thinking);
+    // Format using template (with thinking mode control for GLM-4). TL1 (plan D5):
+    // the mode in force, the same one the injection above was given, so both
+    // halves of a GLM-4 prompt follow one rule (`glm4_thinking_on`).
+    let mut formatted =
+        template.format_messages_with_thinking(&messages, effective_mode.as_deref());
 
     // Post-process: replace "Reasoning: medium" with desired level in the
     // formatted output. This preserves the full default system prompt
@@ -732,16 +735,22 @@ fn inject_harmony_thinking(
 
 /// Inject /think prefix for GLM-4 template
 ///
-/// Maps: disabled → skip (natural non-thinking), all others → /think
-/// GLM-4 naturally defaults to non-thinking when no directive is present,
-/// so "Off" simply skips injection for concise output (~483 tokens).
+/// TL1 (plan D5): `/think` exactly when [`glm4_thinking_on`] says the prompt
+/// thinks (`enabled`, `low`, `medium`, `high`), the rule the formatter follows
+/// for the think block. Anything else (`disabled`, a host default that is not one
+/// of the five) skips it: GLM-4 does not think when no directive is present, so
+/// "Off" simply skips injection for concise output (~483 tokens).
+///
+/// [`glm4_thinking_on`]: crate::inference::chat_template::glm4_thinking_on
 fn inject_glm4_thinking(messages: &mut Vec<(String, String)>, thinking_mode: &str) {
-    if thinking_mode == "disabled" {
-        tracing::debug!("GLM-4: disabled mode — skipping injection (natural non-thinking)");
+    if !crate::inference::chat_template::glm4_thinking_on(Some(thinking_mode)) {
+        tracing::debug!(
+            "GLM-4: thinking off for this mode — skipping injection (natural non-thinking)"
+        );
         return;
     }
 
-    // All other modes inject /think
+    // The four modes that think inject /think
     if let Some(last_user) = messages.iter_mut().rev().find(|(role, _)| role == "user") {
         last_user.1 = format!("/think\n{}", last_user.1);
     }

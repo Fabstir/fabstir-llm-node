@@ -280,6 +280,7 @@ GET /v1/version
 | `capabilities.conversationSummary` | Boolean | v8.79.0+. `true` exactly when this host summarises (`SESSION_HISTORY_COMPACTION`), offers tool calling for its chat model, and that model's window is 8,192 tokens or more; then `features` also carries the marker `conversation-summary-v1`. A client may then ask for a summary of a conversation it holds (see [A summary on request](#a-summary-on-request-v8790)) |
 | `capabilities.sessionDepositLeft` | Boolean | v8.80.0+. `true` once the host has a checkpoint manager (so it can be `false` in the first moments after start, or for good on a host whose manager could not be built); then `features` also carries the marker `deposit-tokens-left`. Such a host sends `deposit_tokens_left` for the sessions it holds a count of (see [The host's tokens-left figure](#the-hosts-tokens-left-figure-v8800)); a host that says `true` can still send no figure for a given session. Where the field is absent, a client keeps its own count |
 | `capabilities.sessionCloseGraceSecs` | Number | v8.81.0+. How long, in seconds, this host keeps a card chat after its last connection closed without leaving on purpose (see [A reloaded card chat keeps its session](#a-reloaded-card-chat-keeps-its-session-v8810-marker-session-close-grace)): the host setting `SESSION_CLOSE_GRACE_SECS` (default 900) on a host that serves card sessions, else `0`. When above 0, `features` also carries the run-time marker `session-close-grace`. Test the marker or this number, never the static feature name `reload-grace`, which every 8.81.0 node lists |
+| `capabilities.thinking` | Object | v8.82.0+ (feature `thinking-levels`). Which thinking level a chat on this host uses when the client sends no `thinking` value, whether the model takes the value at all, and which values differ: `supported`, `default`, `levels`, `sameAs`, plus `messages` with the same four fields for tool calling turns on a host where `toolCalling` is true. Worked out by the node from its own templates and settings. See [Thinking levels](#thinking-levels-v8820). Absent on an older node, and on a node that could not work it out: unknown |
 
 #### History compaction (v8.68.0+)
 
@@ -657,6 +658,74 @@ of answering it: OpenCode's Compact session does this through the orchestrator. 
 - **Data.** Nothing of the conversation or the summary is stored, logged or written to the checkpoint records; the
   host logs the number of messages and of shortened tool texts only.
 
+#### Thinking levels (v8.82.0+)
+
+Until 8.82.0 a page that sent no `thinking` value could not say which level replies were written at, because the
+host applies its own setting (`DEFAULT_THINKING_MODE`) and never said what it was. From 8.82.0 `GET /v1/version`
+carries `capabilities.thinking`, with the feature marker `thinking-levels` in `features`:
+
+```json
+"thinking": {
+  "supported": true,
+  "default": "low",
+  "levels": ["disabled", "low", "medium", "high"],
+  "sameAs": { "enabled": "medium" },
+  "messages": {
+    "supported": true,
+    "default": "low",
+    "levels": ["disabled", "low", "medium", "high"],
+    "sameAs": { "enabled": "medium" }
+  }
+}
+```
+
+- `supported` (boolean): `false` = the model's template ignores `thinking`; then `default` is `null` and `levels` and
+  `sameAs` are empty.
+- `default` (string or `null`): the value in `levels` that gives the same reply as sending no value. It can be any
+  entry of `levels`, `enabled` and `disabled` included. `null` = no value the client can send does (today: a ChatML
+  host with no `DEFAULT_THINKING_MODE`, where no value starts the reply bare and every other value opens a think block,
+  `disabled` an empty, closed one).
+- `levels` (array): the values that differ from each other on this host, from `disabled`, `low`, `medium`, `high`,
+  `enabled`, in that order. `enabled` appears only where the model has a single "on" state (the list is then
+  `disabled`, `enabled`).
+- `sameAs` (object): each of the five values that is not in `levels`, with the level it is the same as.
+- `messages`: the same four fields for tool calling (`messages`) turns. The outer four describe `prompt` turns, and a
+  client that sends `prompt` turns reads only those. Present only where `capabilities.toolCalling` is true and the
+  host could work it out. The two can differ on one host: a `messages` turn is rendered by the model file's own
+  template, and a host default that is not one of the five values counts as unset there.
+- **What a client can rely on:** when `supported` is true, `levels` is not empty and holds only values of the five,
+  without repeats; each of the five is either in `levels` or a key of `sameAs` whose value is in `levels`, never both;
+  `default` is `null` or an entry of `levels`. The node tests this over every possible grouping.
+- No marker, or the marker with no `capabilities.thinking`: unknown, as for an older node.
+- The values a client sends, and what the host does with them, do not change, except on a GLM-4 host: there
+  `enabled` now opens the think block and a host default now applies to both halves of the prompt (see the
+  `thinking` row of the inference request). Sending no value still means the host default.
+
+**How the node knows.** It keeps no table of templates. It renders two short chats of its own (a first message, and a
+user, assistant, user chat) once with no value and once with each of the five values, with the same code that builds a
+real chat's prompt; values whose prompts are the same, byte for byte, are the same level. On a `prompt` turn the value
+changes nothing but the prompt, so the same prompt gives the same reply. For `messages` the model's own template is
+rendered the same way when the model is loaded, and two values count as the same only when the template arguments
+the reply's reader is built from are also the same. The `prompt` answer is worked out at the first `/v1/version` after
+a start, so that request logs `🧠 Injecting thinking directive` lines no chat caused: up to 14 per pass, none on a
+`qwen4` host; a pass repeats, at most three times, only when a render changed while it ran (a Harmony prompt carries
+the date, so a pass across midnight). A real chat's line is `🧠 Thinking mode:`.
+
+Two cases on Harmony fall outside those chats, which carry no system message (the page's chat stores user and
+assistant turns only): a conversation that brings its own system message keeps it, and with no value no `Reasoning:`
+line is added to it where `medium` adds one; and a system message that already carries a `Reasoning:` line makes every
+value do nothing.
+
+**A `DEFAULT_THINKING_MODE` that is not one of the five values.** The node starts as before and prints one warning
+line at start naming the value. The capability reports what it does truthfully:
+
+| Host default | `qwen4`, `prompt` turns | `chatml`, `prompt` turns | Harmony, `prompt` turns | GLM-4, `prompt` turns | `messages` turns |
+|---|---|---|---|---|---|
+| `xhigh` | `high` | `high` | `medium` | off | unset |
+| `none`, or a value in capitals | `medium` | `medium` | `medium` | off | unset |
+
+Use one of the five values: `high` is the top level on every template that has levels.
+
 #### Status Codes
 
 - `200 OK` - Successfully retrieved version info
@@ -979,7 +1048,7 @@ Content-Type: application/json
 | `web_search` | Boolean | No | absent | Enable web search before inference. Works with both streaming and non-streaming modes (v8.7.0+, streaming support v8.7.5+). Opt-in since v8.66.0 (marker `web-search-opt-in`): only an explicit `true` searches; an absent field or `false` never does, on every path (REST and WebSocket, encrypted and plaintext). The node no longer detects search intent from the prompt. |
 | `max_searches` | Integer | No | 5 | Maximum number of search queries (1-20) |
 | `search_queries` | Array<String> | No | null | Custom search queries (if null, derived from prompt) |
-| `thinking` | String | No | null | Thinking/reasoning mode (v8.17.0+). Values: `"enabled"`, `"disabled"`, `"low"`, `"medium"`, `"high"`. Harmony template maps to `Reasoning: none/low/medium/high` in system prompt. GLM-4 template maps to `/think` prefix when explicitly enabled (v8.22.4: no longer auto-injected). ChatML template maps to Qwen's own reasoning-effort instruction at the head of the system message — `low` and `high` (= Qwen's `xhigh`) inject a sentence, `medium`/`enabled` inject nothing (matching Qwen's template, which sets no instruction for medium), and `disabled` prefills an empty `<think></think>` on the assistant turn (v8.46.0+). The `qwen4` template (v8.70.0+) states the effort in a system turn of its own, `Reasoning effort is set to {effort}.`, at the head of the prompt: `disabled` maps to `off` (the assistant turn then opens with an empty `<think></think>`), `low` to `low`, `medium`, `enabled` or no mode to `high` (the model's own default), and `high` to `xhigh`. On `qwen4` an unknown `thinking` string maps to effort `high`, whatever `DEFAULT_THINKING_MODE` is; where the value is not validated (the WebSocket) `xhigh` is accepted and means the top effort, as `high` does. With thinking on, the reasoning opener the client receives at the front of the first chunk is `<think>` with no newline on `qwen4` (a ChatML host sends `<think>` and a newline). Can also set globally via `DEFAULT_THINKING_MODE` env var. |
+| `thinking` | String | No | null | Thinking/reasoning mode (v8.17.0+). Values: `"enabled"`, `"disabled"`, `"low"`, `"medium"`, `"high"`. Harmony template maps to `Reasoning: none/low/medium/high` in system prompt. GLM-4 template maps `enabled`, `low`, `medium` and `high` to a `/think` prefix with the think block opened, and `disabled` or no mode to a closed think block (v8.22.4: no longer auto-injected; v8.82.0: one rule for both halves, so `enabled` and a host default now open the think block too). ChatML template maps to Qwen's own reasoning-effort instruction at the head of the system message — `low` and `high` (= Qwen's `xhigh`) inject a sentence, `medium`/`enabled` inject nothing (matching Qwen's template, which sets no instruction for medium), and `disabled` prefills an empty `<think></think>` on the assistant turn (v8.46.0+). The `qwen4` template (v8.70.0+) states the effort in a system turn of its own, `Reasoning effort is set to {effort}.`, at the head of the prompt: `disabled` maps to `off` (the assistant turn then opens with an empty `<think></think>`), `low` to `low`, `medium`, `enabled` or no mode to `high` (the model's own default), and `high` to `xhigh`. The value is validated on every path, the encrypted and plaintext WebSocket chats included: any other string, the empty string and `xhigh` included, is refused. Only the host default `DEFAULT_THINKING_MODE` can hold another string (empty means unset; for any other, see [Thinking levels](#thinking-levels-v8820)). Which level no value gives on this host, and which values differ, is `capabilities.thinking` (v8.82.0+). With thinking on, the reasoning opener the client receives at the front of the first chunk is `<think>` with no newline on `qwen4` (a ChatML host sends `<think>` and a newline). Can also set globally via `DEFAULT_THINKING_MODE` env var. |
 | `repeat_penalty` | Float | No | 1.1 | Repetition penalty (v8.21.3+). 1.0 = disabled. Penalizes tokens already seen in the last `penalty_last_n` tokens. Also configurable via `REPEAT_PENALTY` env var. |
 | `frequency_penalty` | Float | No | 0.0 | Frequency-based penalty (v8.21.3+). Subtracts `frequency_penalty * token_count` from logits. Also configurable via `FREQUENCY_PENALTY` env var. |
 | `presence_penalty` | Float | No | 0.0 | Presence-based penalty (v8.21.3+). Subtracts a flat value for any previously seen token. Also configurable via `PRESENCE_PENALTY` env var. |

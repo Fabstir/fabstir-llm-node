@@ -1,0 +1,8 @@
+<|system|>
+You are a helpful assistant.
+Current date: {DATE}
+<|user|>
+/think
+What is two plus two?
+<|assistant|>
+<think>

@@ -263,9 +263,9 @@ fn the_one_store_in_the_producers_is_the_deposit_stop_and_the_count_call_is_unch
 #[test]
 fn the_version_lists_the_feature() {
     assert!(fabstir_llm_node::version::FEATURES.contains(&"deposit-guard"));
-    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.81.0");
+    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.82.0");
     assert_eq!(
         fabstir_llm_node::version::VERSION,
-        "v8.81.0-reload-grace-2026-12-13"
+        "v8.82.0-thinking-levels-2026-12-20"
     );
 }

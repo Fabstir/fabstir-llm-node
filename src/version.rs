@@ -3,25 +3,32 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.81.0-reload-grace-2026-12-13";
+pub const VERSION: &str = "v8.82.0-thinking-levels-2026-12-20";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.81.0";
+pub const VERSION_NUMBER: &str = "8.82.0";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
 
 /// Minor version number
-pub const VERSION_MINOR: u32 = 81;
+pub const VERSION_MINOR: u32 = 82;
 
 /// Patch version number
 pub const VERSION_PATCH: u32 = 0;
 
 /// Build date
-pub const BUILD_DATE: &str = "2026-12-13";
+pub const BUILD_DATE: &str = "2026-12-20";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // v8.82.0 (TL1): the host says which thinking level a chat uses. /v1/version carries capabilities.thinking:
+    // supported, default (the level sending no `thinking` value gives, or null when no value gives it), levels (the
+    // values the model tells apart, from disabled, low, medium, high, enabled) and sameAs (each other value and the
+    // level it equals), plus `messages` with the same four for tool calling turns where toolCalling is true. Worked
+    // out from the node's own renderers, never a table. Also: GLM-4 follows one rule for /think and the think block;
+    // a DEFAULT_THINKING_MODE that is not one of the five values is named once at start.
+    "thinking-levels",
     // v8.81.0 (RG1): a reloaded card chat keeps its session. When the last connection of a card chat (vault paid, a
     // chat frame passed the encrypted gate, no ltx_generate/train/transcode frame) closes without leaving on purpose,
     // the host waits SESSION_CLOSE_GRACE_SECS (default 900, 0 off, at most 3600) before it settles; a connection that
@@ -965,6 +972,8 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.82.0 - a host says which thinking level a chat uses (Dec 2026); additive on the wire, one GLM-4 change
+    "v8.82.0: additive on the wire, except on a GLM-4 host (below). /v1/version gains capabilities.thinking {supported, default, levels, sameAs} for prompt turns, with a member messages holding the same four for tool calling turns on a host whose capabilities.toolCalling is true, and the static feature marker thinking-levels. The node works it out by rendering fixed probe chats of its own with no value and each of the five values; values with the same prompt (and, for messages turns, the same template arguments) are the same level. On Qwen4, ChatML, Harmony and the other templates no value a client sends changes meaning. GLM-4 hosts only: one rule now decides both halves of the prompt, thinking on exactly for enabled, low, medium and high (the request's value, else DEFAULT_THINKING_MODE). Before, enabled and any host default wrote /think and then closed the think block: enabled now opens it; a host default of enabled, low, medium or high now turns thinking on for every turn that sends no value (more tokens per turn, as its operator set); a default that is none of the five is off. No GLM-4 model was run for this release: the change is pinned by prompt strings against the 8.81.0 prompts. A DEFAULT_THINKING_MODE that is not one of the five values is named once at start; the node still starts. The first /v1/version after a start logs 🧠 Injecting thinking directive lines for the probes: up to 14 per pass, none on a qwen4 host; a pass repeats, at most three times, only when a render changed while it ran. A real chat's line is 🧠 Thinking mode:.",
     // v8.81.0 - a reloaded card chat keeps its session (Dec 2026); additive on the wire, one change of timing
     "v8.81.0: a card chat (a session paid by a configured vault, with a chat frame and no render, training or transcode frame) whose last connection closes without leaving on purpose is settled SESSION_CLOSE_GRACE_SECS later (default 900 s; 0 restores the old timing), not at the close; an encrypted init on the same job in that time continues the session. A deliberate leave settles at once as before: the plaintext frame {\"type\":\"session_end\"} (no longer counted as work, no answer) or a close with code 1000 or no code. Every other session settles at its last close as before. The encrypted session_init_ack gains settled: true (absent otherwise). /v1/version gains capabilities.sessionCloseGraceSecs and the run-time marker session-close-grace.",
     // v8.79.0 - a summary of a client-held conversation on request (Dec 2026); additive on the wire
@@ -1651,6 +1660,8 @@ mod tests {
         assert!(FEATURES.contains(&"session-history-kept-attachments"));
         // v8.79.0 (CS1): the run-time marker conversation-summary-v1 is NOT in this list
         assert!(FEATURES.contains(&"conversation-summary-request"));
+        // v8.82.0 (TL1)
+        assert!(FEATURES.contains(&"thinking-levels"));
         // v8.81.0 (RG1)
         assert!(FEATURES.contains(&"reload-grace"));
         assert!(!FEATURES.contains(&"session-close-grace"));
@@ -1920,15 +1931,15 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.81.0"));
-        assert!(version.contains("2026-12-13"));
+        assert!(version.contains("8.82.0"));
+        assert!(version.contains("2026-12-20"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.81.0-reload-grace-2026-12-13");
-        assert_eq!(VERSION_NUMBER, "8.81.0");
-        assert_eq!(BUILD_DATE, "2026-12-13");
+        assert_eq!(VERSION, "v8.82.0-thinking-levels-2026-12-20");
+        assert_eq!(VERSION_NUMBER, "8.82.0");
+        assert_eq!(BUILD_DATE, "2026-12-20");
     }
 
     #[test]

@@ -4,7 +4,8 @@
 //! `capabilities.sessionCloseGraceSecs`, the setting on a host that serves
 //! vault money and 0 without one, with the run-time marker
 //! `session-close-grace` only when above 0. The static feature name is
-//! another string. And the version is 8.81.0. Each test names its mutation.
+//! another string. And the version (the pin moves with each release). Each
+//! test names its mutation.
 
 use fabstir_llm_node::api::reload_grace::MARKER;
 use fabstir_llm_node::api::server::{version_body, version_body_with_tool_calling, ApiServer};
@@ -65,9 +66,9 @@ async fn the_capability_is_the_setting_on_a_vault_host_and_the_marker_follows_it
 
 #[test]
 fn the_version_is_8_81_0() {
-    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.81.0");
+    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.82.0");
     assert_eq!(
         fabstir_llm_node::version::VERSION,
-        "v8.81.0-reload-grace-2026-12-13"
+        "v8.82.0-thinking-levels-2026-12-20"
     );
 }

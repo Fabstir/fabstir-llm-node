@@ -152,7 +152,18 @@ async fn the_version_route_carries_session_context_reuse() {
     let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
         .await
         .unwrap();
-    let v: Value = serde_json::from_slice(&body).unwrap();
+    let mut v: Value = serde_json::from_slice(&body).unwrap();
+    // TL1 (8.82.0): `thinking` depends on MODEL_CHAT_TEMPLATE, which another
+    // test of this binary sets with no lock (ui_captures); its content is
+    // tl1_tests' business. Here: it is an object, then out of the comparison.
+    let thinking = v["capabilities"]
+        .as_object_mut()
+        .unwrap()
+        .remove("thinking");
+    assert!(
+        thinking.is_some_and(|t| t.is_object()),
+        "capabilities.thinking"
+    );
     assert_eq!(
         v["capabilities"],
         json!({"conversationSummary": false, "imageInput": false, "sessionContextReuse": true, "sessionHistoryCompaction": false, "sessionHistoryKeptDocuments": false, "sessionHistoryKeptImages": false, "sessionCloseGraceSecs": 0, "sessionDepositLeft": false, "toolCalling": false, "webSearch": false, "webSearchInRegion": false})

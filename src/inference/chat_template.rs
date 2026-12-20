@@ -250,9 +250,10 @@ impl ChatTemplate {
     /// GLM-4 format with thinking mode control (v8.22.5+)
     ///
     /// Matches the official GLM-4.7-Flash jinja chat template:
-    /// - When thinking is disabled (None or not "high"/"medium"/"low"): appends `</think>` after
+    /// - When thinking is off ([`glm4_thinking_on`] false: no mode, `disabled`, or any
+    ///   string that is not one of the five values): appends `</think>` after
     ///   `<|assistant|>` to prevent spontaneous thinking (the official disable mechanism)
-    /// - When thinking is explicitly enabled: appends `<think>` to trigger reasoning
+    /// - When thinking is on: appends `<think>` to trigger reasoning
     ///
     /// For multi-turn, previous assistant messages include `</think>` prefix to match
     /// the official template's `clear_thinking` behavior (strips thinking from history).
@@ -271,11 +272,8 @@ impl ChatTemplate {
             ));
         }
 
-        // Determine if thinking is explicitly enabled
-        let thinking_enabled = matches!(
-            thinking.map(|s| s.to_lowercase()).as_deref(),
-            Some("high") | Some("medium") | Some("low")
-        );
+        // TL1 (plan D5): the one rule both halves of a GLM-4 prompt ask.
+        let thinking_enabled = glm4_thinking_on(thinking);
 
         for (role, content) in messages {
             match role.as_str() {
@@ -459,6 +457,17 @@ pub fn strip_tokens_linear(text: &str, tokens: &[&str]) -> String {
         }
     }
     out
+}
+
+/// Whether a GLM-4 prompt thinks (TL1, plan D5): exactly for `enabled`, `low`,
+/// `medium` and `high`, as written (no case folding). The ONE rule both halves of
+/// a GLM-4 prompt ask: the `/think` the injection writes into the user's message
+/// (`context::inject_glm4_thinking`) and the think block the formatter opens.
+/// Before 8.82.0 the two used different rules, so `enabled`, and any host
+/// default, wrote `/think` and then closed the think block. A mode that is none of
+/// the five values (a host default such as `xhigh`) is off on both halves.
+pub fn glm4_thinking_on(mode: Option<&str>) -> bool {
+    matches!(mode, Some("enabled" | "low" | "medium" | "high"))
 }
 
 /// Whether session context reuse takes its rollback snapshots at the turn marker

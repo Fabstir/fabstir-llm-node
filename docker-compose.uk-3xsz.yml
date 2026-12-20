@@ -123,7 +123,10 @@ services:
       LLAMA_MMPROJ_SHA256: 1f7b7f0b984cf065c604360c29c8098362ed61b290db0ff12c6f360bb1a8a980
       LLAMA_MMPROJ_GPU: "true"
       LLAMA_IMAGE_MAX_TOKENS: ${LLAMA_IMAGE_MAX_TOKENS:-2048}
-      DEFAULT_THINKING_MODE: xhigh
+      # The top level (TL1, 8.82.0). Was `xhigh`: the web page's chat took it as high, but tool calling turns
+      # (OpenCode) know only disabled, low, medium, high and enabled, so they ignored it and ran at medium. `high`
+      # gives the page's chat the same prompt as before, byte for byte, and makes OpenCode follow it.
+      DEFAULT_THINKING_MODE: high
       # false until U7 (the model approved and the host registered), then true in .env.uk-3xsz
       REQUIRE_MODEL_VALIDATION: ${REQUIRE_MODEL_VALIDATION:-false}
 

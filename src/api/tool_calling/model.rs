@@ -119,6 +119,10 @@ pub struct ToolCallingModel {
     /// sessions with the connection not being read (review, 5 December). With
     /// this copy the parse session and the token count need no engine lock.
     own: Option<LlamaModel>,
+    /// TL1 (plan 3.2): which thinking values a `messages` turn tells apart on this
+    /// template. Index 0 = no value, 1 to 5 = disabled, low, medium, high, enabled;
+    /// each entry the class number of that value. `None`: not known.
+    thinking_groups: Option<[u8; 6]>,
 }
 
 /// Efforts from weakest to strongest, as llama.cpp names them.
@@ -366,6 +370,80 @@ impl ToolCallingModel {
     /// The levels of effort the template lists, as run.
     pub fn effort_levels(&self) -> &[String] {
         &self.effort_levels
+    }
+
+    /// TL1 (plan 3.2): which thinking values a `messages` turn tells apart, worked
+    /// out at load ([`load_with_template`](Self::load_with_template)). Index 0 = no
+    /// value, 1 to 5 = disabled, low, medium, high, enabled; each entry the class
+    /// number of that value. `None` when it could not be worked out.
+    pub fn thinking_groups(&self) -> Option<[u8; 6]> {
+        self.thinking_groups
+    }
+
+    /// Work out [`thinking_groups`](Self::thinking_groups) (plan 3.2): two probe
+    /// requests (one user message and no tools; the same with the load check's
+    /// own tool) rendered with no value and with each of the five values. Two
+    /// values are the same only when both rendered prompts, their think openers
+    /// AND the template arguments `thinking_arguments` gives are the same: the
+    /// reply's reader (`session_request`) is built from those arguments too. The
+    /// no-value render is repeated at the end; a difference, or a render error for
+    /// any value, leaves the answer unknown. Never fails the load.
+    fn work_out_thinking_groups(&self) -> Option<[u8; 6]> {
+        let request = |tools: Vec<Value>| ToolRequest {
+            id: "thinking-levels-probe".to_string(),
+            messages: vec![
+                json!({"role": "user", "content": "What is the weather in Paris for three days?"}),
+            ],
+            tools,
+            tool_choice: ToolChoice::Auto,
+            parallel_tool_calls: true,
+            thinking: None,
+            images: Vec::new(),
+        };
+        let probes = [
+            request(Vec::new()),
+            request(vec![probe_tool(
+                "probe_weather",
+                "The forecast for a city.",
+            )]),
+        ];
+        type Signature = (Vec<(String, Option<String>)>, (bool, Option<String>));
+        let signature = |thinking: Option<Thinking>| -> Option<Signature> {
+            let mut rendered = Vec::with_capacity(probes.len());
+            for probe in &probes {
+                let r = self.render(probe, thinking).ok()?;
+                rendered.push((r.prompt(), r.think_opener));
+            }
+            Some((rendered, thinking_arguments(thinking, &self.effort_levels)))
+        };
+        let values = [
+            None,
+            Some(Thinking::Disabled),
+            Some(Thinking::Low),
+            Some(Thinking::Medium),
+            Some(Thinking::High),
+            Some(Thinking::Enabled),
+        ];
+        let signatures: Vec<Signature> = values
+            .iter()
+            .map(|t| signature(*t))
+            .collect::<Option<_>>()?;
+        if signature(None)? != signatures[0] {
+            return None;
+        }
+        // Class numbers in the order of first appearance.
+        let mut groups = [0u8; 6];
+        let mut firsts: Vec<usize> = Vec::new();
+        for (i, sig) in signatures.iter().enumerate() {
+            groups[i] = match firsts.iter().position(|&f| signatures[f] == *sig) {
+                Some(class) => class as u8,
+                None => {
+                    firsts.push(i);
+                    (firsts.len() - 1) as u8
+                }
+            };
+        }
+        Some(groups)
     }
 
     /// What step 5 of the load check probes by token id: EVERY user-defined
@@ -687,13 +765,14 @@ impl ToolCallingModel {
                 protected_strings.push(text.clone());
             }
         }
-        let this = ToolCallingModel {
+        let mut this = ToolCallingModel {
             templates: Mutex::new(templates),
             protected: Protected::new(protected_list),
             protected_strings,
             user_defined,
             effort_levels,
             own: None,
+            thinking_groups: None,
         };
 
         let tool = probe_tool("probe_weather", "The forecast for a city.");
@@ -818,6 +897,19 @@ impl ToolCallingModel {
 
         // 5. The caller-text rule holds on this vocabulary.
         this.check_caller_text(&vocab)?;
+
+        // TL1 (plan 3.2): which thinking values a `messages` turn tells apart. Here,
+        // not in `load`: hosts load through `load_owned`, which comes here too.
+        this.thinking_groups = this.work_out_thinking_groups();
+        match this.thinking_groups {
+            Some(groups) => tracing::info!(
+                "🧠 Tool calling thinking levels worked out at load: groups {:?} (no value, disabled, low, medium, high, enabled)",
+                groups
+            ),
+            None => tracing::warn!(
+                "🧠 Tool calling thinking levels could not be worked out at load: /v1/version leaves capabilities.thinking.messages out"
+            ),
+        }
         Ok(this)
     }
 

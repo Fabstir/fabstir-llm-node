@@ -734,3 +734,38 @@ fn a_placeholder_that_does_not_come_back_whole_is_refused() {
         vec![(1, 1), (0, 4), (2, 4)]
     );
 }
+
+// ---- TL1 (plan 3.2): which values a `messages` turn tells apart ----
+
+#[test]
+fn a_host_knows_its_thinking_groups() {
+    // Loaded through `load_owned`, as a host loads (`engine.rs`). Index 0 = no
+    // value, then disabled, low, medium, high, enabled: no value, `medium` and
+    // `enabled` share a class (the UK template's `medium`; on Qwen4, which
+    // lists none, the template's own default), and `disabled`, `low`, `high`
+    // each have their own. Mutation: put the step in `load` only (this test
+    // goes red).
+    for name in [QWEN4, UK] {
+        let checked = ToolCallingModel::load_owned(load(name), &load(name))
+            .ok()
+            .expect("load check");
+        assert_eq!(
+            checked.thinking_groups(),
+            Some([0, 1, 2, 0, 3, 0]),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn only_the_template_arguments_part_values_a_template_renders_alike() {
+    // The small dev model's template has no think block and lists no effort
+    // levels: its six prompts are alike, and only the pair `thinking_arguments`
+    // gives, (false, None) against (true, None), parts `disabled` from the
+    // rest. Mutation: leave `thinking_arguments` out of the signature (all six
+    // fall into one class).
+    let checked = ToolCallingModel::load_owned(load(SMALL), &load(SMALL))
+        .ok()
+        .expect("load check");
+    assert_eq!(checked.thinking_groups(), Some([0, 1, 0, 0, 0, 0]));
+}

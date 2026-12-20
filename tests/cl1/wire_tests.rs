@@ -135,11 +135,11 @@ async fn the_session_end_marker_needs_the_backend_address_and_the_checkpoint_man
 #[test]
 fn the_version_is_8_80_0() {
     // mutation: the version not raised.
-    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.81.0");
+    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.82.0");
     assert_eq!(
         fabstir_llm_node::version::VERSION,
-        "v8.81.0-reload-grace-2026-12-13"
+        "v8.82.0-thinking-levels-2026-12-20"
     );
-    assert_eq!(fabstir_llm_node::version::VERSION_MINOR, 81);
+    assert_eq!(fabstir_llm_node::version::VERSION_MINOR, 82);
     assert!(fabstir_llm_node::version::FEATURES.contains(&"host-credits-left-and-dead-chat-end"));
 }

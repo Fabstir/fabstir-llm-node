@@ -30,6 +30,13 @@ async fn g01_a_tool_call_a_tool_result_and_the_old_path_beside_it() {
         .as_array()
         .unwrap()
         .contains(&json!("tool-calling-v1")));
+    // TL1 (8.82.0): a host that offers tool calling states its `messages`
+    // levels, worked out when the model was loaded (`load_owned`).
+    assert!(
+        v["capabilities"]["thinking"]["messages"].is_object(),
+        "capabilities.thinking.messages: {}",
+        v["capabilities"]["thinking"]
+    );
     let (mut ws, key) = session(&rig, 9101).await;
 
     // 1. A request with a tool.

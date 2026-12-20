@@ -349,6 +349,12 @@ async fn node_main() -> Result<()> {
     // UKH1 U2: llama.cpp load/context settings (all default to today when unset).
     let llama_tuning = fabstir_llm_node::inference::llama_settings::LlamaTuning::from_env()?;
     println!("🔧 llama settings: {}", llama_tuning.describe());
+    // TL1 (plan D6): a host default that is not one of the five values is named once.
+    if let Some(warning) = fabstir_llm_node::api::thinking_levels::default_thinking_warning(
+        env::var("DEFAULT_THINKING_MODE").ok().as_deref(),
+    ) {
+        println!("{}", warning);
+    }
 
     // Configure and initialize inference engine
     println!("🧠 Initializing LLM inference engine...");

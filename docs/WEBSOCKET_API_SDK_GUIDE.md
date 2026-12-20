@@ -789,21 +789,29 @@ The `thinking` field controls model reasoning behavior per-request. Include it i
 }
 ```
 
-**Valid values**: `"enabled"`, `"disabled"`, `"low"`, `"medium"`, `"high"`
+**Valid values**: `"enabled"`, `"disabled"`, `"low"`, `"medium"`, `"high"`. The value is checked on every path, the encrypted and plaintext WebSocket chats and `POST /v1/inference` included: any other string, the empty string and `"xhigh"` included, is refused. Leave the field out to get the host's default.
 
-**Per-template behavior**:
+**Which level a host uses, and which levels differ (v8.82.0+, feature `thinking-levels`)**: read `capabilities.thinking` in `GET /v1/version` rather than this table. It says, for the host's own template and settings, which level no value gives (`default`), which values the model tells apart (`levels`) and which values are the same (`sameAs`); `capabilities.thinking.messages` says the same for tool calling turns. The shape and its rules are in `docs/API.md`, "Thinking levels". A node without the marker, or with the marker and no `capabilities.thinking`: unknown.
 
-| Template | `"enabled"` | `"disabled"` | `"low"` | `"medium"` | `"high"` | Absent |
-|----------|------------|-------------|---------|-----------|---------|--------|
-| Harmony (GPT-OSS) | `Reasoning: medium` | `Reasoning: none` | `Reasoning: low` | `Reasoning: medium` | `Reasoning: high` | Default `medium` |
-| GLM-4 | `/think` prefix | No injection | `/think` | `/think` | `/think` | **No prefix** (v8.22.4) |
-| Others | No-op | No-op | No-op | No-op | No-op | No-op |
+**Per-template behavior** (`prompt` turns; what the host does, for reference):
 
-**Global default**: Set `DEFAULT_THINKING_MODE` env var on the host to apply a default when clients omit the field. Explicit per-request values always override the env var. An empty string `""` is treated as unset.
+| Template | `"disabled"` | `"low"` | `"medium"` | `"high"` | `"enabled"` | Absent, no host default |
+|----------|-------------|---------|-----------|---------|------------|--------|
+| `qwen4` | effort `off`, think block closed | effort `low` | effort `high` | effort `xhigh` | effort `high` | effort `high` (same as `medium`) |
+| `chatml` (Qwen) | empty think block prefilled | low effort sentence, think opened | no sentence, think opened | xhigh effort sentence, think opened | no sentence, think opened | no sentence, reply starts bare (a level of its own: `default` is `null`) |
+| Harmony (GPT-OSS) | `Reasoning: none` | `Reasoning: low` | `Reasoning: medium` | `Reasoning: high` | `Reasoning: medium` | `Reasoning: medium` |
+| GLM-4 (v8.82.0+) | think block closed | `/think`, think opened | `/think`, think opened | `/think`, think opened | `/think`, think opened | think block closed |
+| `default`, `llama2`, `vicuna` | ignored | ignored | ignored | ignored | ignored | ignored |
+
+So Qwen4, ChatML and Harmony tell apart `disabled`, `low`, `medium` and `high` (`enabled` is `medium`); GLM-4 has off and on; the last three ignore the value.
+
+**Global default**: Set `DEFAULT_THINKING_MODE` env var on the host to apply a default when clients omit the field. Explicit per-request values always override the env var. An empty `DEFAULT_THINKING_MODE` is treated as unset. A host default that is not one of the five values is reported once at start (v8.82.0+); `prompt` turns treat it as the template does and tool calling turns ignore it (the table of odd defaults is in `docs/API.md`, "Thinking levels").
 
 **User override protection**: If a system message in the conversation context already contains `Reasoning:`, the injection is skipped to respect the user's explicit directive.
 
-**v8.22.4 Breaking Change**: GLM-4 auto `/think` injection has been removed. Previously (v8.17.3–v8.22.3), GLM-4 auto-injected `/think` when no thinking mode was specified. This caused degenerate meta-reasoning loops on multi-turn conversations. To enable thinking on GLM-4, the SDK must now explicitly set `"thinking": "enabled"` in the request.
+**v8.22.4 Breaking Change**: GLM-4 auto `/think` injection has been removed. Previously (v8.17.3–v8.22.3), GLM-4 auto-injected `/think` when no thinking mode was specified. This caused degenerate meta-reasoning loops on multi-turn conversations. To enable thinking on GLM-4, the SDK must now explicitly set a thinking value in the request, or the host operator sets `DEFAULT_THINKING_MODE`.
+
+**v8.82.0, GLM-4**: one rule now decides both halves of a GLM-4 prompt. Thinking is on exactly when the value in force (the request's, else the host default) is `enabled`, `low`, `medium` or `high`. Before, `enabled`, and any host default, wrote `/think` into the user's message and then closed the think block. A host default of `enabled`, `low`, `medium` or `high` therefore now turns thinking on for every turn that sends no value, as its operator set, and produces more tokens; a default that is none of the five is off.
 
 ---
 

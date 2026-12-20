@@ -4685,6 +4685,27 @@ pub async fn version_body_with_tool_calling(server: &ApiServer) -> serde_json::V
             features.push(serde_json::json!(crate::api::reload_grace::MARKER));
         }
     }
+    // TL1 (plan 3.3): on a host that offers tool calling, and whose model's
+    // groups are known, the WHOLE `thinking` member again with `messages` in it.
+    // Never an index on `messages`: on a body with no `thinking` member (the
+    // `prompt` answer unknown) that would make an object holding `messages` alone.
+    if offered {
+        if let Some(groups) = server
+            .tool_calling_for("")
+            .await
+            .and_then(|model| model.thinking_groups())
+        {
+            let host_default = crate::utils::context::resolve_thinking_mode(None);
+            let messages =
+                crate::api::thinking_levels::messages_levels(groups, host_default.as_deref());
+            if let Some(thinking) = crate::api::thinking_levels::thinking_json(
+                crate::api::thinking_levels::prompt_levels().as_ref(),
+                Some(&messages),
+            ) {
+                v["capabilities"]["thinking"] = thinking;
+            }
+        }
+    }
     v
 }
 
@@ -4712,6 +4733,15 @@ pub fn version_body(server: &ApiServer) -> serde_json::Value {
         "webSearch": server.web_search_capability(),
         "webSearchInRegion": server.web_search_in_region_capability(),
     });
+    // TL1 (8.82.0, plan 3.3): which thinking level a `prompt` chat uses here and
+    // which values differ, worked out from the node's own renderers. Left out
+    // when it could not be worked out (a client then treats it as unknown).
+    if let Some(thinking) = crate::api::thinking_levels::thinking_json(
+        crate::api::thinking_levels::prompt_levels().as_ref(),
+        None,
+    ) {
+        v["capabilities"]["thinking"] = thinking;
+    }
     v
 }
 

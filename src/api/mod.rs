@@ -28,6 +28,7 @@ pub mod session_settled;
 pub mod session_auth;
 pub mod session_end;
 pub mod streaming;
+pub mod thinking_levels;
 pub mod token_tracker;
 pub mod tool_calling;
 pub mod turn_producer;
