@@ -13,6 +13,8 @@ pub mod http_server;
 pub mod image_input;
 pub mod job_work;
 pub mod moderation;
+pub mod payer_proof;
+pub mod payer_proof_gate;
 pub mod native_turn;
 pub mod native_vision;
 pub mod ocr;

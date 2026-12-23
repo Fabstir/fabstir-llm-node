@@ -277,6 +277,83 @@ pub trait ClaimChain: Send + Sync {
     async fn host_metadata(&self) -> Result<String>;
     /// Prove and submit one claim.
     async fn submit_claim(&self, claim: ClaimRequest) -> std::result::Result<(), ClaimError>;
+    /// G-22 D24 (b): the marketplace's `isDelegateAuthorized(depositor,
+    /// delegate)`. A chain that does not serve it fails closed.
+    async fn delegate_authorized(&self, _depositor: Address, _delegate: Address) -> Result<bool> {
+        Err(anyhow!("this chain does not read delegates"))
+    }
+    /// G-22 D24 (b): `account.isValidSignature(hash, signature)` with
+    /// `gas_cap` on the call. A chain that does not serve it fails closed.
+    async fn erc1271(
+        &self,
+        _account: Address,
+        _hash: [u8; 32],
+        _signature: Vec<u8>,
+        _gas_cap: u64,
+    ) -> Result<crate::api::payer_proof::Erc1271Answer> {
+        Err(anyhow!("this chain does not read ERC-1271"))
+    }
+}
+
+/// G-22 D24 (b): `isDelegateAuthorized(address,address)` (checked live on
+/// the deployed marketplace, 20 Dec 2026).
+pub const IS_DELEGATE_AUTHORIZED_SELECTOR: [u8; 4] = [0xed, 0x45, 0x97, 0x5d];
+/// ERC-1271 `isValidSignature(bytes32,bytes)`.
+pub const IS_VALID_SIGNATURE_SELECTOR: [u8; 4] = [0x16, 0x26, 0xba, 0x7e];
+
+/// `isDelegateAuthorized`'s call data.
+pub fn delegate_call_data(depositor: Address, delegate: Address) -> Vec<u8> {
+    let mut data = IS_DELEGATE_AUTHORIZED_SELECTOR.to_vec();
+    data.extend_from_slice(&ethers::abi::encode(&[
+        Token::Address(depositor),
+        Token::Address(delegate),
+    ]));
+    data
+}
+
+/// A bool word: exactly 0 or 1 in the first 32 bytes, else an error.
+pub fn bool_word(raw: &[u8]) -> Result<bool> {
+    let word = raw
+        .get(..32)
+        .ok_or_else(|| anyhow!("a bool answer shorter than 32 bytes"))?;
+    if word[..31].iter().any(|b| *b != 0) || word[31] > 1 {
+        return Err(anyhow!("not a bool word"));
+    }
+    Ok(word[31] == 1)
+}
+
+/// G-22 D24 (b): the ERC-1271 request as sent: `account.isValidSignature(
+/// hash, signature)` with `gas_cap` on the call.
+pub fn erc1271_request(
+    account: Address,
+    hash: [u8; 32],
+    signature: &[u8],
+    gas_cap: u64,
+) -> TransactionRequest {
+    TransactionRequest::new()
+        .to(account)
+        .gas(gas_cap)
+        .data(erc1271_call_data(hash, signature))
+}
+
+/// G-22 D24 (b), review M1: is a failed `eth_call` a REVERT (an answer)
+/// rather than a failure? Decided ONLY on a JSON-RPC error response (never a
+/// transport error, a timeout or a decode error, which carry no response):
+/// code 3 (geth's "execution reverted" with revert data), or a response
+/// whose message contains "execution reverted" (nodes that answer -32000 /
+/// -32015 with that text). Anything else is a failure.
+pub fn is_revert_response(response: Option<&ethers::providers::JsonRpcError>) -> bool {
+    response.is_some_and(|r| r.code == 3 || r.message.contains("execution reverted"))
+}
+
+/// `isValidSignature(hash, signature)`'s call data.
+pub fn erc1271_call_data(hash: [u8; 32], signature: &[u8]) -> Vec<u8> {
+    let mut data = IS_VALID_SIGNATURE_SELECTOR.to_vec();
+    data.extend_from_slice(&ethers::abi::encode(&[
+        Token::FixedBytes(hash.to_vec()),
+        Token::Bytes(signature.to_vec()),
+    ]));
+    data
 }
 
 /// The production seam: today's `sessionJobs` read and today's
@@ -312,6 +389,50 @@ impl ClaimChain for NodeClaimChain {
             .await
             .map_err(|e| anyhow!("getNodeFullInfo read failed: {}", e))?;
         crate::contracts::host_access::metadata_from_node_full_info(&raw).map_err(|e| anyhow!(e))
+    }
+
+    async fn delegate_authorized(&self, depositor: Address, delegate: Address) -> Result<bool> {
+        let tx = TransactionRequest::new()
+            .to(self.proof_system_address)
+            .data(delegate_call_data(depositor, delegate));
+        let raw = self
+            .web3_client
+            .provider
+            .call(&tx.into(), None)
+            .await
+            .map_err(|e| anyhow!("isDelegateAuthorized read failed: {e}"))?;
+        bool_word(&raw)
+    }
+
+    async fn erc1271(
+        &self,
+        account: Address,
+        hash: [u8; 32],
+        signature: Vec<u8>,
+        gas_cap: u64,
+    ) -> Result<crate::api::payer_proof::Erc1271Answer> {
+        use crate::api::payer_proof::Erc1271Answer;
+        let code = self
+            .web3_client
+            .provider
+            .get_code(account, None)
+            .await
+            .map_err(|e| anyhow!("code read failed: {e}"))?;
+        if code.is_empty() {
+            return Ok(Erc1271Answer::NoCode);
+        }
+        let tx = erc1271_request(account, hash, &signature, gas_cap);
+        let raw = match self.web3_client.provider.call(&tx.into(), None).await {
+            Ok(raw) => raw,
+            Err(e) => {
+                if is_revert_response(ethers::providers::RpcError::as_error_response(&e)) {
+                    return Ok(Erc1271Answer::Reverted);
+                }
+                return Err(anyhow!("isValidSignature read failed: {e}"));
+            }
+        };
+        // Only the first 32 bytes of the answer are read.
+        Ok(Erc1271Answer::Returned(raw.iter().take(32).copied().collect()))
     }
 
     async fn submit_claim(&self, claim: ClaimRequest) -> std::result::Result<(), ClaimError> {
@@ -3986,6 +4107,52 @@ impl SessionModelQuery {
         data.extend_from_slice(&session_bytes);
 
         Bytes::from(data)
+    }
+}
+
+/// PP1 (PP-D4): the two proof reads `payer_proof::prove_direct` makes, as
+/// G-22 makes them (`CertifiedAdmission` on `feat/g22-session-cert`).
+#[async_trait::async_trait]
+impl crate::api::payer_proof::PayerProofSource for CheckpointManager {
+    /// Through the bounded reader (4 s a try, one retry after 0.5 s).
+    async fn is_delegate_authorized(
+        &self,
+        depositor: Address,
+        delegate: Address,
+    ) -> std::result::Result<bool, String> {
+        Self::read_bounded(&self.claims, move |chain| async move {
+            chain.delegate_authorized(depositor, delegate).await
+        })
+        .await
+    }
+
+    /// Through the bounded reader, with `gas_cap` on the call.
+    async fn is_valid_signature(
+        &self,
+        account: Address,
+        hash: [u8; 32],
+        signature: &[u8],
+        gas_cap: u64,
+    ) -> std::result::Result<crate::api::payer_proof::Erc1271Answer, String> {
+        let signature = signature.to_vec();
+        Self::read_bounded(&self.claims, move |chain| {
+            let signature = signature.clone();
+            async move { chain.erc1271(account, hash, signature, gas_cap).await }
+        })
+        .await
+    }
+}
+
+impl CheckpointManager {
+    /// G-22 D25 (b): this manager's chain (its client's configured chain).
+    pub fn chain_id(&self) -> u64 {
+        self.web3_client.configured_chain_id()
+    }
+
+    /// G-22 D24: the JobMarketplace address this manager reads and submits
+    /// to (`CONTRACT_JOB_MARKETPLACE`; held as `proof_system_address`).
+    pub fn job_marketplace_address(&self) -> Address {
+        self.proof_system_address
     }
 }
 

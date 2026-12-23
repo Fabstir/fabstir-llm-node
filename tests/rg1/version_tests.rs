@@ -66,9 +66,9 @@ async fn the_capability_is_the_setting_on_a_vault_host_and_the_marker_follows_it
 
 #[test]
 fn the_version_is_8_81_0() {
-    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.82.0");
+    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.83.0");
     assert_eq!(
         fabstir_llm_node::version::VERSION,
-        "v8.82.0-thinking-levels-2026-12-20"
+        "v8.83.0-payer-proof-2026-12-23"
     );
 }

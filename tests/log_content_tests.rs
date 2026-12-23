@@ -19,6 +19,8 @@ const FILES: &[&str] = &[
     "src/vision/ocr/model.rs",
     "src/vision/vlm_client.rs",
     "src/api/websocket/server.rs",
+    "src/api/payer_proof.rs",
+    "src/api/payer_proof_gate.rs",
 ];
 /// What these modules call user content.
 const CONTENT_NAMES: &str = "query|queries|prompt|user_prompt|clean_prompt|plaintext_prompt|prompt_text|\

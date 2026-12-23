@@ -46,6 +46,16 @@ use tiny_keccak::{Hasher, Keccak};
 /// // address = "0x742d35Cc6634C0532925a3b844Bc9e7595f0bEb"
 /// ```
 pub fn recover_client_address(signature: &[u8], message_hash: &[u8]) -> Result<String> {
+    Ok(address_of_key(&recover_public_key(
+        signature,
+        message_hash,
+    )?))
+}
+
+/// G-22 D25 (b): the PUBLIC KEY that made `signature` (r ‖ s ‖ v, 65 bytes;
+/// v 0 to 3 or 27 to 30, as [`recover_client_address`] accepts) over the
+/// 32-byte `message_hash`. The owner's address is [`address_of_key`] of it.
+pub fn recover_public_key(signature: &[u8], message_hash: &[u8]) -> Result<VerifyingKey> {
     // 1. Validate signature size (65 bytes: 32 + 32 + 1)
     if signature.len() != 65 {
         return Err(anyhow!(
@@ -89,9 +99,12 @@ pub fn recover_client_address(signature: &[u8], message_hash: &[u8]) -> Result<S
     let signature = Signature::try_from(signature_bytes)
         .map_err(|e| anyhow!("Failed to parse signature: {}", e))?;
 
-    let verifying_key = VerifyingKey::recover_from_prehash(message_hash, &signature, recovery_id)
-        .map_err(|e| anyhow!("Failed to recover public key: {}", e))?;
+    VerifyingKey::recover_from_prehash(message_hash, &signature, recovery_id)
+        .map_err(|e| anyhow!("Failed to recover public key: {}", e))
+}
 
+/// The Ethereum address of a public key: `0x` + 40 lowercase hex.
+pub fn address_of_key(verifying_key: &VerifyingKey) -> String {
     // 5. Derive Ethereum address from public key
     // Get uncompressed public key (65 bytes: 0x04 + x + y coordinates)
     let public_key = verifying_key.to_encoded_point(false);
@@ -105,9 +118,7 @@ pub fn recover_client_address(signature: &[u8], message_hash: &[u8]) -> Result<S
 
     // Take the last 20 bytes of the Keccak-256 hash as the Ethereum address
     let address_bytes = &hash[12..]; // Last 20 bytes
-    let address = format!("0x{}", hex::encode(address_bytes));
-
-    Ok(address)
+    format!("0x{}", hex::encode(address_bytes))
 }
 
 #[cfg(test)]

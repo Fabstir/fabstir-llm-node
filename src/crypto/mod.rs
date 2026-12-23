@@ -51,4 +51,4 @@ pub use session_init::{
     EncryptedSessionPayload, SessionInitData, SigContext,
 };
 pub use session_keys::SessionKeyStore;
-pub use signature::recover_client_address;
+pub use signature::{address_of_key, recover_client_address, recover_public_key};

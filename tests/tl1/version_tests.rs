@@ -88,9 +88,9 @@ async fn both_version_functions_carry_it_and_the_marker_is_static() {
 
 #[test]
 fn the_version_is_8_82_0() {
-    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.82.0");
+    assert_eq!(fabstir_llm_node::version::VERSION_NUMBER, "8.83.0");
     assert_eq!(
         fabstir_llm_node::version::VERSION,
-        "v8.82.0-thinking-levels-2026-12-20"
+        "v8.83.0-payer-proof-2026-12-23"
     );
 }

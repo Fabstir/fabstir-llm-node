@@ -68,6 +68,9 @@ pub struct SessionInitData {
     /// Interface E.2 serve-back: the session-scoped LoRA adapter to apply to
     /// THIS session's requests only. Absent on every ordinary session.
     pub lora: Option<crate::training::serve::LoraRequest>,
+    /// PP1 (PP-D3, R10): `payerProof` as sent, any JSON value (a non-string
+    /// never fails decryption; with `PAYER_PROOF_REQUIRED` on it is refused).
+    pub payer_proof: Option<serde_json::Value>,
 }
 
 /// Internal structure for parsing decrypted JSON payload
@@ -86,6 +89,8 @@ struct SessionDataJson {
     /// and then silently drop — `LoraRequest` carries its own explicit
     /// `#[serde(rename)]` for exactly that reason. Do not "tidy" it away.
     lora: Option<crate::training::serve::LoraRequest>,
+    /// PP1 (R10): `payerProof`, any JSON value; read only under the switch.
+    payer_proof: Option<serde_json::Value>,
 }
 
 /// Rebuild the message the client signed (E2EE v1).
@@ -260,6 +265,7 @@ pub fn decrypt_session_init_with_context(
         vector_database: session_data.vector_database,
         lora: session_data.lora,
         recovery_public_key: session_data.recovery_public_key,
+        payer_proof: session_data.payer_proof,
     })
 }
 

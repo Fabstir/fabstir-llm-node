@@ -120,6 +120,12 @@ impl Web3Client {
         self.provider.get_block_number().await.is_ok()
     }
 
+    /// The chain this client was configured for (checked against the
+    /// provider when the client was built).
+    pub fn configured_chain_id(&self) -> u64 {
+        self.config.chain_id
+    }
+
     pub async fn chain_id(&self) -> Result<u64> {
         let chain_id = self.provider.get_chainid().await?;
         Ok(chain_id.as_u64())

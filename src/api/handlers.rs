@@ -186,6 +186,24 @@ impl InferenceRequest {
     }
 }
 
+/// PP1 review: the job a plaintext request VALUE bills, read by the same
+/// typed parse the core reads it with (so `jobId`, the alias of `job_id`,
+/// counts). `None` when the value does not parse (it is then refused as
+/// unreadable, unserved) or names no job.
+pub fn request_value_billed_job(request: &serde_json::Value) -> Option<u64> {
+    serde_json::from_value::<InferenceRequest>(request.clone())
+        .ok()
+        .and_then(|r| r.billed_job())
+}
+
+/// PP1 review: a plaintext `prompt`/`inference` frame's nested `request`
+/// is read only as a JSON object. Any other JSON (an array, which serde reads
+/// as a positional struct, a string, null) would escape the connection-job
+/// stamp and the raw job reads, so it is refused on every host.
+pub fn plaintext_request_not_an_object(frame: &serde_json::Value) -> bool {
+    frame.get("request").is_some_and(|r| !r.is_object())
+}
+
 fn default_max_searches() -> u32 {
     5
 }

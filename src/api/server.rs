@@ -611,6 +611,11 @@ pub struct ApiServer {
     /// FC1.6: jobId -> depositor, so the gate does not re-read the chain
     /// (and cannot be tripped by one flaky RPC) on every session init.
     session_depositor_cache: Arc<crate::api::session_auth::DepositorCache>,
+    /// PP1 (PP-D1): `PAYER_PROOF_REQUIRED`, parsed in `new` before the HTTP
+    /// copy is made, copied in `clone_for_http`.
+    payer_proof_required: bool,
+    /// PP1 (PP-D4, PP-D8): the proof reads' bound and cache, shared by clones.
+    proof_gate: Arc<std::sync::Mutex<crate::api::payer_proof::ProofGate>>,
     session_store: Arc<RwLock<crate::api::websocket::session_store::SessionStore>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     /// The HTTP serve task, so `shutdown` can wait (bounded) for the listener
@@ -739,6 +744,10 @@ impl ApiServer {
             fiat_backend_auth_addresses: Vec::new(),
             session_auth_store: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_depositor_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            payer_proof_required: false,
+            proof_gate: Arc::new(std::sync::Mutex::new(
+                crate::api::payer_proof::ProofGate::new(),
+            )),
             session_store,
             shutdown_tx: None,
             server_task: None,
@@ -857,6 +866,15 @@ impl ApiServer {
                     (state, Some(issue))
                 }
             };
+
+        // PP1 (PP-D1, R1): parsed HERE, before the HTTP copy is made below; a
+        // value that is neither true nor false stops the node.
+        let payer_proof_required = crate::api::payer_proof_gate::parse_flag(
+            std::env::var(crate::api::payer_proof_gate::FLAG_ENV)
+                .ok()
+                .as_deref(),
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
 
         let checkpoint_manager_slot = Arc::new(RwLock::new(None));
         let ltx_tracker_slot = Arc::new(crate::ltx::billing::LtxTracker::new());
@@ -993,6 +1011,10 @@ impl ApiServer {
                 .unwrap_or_default(),
             session_auth_store: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_depositor_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            payer_proof_required,
+            proof_gate: Arc::new(std::sync::Mutex::new(
+                crate::api::payer_proof::ProofGate::new(),
+            )),
             session_store,
             shutdown_tx: None,
             server_task: None,
@@ -1058,6 +1080,17 @@ impl ApiServer {
 
         // U11: a settled job's conversation leaves memory, on every host.
         server.start_session_history_tasks();
+
+        // PP1 (PP-D9): what the switch means on this host, said once.
+        if server.payer_proof_required {
+            info!("[PP1] payer proof required on wallet-paid sessions");
+            if std::env::var("HOST_PRIVATE_KEY").is_err() {
+                warn!("[PP1] no HOST_PRIVATE_KEY, so no checkpoint manager will be set: every wallet-paid session init will be refused PAYER_PROOF_CHECK_FAILED");
+            }
+            if server.fiat_vault_addresses.is_empty() {
+                warn!("[PP1] no FIAT_VAULT_ADDRESSES: card sessions cannot be opened on this host");
+            }
+        }
 
         // Start the HTTP server in the background
         server.start_http_server().await;
@@ -1150,6 +1183,8 @@ impl ApiServer {
             fiat_backend_auth_addresses: self.fiat_backend_auth_addresses.clone(),
             session_auth_store: self.session_auth_store.clone(),
             session_depositor_cache: self.session_depositor_cache.clone(),
+            payer_proof_required: self.payer_proof_required,
+            proof_gate: self.proof_gate.clone(),
             session_store: self.session_store.clone(),
             shutdown_tx: None,
             server_task: None,
@@ -2817,6 +2852,64 @@ impl ApiServer {
     #[doc(hidden)]
     pub fn set_fiat_vault_addresses_for_test(&mut self, vaults: Vec<String>) {
         self.fiat_vault_addresses = vaults;
+    }
+
+    /// TEST ONLY (PP1): `PAYER_PROOF_REQUIRED` (production parses it in
+    /// `ApiServer::new`, before the HTTP copy is made).
+    #[doc(hidden)]
+    pub fn set_payer_proof_required_for_test(&mut self, on: bool) {
+        self.payer_proof_required = on;
+    }
+
+    /// PP1 (PP-D1): does this host require a payer proof on wallet-paid sessions?
+    pub fn payer_proof_required(&self) -> bool {
+        self.payer_proof_required
+    }
+
+    /// PP1 (PP-D3): the encrypted init's payer-proof verdict for `job`, signed
+    /// by `owner` (the RECOVERED signer). Off: `Admit`, no read. The depositor
+    /// is the read FC1.6 uses; the chain and marketplace are the manager's.
+    pub async fn payer_proof_verdict(
+        &self,
+        job: Option<u64>,
+        owner: &str,
+        proof: Option<&serde_json::Value>,
+    ) -> crate::api::payer_proof_gate::Verdict {
+        use crate::api::payer_proof_gate::{decide, ChainSide, InitClaim, CHECK_DEADLINE};
+        let claim = InitClaim { job, owner, proof };
+        let jid = job.unwrap_or_default();
+        let cm = self.get_checkpoint_manager().await;
+        let chain = cm.as_deref().map(|cm| ChainSide {
+            source: cm,
+            chain: cm.chain_id(),
+            marketplace: cm.job_marketplace_address(),
+        });
+        let cache = &self.session_depositor_cache;
+        let depositor = async {
+            match cm.as_deref() {
+                Some(cm) => {
+                    crate::api::session_auth::resolve_depositor(
+                        jid,
+                        cache,
+                        || cm.query_session_depositor(jid),
+                        DEPOSITOR_READ_ATTEMPTS,
+                        DEPOSITOR_READ_BACKOFF,
+                    )
+                    .await
+                }
+                None => Err(anyhow::anyhow!("no checkpoint manager")),
+            }
+        };
+        decide(
+            self.payer_proof_required,
+            claim,
+            chain,
+            depositor,
+            &self.fiat_vault_addresses,
+            &self.proof_gate,
+            CHECK_DEADLINE,
+        )
+        .await
     }
 
     /// TEST ONLY (RG1): the depositor of `job_id` as if already read from the
@@ -4685,6 +4778,13 @@ pub async fn version_body_with_tool_calling(server: &ApiServer) -> serde_json::V
             features.push(serde_json::json!(crate::api::reload_grace::MARKER));
         }
     }
+    // PP1 (PP-D2): this host requires a payer proof on wallet-paid inits. The
+    // last of the marker pushes; only when the switch is on.
+    if server.payer_proof_required() {
+        if let Some(features) = v["features"].as_array_mut() {
+            features.push(serde_json::json!(crate::api::payer_proof_gate::MARKER));
+        }
+    }
     // TL1 (plan 3.3): on a host that offers tool calling, and whose model's
     // groups are known, the WHOLE `thinking` member again with `messages` in it.
     // Never an index on `messages`: on a body with no `thinking` member (the
@@ -4889,6 +4989,24 @@ async fn simple_inference_handler(
             })),
         )
             .into_response();
+    }
+    // PP1 (PP-D6, B4): under the switch a request that would bill a job is
+    // refused; this route carries no proof of who asks.
+    if server.payer_proof_required() {
+        if let Some(jid) =
+            crate::api::session_settled::request_job(request.job_id, request.session_id.as_deref())
+        {
+            warn!(
+                "[PP1] job {}: POST /v1/inference refused: {}",
+                jid,
+                crate::api::payer_proof_gate::REFUSED
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                axum::response::Json(crate::api::payer_proof_gate::rest_refusal_body()),
+            )
+                .into_response();
+        }
     }
     // 8.63.1: a session the node has settled is refused, as on the WebSocket;
     // a REST caller has no connection to be told on.
@@ -6097,6 +6215,23 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
 
                         eprintln!("📝 Session init: job={parsed_job_id:?} session={attempted_sid:?}");
 
+                        // PP1 (PP-D6, B1): under the switch a plaintext init naming a job
+                        // is refused (it carries no proof of who asks). No chain read.
+                        if server.payer_proof_required() && parsed_job_id.is_some() {
+                            warn!(
+                                "[PP1] plaintext session_init naming a job refused: {}",
+                                crate::api::payer_proof_gate::REFUSED
+                            );
+                            let frame = crate::api::payer_proof_gate::plaintext_init_refusal_frame(
+                                attempted_sid.as_deref(),
+                                json_msg.get("id"),
+                            );
+                            let _ = ws_sender
+                                .send(axum::extract::ws::Message::Text(frame.to_string()))
+                                .await;
+                            continue;
+                        }
+
                         // FC1.6: a plaintext init carries no authenticated client
                         // identity, so vault-paid money must not be spendable
                         // through this path at all (the encrypted path below does
@@ -6566,6 +6701,30 @@ info!("🛑 stream_cancel received for session {} ({} running turn(s) told to st
                                                                 .await;
                                                             continue;
                                                         }
+                                                    }
+                                                    // PP1 (PP-D3): a wallet-paid job is taken only with a payer
+                                                    // proof for THIS signer, under the switch. Before the one
+                                                    // write; a refusal leaves the connection with no job.
+                                                    if let crate::api::payer_proof_gate::Verdict::Refuse(refusal) = server
+                                                        .payer_proof_verdict(
+                                                            parsed,
+                                                            &client_address,
+                                                            session_init_data.payer_proof.as_ref(),
+                                                        )
+                                                        .await
+                                                    {
+                                                        warn!("[PP1] encrypted init refused: {}", refusal.code);
+                                                        let frame = crate::api::payer_proof_gate::init_refusal_frame(
+                                                            refusal,
+                                                            attempted_sid.as_deref(),
+                                                            json_msg.get("id"),
+                                                        );
+                                                        let _ = ws_sender
+                                                            .send(axum::extract::ws::Message::Text(
+                                                                frame.to_string(),
+                                                            ))
+                                                            .await;
+                                                        continue;
                                                     }
                                                     // The ONE write (FT1 D7): after the gate, both branches.
                                                     job_id = parsed;
@@ -9213,6 +9372,55 @@ receiver.settle().await;
                             .await;
                             continue;
                         }
+                        // PP1 review (every host, switch on or off): a nested `request` is
+                        // read only as a JSON object. Another form (an array is read by serde
+                        // as a positional struct) would escape the connection-job stamp below
+                        // and bill a job the gates never saw (FT1 D7 on a vault host).
+                        if crate::api::handlers::plaintext_request_not_an_object(&json_msg) {
+                            warn!("WebSocket inference request refused: the request member is not a JSON object");
+                            let (frame, ended) = crate::api::handlers::unreadable_request_frames(
+                                session_id.as_deref(),
+                                json_msg.get("id"),
+                                "the request member must be a JSON object",
+                            );
+                            let _ = ws_sender
+                                .send(axum::extract::ws::Message::Text(frame.to_string()))
+                                .await;
+                            let _ = ws_sender
+                                .send(axum::extract::ws::Message::Text(ended.to_string()))
+                                .await;
+                            continue;
+                        }
+                        // PP1 (PP-D6, B2/B3, R2/R3): under the switch, a plaintext frame
+                        // that would bill ANY job is refused, judged on the job the steps
+                        // below would bill (a numeric session_id included), before the
+                        // frame is adopted, counted as a turn or passed to the deposit gate.
+                        if server.payer_proof_required() {
+                            if let Some(jid) = crate::api::payer_proof_gate::plaintext_billed_job(
+                                &json_msg,
+                                job_id,
+                                session_id.as_deref(),
+                                server.serves_vault_money(),
+                            ) {
+                                warn!(
+                                    "[PP1] job {}: plaintext {} refused: {}",
+                                    jid,
+                                    json_msg["type"],
+                                    crate::api::payer_proof_gate::REFUSED
+                                );
+                                let frames =
+                                    crate::api::payer_proof_gate::plaintext_prompt_refusal_frames(
+                                        session_id.as_deref(),
+                                        json_msg.get("id"),
+                                    );
+                                for frame in frames {
+                                    let _ = ws_sender
+                                        .send(axum::extract::ws::Message::Text(frame.to_string()))
+                                        .await;
+                                }
+                                continue;
+                            }
+                        }
                         // DEPRECATED: Plaintext prompt/inference (Phase 6.2.1, Sub-phase 5.4)
                         // SDK v6.2+ uses encryption by default. Plaintext is a fallback for clients with `encryption: false`.
                         warn!(
@@ -9308,6 +9516,10 @@ receiver.settle().await;
                             }),
                             request_value.get("session_id").and_then(|v| v.as_str()),
                         )
+                        // PP1 review: and the job the core will bill by its typed read
+                        // (`jobId`, the alias of `job_id`, included), so no request
+                        // reaches the core on a job these gates did not see.
+                        .or_else(|| crate::api::handlers::request_value_billed_job(&request_value))
                         .or(job_id);
                         // CT1 D9: the turn is counted in the same step as the settled test, and
                         // the guard lives to the end of this message (declared outside the gate's

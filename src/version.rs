@@ -3,25 +3,30 @@
 // Version information for the Fabstir LLM Node
 
 /// Full version string with feature description
-pub const VERSION: &str = "v8.82.0-thinking-levels-2026-12-20";
+pub const VERSION: &str = "v8.83.0-payer-proof-2026-12-23";
 
 /// Semantic version number
-pub const VERSION_NUMBER: &str = "8.82.0";
+pub const VERSION_NUMBER: &str = "8.83.0";
 
 /// Major version number
 pub const VERSION_MAJOR: u32 = 8;
 
 /// Minor version number
-pub const VERSION_MINOR: u32 = 82;
+pub const VERSION_MINOR: u32 = 83;
 
 /// Patch version number
 pub const VERSION_PATCH: u32 = 0;
 
 /// Build date
-pub const BUILD_DATE: &str = "2026-12-20";
+pub const BUILD_DATE: &str = "2026-12-23";
 
 /// Supported features in this version
 pub const FEATURES: &[&str] = &[
+    // PP1 (payer proof): this build CAN check a payer proof on an ordinary encrypted session init (the depositor's
+    // EIP-191 signature over the six-line payer text, a delegate the marketplace records, or the depositor's
+    // ERC-1271 account). Whether this host REQUIRES one is the run-time marker payer-proof-required
+    // (PAYER_PROOF_REQUIRED=true); clients test that marker, never this name.
+    "payer-proof-check",
     // v8.82.0 (TL1): the host says which thinking level a chat uses. /v1/version carries capabilities.thinking:
     // supported, default (the level sending no `thinking` value gives, or null when no value gives it), levels (the
     // values the model tells apart, from disabled, low, medium, high, enabled) and sameAs (each other value and the
@@ -972,6 +977,8 @@ pub const SUPPORTED_CHAINS: &[u64] = &[
 
 /// Breaking changes from previous version
 pub const BREAKING_CHANGES: &[&str] = &[
+    // v8.83.0 - payer proof on ordinary session inits (Dec 2026); off by default, one change on every host
+    "v8.83.0: on every host: a plaintext prompt or inference frame whose request member is present but is not a JSON object is refused (INVALID_REQUEST) before any gate or turn; and the job a plaintext request bills is read the way the core reads it (jobId, the alias of job_id, included), so the settled and deposit gates see that job. New setting PAYER_PROOF_REQUIRED (true/1 on; false/0/unset off; anything else refuses the start). Off: nothing else changes and a payerProof member in an init is ignored. On: /v1/version lists the run-time marker payer-proof-required; an encrypted session init for a wallet-paid job (depositor not one of the host's vaults) must carry payerProof in its decrypted plaintext beside jobId (EIP-191 over the six-line text of the session-key contract, naming chain, marketplace, job and the init's signing key; accepted from the depositor's key, a delegate the marketplace records, or the depositor's ERC-1271 account that also refuses a junk signature), checked before the connection takes the job; refused PAYER_PROOF_REFUSED (missing, malformed or not proving the payer) or PAYER_PROOF_CHECK_FAILED (a chain read failed, its bound was spent or the 20 s deadline passed; retry), the connection keeping no job. Card sessions (vault depositor) are unchanged. Also refused with the flag on: a plaintext session_init naming a job, every plaintext prompt or inference frame that would bill a job, and POST /v1/inference naming a job (403). Static feature marker payer-proof-check.",
     // v8.82.0 - a host says which thinking level a chat uses (Dec 2026); additive on the wire, one GLM-4 change
     "v8.82.0: additive on the wire, except on a GLM-4 host (below). /v1/version gains capabilities.thinking {supported, default, levels, sameAs} for prompt turns, with a member messages holding the same four for tool calling turns on a host whose capabilities.toolCalling is true, and the static feature marker thinking-levels. The node works it out by rendering fixed probe chats of its own with no value and each of the five values; values with the same prompt (and, for messages turns, the same template arguments) are the same level. On Qwen4, ChatML, Harmony and the other templates no value a client sends changes meaning. GLM-4 hosts only: one rule now decides both halves of the prompt, thinking on exactly for enabled, low, medium and high (the request's value, else DEFAULT_THINKING_MODE). Before, enabled and any host default wrote /think and then closed the think block: enabled now opens it; a host default of enabled, low, medium or high now turns thinking on for every turn that sends no value (more tokens per turn, as its operator set); a default that is none of the five is off. No GLM-4 model was run for this release: the change is pinned by prompt strings against the 8.81.0 prompts. A DEFAULT_THINKING_MODE that is not one of the five values is named once at start; the node still starts. The first /v1/version after a start logs 🧠 Injecting thinking directive lines for the probes: up to 14 per pass, none on a qwen4 host; a pass repeats, at most three times, only when a render changed while it ran. A real chat's line is 🧠 Thinking mode:.",
     // v8.81.0 - a reloaded card chat keeps its session (Dec 2026); additive on the wire, one change of timing
@@ -1931,15 +1938,15 @@ mod tests {
     #[test]
     fn test_version_string() {
         let version = get_version_string();
-        assert!(version.contains("8.82.0"));
-        assert!(version.contains("2026-12-20"));
+        assert!(version.contains("8.83.0"));
+        assert!(version.contains("2026-12-23"));
     }
 
     #[test]
     fn test_version_format() {
-        assert_eq!(VERSION, "v8.82.0-thinking-levels-2026-12-20");
-        assert_eq!(VERSION_NUMBER, "8.82.0");
-        assert_eq!(BUILD_DATE, "2026-12-20");
+        assert_eq!(VERSION, "v8.83.0-payer-proof-2026-12-23");
+        assert_eq!(VERSION_NUMBER, "8.83.0");
+        assert_eq!(BUILD_DATE, "2026-12-23");
     }
 
     #[test]
