@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 import { Buffer } from 'node:buffer';
 import { BlobIdentifier } from '@julesl23/s5js/dist/src/identifier/blob.js';
 import {
-  pruneOlderThan, portalCid, releaseBlob, recordedSecs, MAX_ENTRIES_PER_RUN,
+  pruneOlderThan, portalCid, portalBlobId, releaseBlob, recordedSecs, MAX_ENTRIES_PER_RUN,
 } from '../src/prune.js';
 
 const DAY = 86_400;
@@ -64,9 +64,25 @@ const GONE_BODY = 'MinioError: object not found: key: /1/H2LrsV2a6xARK2pSJj8M4cj
 
 /** Mock portal: records every DELETE /s5/delete/<cid> with its token; `refuse` cids answer 500; `bodies` maps a cid
  *  to the body of its 500. */
-async function mockPortal({ refuse = new Set(), bodies = new Map() } = {}) {
+async function mockPortal({ refuse = new Set(), bodies = new Map(), stillStored = new Set(), noHeader = false, missingRoute = false } = {}) {
   const calls = [];
+  const checks = [];
   const server = createServer((req, res) => {
+    // the blob route, as the live portal answers it: 307 while stored, 404 + X-S5-Blob-Status: not-found when gone
+    const b = /^\/s5\/blob\/(.+)$/.exec(req.url);
+    if (req.method === 'HEAD' && b) {
+      checks.push(b[1]);
+      if (stillStored.has(b[1])) {
+        res.writeHead(307, { location: 'https://dl.example/s5-data/1/x' }).end();
+      } else {
+        res.writeHead(404, noHeader ? {} : { 'x-s5-blob-status': 'not-found' }).end();
+      }
+      return;
+    }
+    if (missingRoute) {
+      res.writeHead(404).end('404 not found');
+      return;
+    }
     const m = /^\/s5\/delete\/(.+)$/.exec(req.url);
     if (req.method !== 'DELETE' || !m) {
       res.writeHead(405).end();
@@ -86,7 +102,7 @@ async function mockPortal({ refuse = new Set(), bodies = new Map() } = {}) {
     headers: { Authorization: 'Bearer host-token' },
     apiURL: (p) => `http://${host}/s5/${p}`,
   };
-  return { calls, portal, close: () => new Promise((r) => server.close(r)) };
+  return { calls, checks, portal, close: () => new Promise((r) => server.close(r)) };
 }
 
 function world(portal) {
@@ -204,6 +220,69 @@ test('any other 500 still keeps the entry, whatever its words', async () => {
     } finally {
       await p.close();
     }
+  }
+});
+
+test('the blob id asked about is the new-format id in base58, the form the live portal answers', () => {
+  const id = portalBlobId(hashOf(2), 1002);
+  assert.match(id, /^z/);
+  const back = BlobIdentifier.decode(id);
+  assert.deepEqual(Buffer.from(back.toBytes().subarray(0, 3)), Buffer.from([0x5b, 0x82, 0x1e]));
+  assert.equal(Number(back.size), 1002);
+});
+
+test('a 200 is checked: each released blob is asked about once, and only "not-found" counts as gone', async () => {
+  const p = await mockPortal();
+  try {
+    const { s5, advanced } = world(p.portal);
+    const counts = await pruneOlderThan(s5, ARGS, { nowSecs: NOW, advanced });
+    assert.equal(counts.failed, 0);
+    assert.deepEqual(
+      p.checks.sort(),
+      [portalBlobId(hashOf(1), 1001), portalBlobId(hashOf(2), 1002), portalBlobId(hashOf(3), 1003)].sort(),
+    );
+  } finally {
+    await p.close();
+  }
+});
+
+test('a 200 whose blob is still stored (307) keeps the entry for the next run', async () => {
+  const p = await mockPortal({ stillStored: new Set([portalBlobId(hashOf(2), 1002)]) });
+  try {
+    const { fs, s5, advanced } = world(p.portal);
+    const counts = await pruneOlderThan(s5, ARGS, { nowSecs: NOW, advanced });
+    assert.equal(counts.failed, 1);
+    assert.deepEqual(counts.why, { 'release-still-stored': 1 });
+    assert.deepEqual(fs.tree.home.entries.ltx.entries.job_old.entries['manifest.json'].data.hash, hashOf(2));
+  } finally {
+    await p.close();
+  }
+});
+
+test('a 404 from the blob route without the not-found header is not proof: the entry stays', async () => {
+  const p = await mockPortal({ noHeader: true });
+  try {
+    const { fs, s5, advanced } = world(p.portal);
+    const counts = await pruneOlderThan(s5, ARGS, { nowSecs: NOW, advanced });
+    assert.ok(counts.failed >= 1);
+    assert.ok(Object.keys(counts.why).every((k) => k === 'release-check-http-404'));
+    assert.ok(fs.tree.home.entries.ltx.entries.job_old, 'the job stays');
+  } finally {
+    await p.close();
+  }
+});
+
+test('a 404 from the delete route (the route is missing) is a failure, never "gone"', async () => {
+  const p = await mockPortal({ missingRoute: true });
+  try {
+    const { fs, s5, advanced } = world(p.portal);
+    const counts = await pruneOlderThan(s5, ARGS, { nowSecs: NOW, advanced });
+    assert.equal(counts.deleted, 0);
+    assert.ok(counts.failed >= 1);
+    assert.ok(Object.keys(counts.why).every((k) => k.startsWith('release-http-404')));
+    assert.ok(fs.tree.home.entries.ltx.entries.job_old.entries['manifest.json'], 'the entry and its hash stay');
+  } finally {
+    await p.close();
   }
 });
 

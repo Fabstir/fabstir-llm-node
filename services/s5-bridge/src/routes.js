@@ -11,6 +11,7 @@ import { acquireDirectoryLock, parentDir, activeLockCount } from './dir_mutex.js
 import { BlobIdentifier } from '@julesl23/s5js/dist/src/identifier/blob.js';
 import { MULTIHASH_BLAKE3 } from '@julesl23/s5js/dist/src/constants.js';
 import { pruneOlderThan } from './prune.js';
+import { ensureLinked, isLinked, UNLINKED_BODY } from './p2p_guard.js';
 
 /**
  * Register all routes with Fastify server
@@ -124,6 +125,11 @@ export async function registerRoutes(fastify) {
     const path = request.url.replace('/s5/fs/', '');
     const requestId = `req-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
 
+    // A folder change made while the P2P link is down is never published (p2p_guard.js): refuse, the caller retries.
+    if (!(await ensureLinked(s5, fastify.log))) {
+      return reply.code(503).send(UNLINKED_BODY);
+    }
+
     try {
       // Get raw body bytes
       const data = request.body;
@@ -227,6 +233,12 @@ export async function registerRoutes(fastify) {
         portalAccount: accountIds[0],
       }, '📤 [S5-UPLOAD] ✅ UPLOAD COMPLETE - Content stored on S5 network');
 
+      // The link dropped during the write: the change may not have reached the network.
+      if (!isLinked(s5)) {
+        fastify.log.warn({ requestId, path }, '📤 [S5-UPLOAD] link dropped during the write: refused for a retry');
+        return reply.code(503).send(UNLINKED_BODY);
+      }
+
       reply.code(201).send({
         success: true,
         path,
@@ -270,6 +282,10 @@ export async function registerRoutes(fastify) {
     // Extract path from URL
     const path = request.url.replace('/s5/fs/', '');
 
+    if (!(await ensureLinked(s5, fastify.log))) {
+      return reply.code(503).send(UNLINKED_BODY);
+    }
+
     try {
       fastify.log.info({ path }, 'Deleting file from S5');
 
@@ -280,6 +296,9 @@ export async function registerRoutes(fastify) {
         release();
       }
 
+      if (!isLinked(s5)) {
+        return reply.code(503).send(UNLINKED_BODY);
+      }
       reply.code(204).send();
     } catch (error) {
       fastify.log.error({ path, error: error.message }, 'Failed to delete file');
@@ -297,6 +316,9 @@ export async function registerRoutes(fastify) {
     const s5 = getS5Client();
     if (!s5) {
       return reply.code(503).send({ error: 'S5 client not initialized' });
+    }
+    if (!(await ensureLinked(s5, fastify.log))) {
+      return reply.code(503).send(UNLINKED_BODY);
     }
     try {
       const counts = await pruneOlderThan(s5, request.body ?? {}, {

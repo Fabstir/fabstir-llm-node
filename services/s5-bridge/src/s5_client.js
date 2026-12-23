@@ -8,6 +8,7 @@
  */
 
 // Polyfill browser APIs for Node.js environment
+import { isLinked, linkedPeerCount, startWatchdog } from './p2p_guard.js';
 import 'fake-indexeddb/auto';
 import { WebSocket } from 'ws';
 import { TextEncoder, TextDecoder } from 'node:util';
@@ -576,6 +577,7 @@ export async function initializeS5Client() {
       }
 
       s5Instance = s5;
+      startWatchdog(() => s5Instance);
 
       // Initialize Advanced API for CID operations
       try {
@@ -645,8 +647,9 @@ export async function getS5Status() {
     // This is a placeholder for status information
     return {
       initialized: true,
-      connected: true,
-      peerCount: bridgeConfig.initialPeers.length,
+      // the link as it is (p2p_guard.js), not the configured peer count
+      connected: isLinked(s5Instance),
+      peerCount: linkedPeerCount(s5Instance),
       portal: bridgeConfig.portalUrl,
       region: bridgeConfig.region,
     };

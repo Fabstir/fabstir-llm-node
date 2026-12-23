@@ -10,10 +10,10 @@ RUN apk add --no-cache curl
 # Create app directory
 WORKDIR /app
 
-# Copy package files + the vendored s5.js tarball (self-contained build), then install
-COPY package.json ./
-COPY julesl23-s5js-0.9.0-beta.45.tgz ./
-RUN npm install --production
+# @julesl23/s5js from the npm registry at an exact pin (0.9.0-beta.58: folders of 1,000 entries
+# or more keep their subfolders); npm ci so the lockfile decides every version.
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
 
 # Copy application code
 COPY src/ ./src/

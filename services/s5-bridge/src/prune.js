@@ -22,6 +22,7 @@
  * the hash would be lost with it.
  */
 import { Buffer } from 'node:buffer';
+import { BlobIdentifier } from '@julesl23/s5js/dist/src/identifier/blob.js';
 
 /** The only trees this bridge will prune, whatever the caller asks for. */
 export const PRUNABLE_PREFIXES = ['home/ltx'];
@@ -51,9 +52,23 @@ export function portalCid(hash, size) {
 }
 
 /**
- * Drop this account's pin on one blob, on every configured portal. Resolves true when every portal answered
- * 2xx, 404 or the stock node's 500 "object not found" (already gone); false otherwise (or when no portal is
- * configured: nothing was released).
+ * The id the portal's blob route is asked about: the new-format blob id (bytes 5b 82, the blake3 multihash 0x1e,
+ * the size), base58 (`z…`). The portal answers a stored blob with 307 and a gone one with 404 and the header
+ * `X-S5-Blob-Status: not-found` (shown live 23 Dec 2026; the base32 and base64url forms answer 404 even for a
+ * stored blob, so they cannot be used to check).
+ */
+export function portalBlobId(hash, size) {
+  const digest = hash.length === 33 ? hash.subarray(1) : hash;
+  return new BlobIdentifier(new Uint8Array([0x1e, ...digest]), Number(size)).toBase58();
+}
+
+/**
+ * Drop this account's pin on one blob, on every configured portal, and check it really went. Resolves true only
+ * when every portal answered the delete with 2xx (and its blob route then says `not-found`) or with the stock
+ * node's 500 "object not found" (already gone from the store). Everything else is a failure that the next run
+ * retries, a 404 above all: the real delete route never answers 404, so a 404 means the route is missing, and
+ * counting it as gone would drop the entry while the file stays stored. Retrying a delete is safe. Rules from the
+ * portal developer, 23 Dec 2026 (S5 0.14.1, renterd 2.7.1), confirmed live the same day.
  */
 export async function releaseBlob(api, hash, size, opts = {}) {
   const fetchImpl = opts.fetchImpl ?? fetch;
@@ -72,25 +87,39 @@ export async function releaseBlob(api, hash, size, opts = {}) {
         headers: { Authorization: auth },
         signal: AbortSignal.timeout(opts.timeoutMs ?? PORTAL_TIMEOUT_MS),
       });
-      if (!(res.ok || res.status === 404)) {
-        let body = '';
-        try {
-          body = (await res.text()).slice(0, 200);
-        } catch {
-          body = '';
+      if (res.ok) {
+        // renterd 2.7.1 can hide a storage error behind a 200: ask the blob route whether it is really gone.
+        // A 307 means it is still stored (another account's pin, or a hidden failure): retry the next run.
+        const check = await fetchImpl(portal.apiURL(`blob/${portalBlobId(hash, size)}`), {
+          method: 'HEAD',
+          headers: { Authorization: auth },
+          redirect: 'manual',
+          signal: AbortSignal.timeout(opts.timeoutMs ?? PORTAL_TIMEOUT_MS),
+        });
+        const gone = check.status === 404 && /^not-found$/i.test(check.headers.get('x-s5-blob-status') ?? '');
+        if (!gone) {
+          why(check.status === 307 ? 'release-still-stored' : `release-check-http-${check.status}`);
+          return false;
         }
-        // The stock S5 node drops our pin FIRST and only then removes the object from its store; when the object is
-        // already missing there, its S3 client throws "MinioError: object not found: key: /1/<hash>" and the route
-        // answers 500. Nothing is left to release (pin gone, bytes gone), so this counts as gone, like a 404;
-        // otherwise the entry would be retried every night for ever (host1, Nov 2026: 84 such entries).
-        if (res.status === 500 && /\bobject not found\b/i.test(body)) {
-          continue;
-        }
-        // the portal's own error words (never a path or a hash), reduced to a short slug
-        const said = body.replace(/[^A-Za-z ]+/g, ' ').trim().split(/\s+/).slice(0, 6).join('-').toLowerCase();
-        why(`release-http-${res.status}${said ? `:${said}` : ''}`);
-        return false;
+        continue;
       }
+      let body = '';
+      try {
+        body = (await res.text()).slice(0, 200);
+      } catch {
+        body = '';
+      }
+      // The stock S5 node drops our pin FIRST and only then removes the object from its store; when the object is
+      // already missing there, its S3 client throws "MinioError: object not found: key: /1/<hash>" and the route
+      // answers 500. Nothing is left to release (pin gone, bytes gone), so this counts as gone;
+      // otherwise the entry would be retried every night for ever (host1, Nov 2026: 84 such entries).
+      if (res.status === 500 && /\bobject not found\b/i.test(body)) {
+        continue;
+      }
+      // the portal's own error words (never a path or a hash), reduced to a short slug
+      const said = body.replace(/[^A-Za-z ]+/g, ' ').trim().split(/\s+/).slice(0, 6).join('-').toLowerCase();
+      why(`release-http-${res.status}${said ? `:${said}` : ''}`);
+      return false;
     } catch (e) {
       why(`release-${e?.name === 'TimeoutError' ? 'timeout' : 'error'}`);
       return false;
