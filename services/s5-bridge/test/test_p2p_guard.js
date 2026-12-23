@@ -2,7 +2,7 @@
 // { isConnected }, isConnectedToNetwork getter, reconnect()).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { isLinked, linkedPeerCount, ensureLinked, startWatchdog } from '../src/p2p_guard.js';
+import { isLinked, linkedPeerCount, ensureLinked, startWatchdog, linkEpoch, stayedLinked } from '../src/p2p_guard.js';
 
 const quiet = { info() {}, warn() {}, error() {} };
 
@@ -55,4 +55,43 @@ test('the watchdog reconnects a dropped link by itself', async () => {
   stop();
   assert.equal(isLinked(s5), true);
   assert.equal(s5.node.p2p.reconnects, 1);
+});
+
+test('a write that saw no reconnect stayed linked', async () => {
+  const s5 = fakeClient({ connected: true });
+  const start = linkEpoch();
+  assert.equal(stayedLinked(s5, start), true);
+});
+
+test('a write that overlapped a reconnect is refused even though the link is up again at its end', async () => {
+  const writer = fakeClient({ connected: true });
+  const start = linkEpoch();
+  // meanwhile another request finds the link down and renews it
+  const other = fakeClient({ connected: false });
+  assert.equal(await ensureLinked(other, quiet), true);
+  assert.equal(isLinked(writer), true);
+  assert.equal(stayedLinked(writer, start), false);
+});
+
+test('a write whose link dropped and was not renewed is refused', () => {
+  const s5 = fakeClient({ connected: false });
+  assert.equal(stayedLinked(s5, linkEpoch()), false);
+});
+
+test('a reconnect that fails still counts as a renewal', async () => {
+  const start = linkEpoch();
+  await ensureLinked(fakeClient({ connected: false, reconnectWorks: false }), quiet);
+  assert.notEqual(linkEpoch(), start);
+});
+
+test('a write that starts while a reconnect is under way is refused when that reconnect finishes', async () => {
+  // a reconnect that takes a moment, as the real one does (handshake)
+  const slow = fakeClient({ connected: false });
+  const realReconnect = slow.node.p2p.reconnect.bind(slow.node.p2p);
+  slow.node.p2p.reconnect = () => new Promise((r) => setTimeout(() => realReconnect().then(r), 30));
+  const renewing = ensureLinked(slow, quiet);
+  const writer = fakeClient({ connected: true });
+  const start = linkEpoch(); // taken mid-reconnect
+  await renewing;
+  assert.equal(stayedLinked(writer, start), false);
 });

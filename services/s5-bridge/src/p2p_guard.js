@@ -17,6 +17,23 @@
 
 export const WATCHDOG_INTERVAL_MS = 15_000;
 
+/**
+ * Counts the reconnects this process has finished. s5.js never reconnects by itself (only
+ * `ensureLinked` here calls `p2p.reconnect()`), so a write whose start and end see the same count did not overlap a
+ * reconnect. One that did may have had its broadcast skipped while the old socket was gone and then found the new
+ * link up: it looks published and is not (seen by the SDK developer on beta.58, 23 Dec 2026). Such a write is
+ * refused for a retry like any other.
+ */
+let epoch = 0;
+export function linkEpoch() {
+  return epoch;
+}
+
+/** Was the link up, and not reconnected, for the whole of a write that started at `startEpoch`? */
+export function stayedLinked(s5, startEpoch) {
+  return isLinked(s5) && epoch === startEpoch;
+}
+
 /** The s5.js P2P object of a client, or null. */
 function p2pOf(s5) {
   return s5?.node?.p2p ?? null;
@@ -52,6 +69,10 @@ export async function ensureLinked(s5, log = console) {
     await p2p.reconnect();
   } catch (e) {
     log.error?.(`S5 P2P reconnect failed: ${e?.message ?? e}`);
+  } finally {
+    // counted when the reconnect ENDS: a write that overlapped it either ends after this (count differs) or ends
+    // during it, when s5.js has already dropped every peer (not linked)
+    epoch += 1;
   }
   const ok = isLinked(s5);
   if (ok) log.info?.('S5 P2P link is up again');

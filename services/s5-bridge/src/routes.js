@@ -11,7 +11,7 @@ import { acquireDirectoryLock, parentDir, activeLockCount } from './dir_mutex.js
 import { BlobIdentifier } from '@julesl23/s5js/dist/src/identifier/blob.js';
 import { MULTIHASH_BLAKE3 } from '@julesl23/s5js/dist/src/constants.js';
 import { pruneOlderThan } from './prune.js';
-import { ensureLinked, isLinked, UNLINKED_BODY } from './p2p_guard.js';
+import { ensureLinked, linkEpoch, stayedLinked, UNLINKED_BODY } from './p2p_guard.js';
 
 /**
  * Register all routes with Fastify server
@@ -129,6 +129,7 @@ export async function registerRoutes(fastify) {
     if (!(await ensureLinked(s5, fastify.log))) {
       return reply.code(503).send(UNLINKED_BODY);
     }
+    const startEpoch = linkEpoch();
 
     try {
       // Get raw body bytes
@@ -234,7 +235,7 @@ export async function registerRoutes(fastify) {
       }, '📤 [S5-UPLOAD] ✅ UPLOAD COMPLETE - Content stored on S5 network');
 
       // The link dropped during the write: the change may not have reached the network.
-      if (!isLinked(s5)) {
+      if (!stayedLinked(s5, startEpoch)) {
         fastify.log.warn({ requestId, path }, '📤 [S5-UPLOAD] link dropped during the write: refused for a retry');
         return reply.code(503).send(UNLINKED_BODY);
       }
@@ -285,6 +286,7 @@ export async function registerRoutes(fastify) {
     if (!(await ensureLinked(s5, fastify.log))) {
       return reply.code(503).send(UNLINKED_BODY);
     }
+    const startEpoch = linkEpoch();
 
     try {
       fastify.log.info({ path }, 'Deleting file from S5');
@@ -296,7 +298,7 @@ export async function registerRoutes(fastify) {
         release();
       }
 
-      if (!isLinked(s5)) {
+      if (!stayedLinked(s5, startEpoch)) {
         return reply.code(503).send(UNLINKED_BODY);
       }
       reply.code(204).send();
@@ -320,12 +322,17 @@ export async function registerRoutes(fastify) {
     if (!(await ensureLinked(s5, fastify.log))) {
       return reply.code(503).send(UNLINKED_BODY);
     }
+    const startEpoch = linkEpoch();
     try {
       const counts = await pruneOlderThan(s5, request.body ?? {}, {
         lock: acquireDirectoryLock,
         advanced: getAdvancedClient(),
       });
       fastify.log.info(counts, 'Retention prune finished');
+      if (!stayedLinked(s5, startEpoch)) {
+        fastify.log.warn('Retention prune: the P2P link dropped or was renewed during the run; refused for a retry');
+        return reply.code(503).send({ ...UNLINKED_BODY, counts });
+      }
       reply.code(200).send(counts);
     } catch (error) {
       if (error instanceof RangeError) {
