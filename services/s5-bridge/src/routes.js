@@ -10,8 +10,13 @@ import { getS5Client, getS5Status, getAdvancedClient } from './s5_client.js';
 import { acquireDirectoryLock, parentDir, activeLockCount } from './dir_mutex.js';
 import { BlobIdentifier } from '@julesl23/s5js/dist/src/identifier/blob.js';
 import { MULTIHASH_BLAKE3 } from '@julesl23/s5js/dist/src/constants.js';
+import { cidStringToHash } from '@julesl23/s5js/dist/src/fs/cid-utils.js';
+import { hashFromParam, sendBlob } from './blob_stream.js';
+import { bridgeConfig } from './config.js';
 import { pruneOlderThan } from './prune.js';
 import { ensureLinked, linkEpoch, stayedLinked, UNLINKED_BODY } from './p2p_guard.js';
+
+const blobLimits = { maxBytes: bridgeConfig.maxBlobBytes, bytesPerSecond: bridgeConfig.blobBytesPerSecond };
 
 /**
  * Register all routes with Fastify server
@@ -359,7 +364,7 @@ export async function registerRoutes(fastify) {
 
   // GET /s5/blob/{cid} - Download blob by CID (S5 portal compatibility)
   // The transcoder downloads source videos via this endpoint.
-  // Uses S5.js P2P download (downloadByCID) — no portal auth required.
+  // Streams it whatever its size, checked against its hash (see blob_stream.js).
   fastify.get('/s5/blob/:cid', async (request, reply) => {
     const s5 = getS5Client();
     if (!s5) {
@@ -368,29 +373,8 @@ export async function registerRoutes(fastify) {
 
     const { cid } = request.params;
     try {
-      fastify.log.info({ cid }, '📥 [S5-BLOB] Downloading blob by CID via P2P');
-
-      // Use the authenticated S5.js client to download via P2P network
-      // This uses the seed-phrase identity and discovers signed URLs automatically
-      const result = await s5.apiWithIdentity.downloadByCID(cid);
-
-      let data;
-      if (result instanceof Uint8Array) {
-        data = Buffer.from(result);
-      } else if (Buffer.isBuffer(result)) {
-        data = result;
-      } else if (result && result.data) {
-        data = Buffer.from(result.data);
-      } else {
-        data = Buffer.from(result);
-      }
-
-      fastify.log.info({ cid, size: data.length }, '📥 [S5-BLOB] ✅ Blob downloaded via P2P');
-
-      reply
-        .header('Content-Type', 'application/octet-stream')
-        .header('Content-Length', data.length)
-        .send(data);
+      fastify.log.info({ cid }, '📥 [S5-BLOB] Sending blob by CID');
+      return await sendBlob(s5, cidStringToHash(cid), request, reply, blobLimits);
     } catch (error) {
       fastify.log.error({ cid, error: error.message }, '📥 [S5-BLOB] ❌ Download failed');
       reply.code(502).send({ error: 'Blob download failed', cid, message: error.message });
@@ -446,18 +430,8 @@ export async function registerRoutes(fastify) {
 
     const { hash } = request.params;
     try {
-      fastify.log.info({ hash }, '📥 [S5-DOWNLOAD] Downloading blob by raw hash');
-
-      const hashBytes = Buffer.from(hash, 'base64url');
-      const result = await s5.apiWithIdentity.downloadBlobAsBytes(hashBytes);
-      const data = Buffer.from(result);
-
-      fastify.log.info({ hash, size: data.length }, '📥 [S5-DOWNLOAD] ✅ Blob downloaded');
-
-      reply
-        .header('Content-Type', 'application/octet-stream')
-        .header('Content-Length', data.length)
-        .send(data);
+      fastify.log.info({ hash }, '📥 [S5-DOWNLOAD] Sending blob by raw hash');
+      return await sendBlob(s5, hashFromParam(hash), request, reply, blobLimits);
     } catch (error) {
       fastify.log.error({ hash, error: error.message }, '📥 [S5-DOWNLOAD] ❌ Download failed');
       reply.code(502).send({ error: 'Blob download failed', hash, message: error.message });

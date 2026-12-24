@@ -1,6 +1,6 @@
 {
   "name": "@fabstir/s5-bridge",
-  "version": "1.4.1",
+  "version": "1.6.0",
   "description": "Enhanced S5.js P2P Bridge Service for Fabstir LLM Node",
   "main": "src/server.js",
   "type": "module",
@@ -26,6 +26,7 @@
     "ethers": "^6.13.0",
     "fake-indexeddb": "^6.2.5",
     "fastify": "^4.25.0",
+    "hash-wasm": "4.13.0",
     "pino": "^8.17.0",
     "pino-pretty": "^10.3.0",
     "undici": "^7.16.0",

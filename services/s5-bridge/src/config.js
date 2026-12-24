@@ -40,6 +40,9 @@ export const bridgeConfig = {
 
   // Performance Configuration
   requestTimeout: parseInt(process.env.REQUEST_TIMEOUT_MS || '30000', 10),
+  // What a large film may take of a host that others use too: see LIMITS in blob_stream.js. 0 = no limit.
+  maxBlobBytes: Number(process.env.S5_MAX_BLOB_BYTES || 0),
+  blobBytesPerSecond: Number(process.env.S5_BLOB_BYTES_PER_SEC || 0),
   maxContentLength: parseInt(process.env.MAX_CONTENT_LENGTH || '104857600', 10), // 100MB default
 };
 
@@ -58,6 +61,11 @@ export function validateConfig() {
 
   if (bridgeConfig.port < 1 || bridgeConfig.port > 65535) {
     errors.push(`BRIDGE_PORT must be between 1-65535, got: ${bridgeConfig.port}`);
+  }
+
+  // A mistyped limit must not turn into no limit, nor "50MB" into 50 bytes.
+  for (const name of ['maxBlobBytes', 'blobBytesPerSecond']) {
+    if (!(bridgeConfig[name] >= 0)) errors.push(`${name} must be a number of bytes, 0 or more`);
   }
 
   if (errors.length > 0) {
@@ -79,5 +87,7 @@ export function printConfigSummary() {
   console.log(`   Host Key: ${bridgeConfig.hostPrivateKey ? '✅ Configured' : '⚠️ Missing (on-chain registration disabled)'}`);
   console.log(`   Log Level: ${bridgeConfig.logLevel}`);
   console.log(`   Request Timeout: ${bridgeConfig.requestTimeout}ms`);
+  const limit = (bytes, unit) => (bytes ? `${(bytes / 1e6).toFixed(0)} ${unit}` : 'none');
+  console.log(`   Blob limits: size ${limit(bridgeConfig.maxBlobBytes, 'MB')}, speed ${limit(bridgeConfig.blobBytesPerSecond, 'MB/s')}`);
   console.log(`   Max Content: ${(bridgeConfig.maxContentLength / 1024 / 1024).toFixed(2)}MB`);
 }

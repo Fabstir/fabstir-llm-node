@@ -143,6 +143,8 @@ Environment variables (see `.env.example`):
 | `PRETTY_LOGS` | `true` | Enable pretty-printed logs |
 | `REQUEST_TIMEOUT_MS` | `30000` | Request timeout (30 seconds) |
 | `MAX_CONTENT_LENGTH` | `104857600` | Max upload size (100MB) |
+| `S5_MAX_BLOB_BYTES` | `0` | Largest blob to download, in bytes; a larger one is refused before it is read (0 = any size) |
+| `S5_BLOB_BYTES_PER_SEC` | `0` | Download speed for all blobs together, so that a film leaves room for other work on the host (0 = no limit) |
 
 ## Storage region guard
 
